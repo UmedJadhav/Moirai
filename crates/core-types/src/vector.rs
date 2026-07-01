@@ -168,6 +168,137 @@ impl<'de> Deserialize<'de> for SparseVector {
     }
 }
 
+/// A borrowed dense or sparse vector used by exact metrics.
+#[derive(Debug, Clone, Copy)]
+pub enum VectorRef<'a> {
+    /// A dense vector.
+    Dense(&'a DenseVector),
+    /// A sparse vector.
+    Sparse(&'a SparseVector),
+}
+
+impl VectorRef<'_> {
+    fn dimension(self) -> usize {
+        match self {
+            Self::Dense(vector) => vector.dimension(),
+            Self::Sparse(vector) => vector.dimension(),
+        }
+    }
+
+    fn squared_norm(self) -> f64 {
+        match self {
+            Self::Dense(vector) => vector
+                .as_slice()
+                .iter()
+                .map(|value| f64::from(*value).powi(2))
+                .sum(),
+            Self::Sparse(vector) => vector
+                .values()
+                .iter()
+                .map(|value| f64::from(*value).powi(2))
+                .sum(),
+        }
+    }
+}
+
+impl<'a> From<&'a DenseVector> for VectorRef<'a> {
+    fn from(value: &'a DenseVector) -> Self {
+        Self::Dense(value)
+    }
+}
+
+impl<'a> From<&'a SparseVector> for VectorRef<'a> {
+    fn from(value: &'a SparseVector) -> Self {
+        Self::Sparse(value)
+    }
+}
+
+/// Computes an exact dot product using `f64` accumulation.
+///
+/// # Errors
+///
+/// Returns [`VectorError::DimensionMismatch`] when dimensions differ.
+pub fn dot_product(lhs: VectorRef<'_>, rhs: VectorRef<'_>) -> Result<f64, VectorError> {
+    ensure_matching_dimensions(lhs, rhs)?;
+    let product = match (lhs, rhs) {
+        (VectorRef::Dense(lhs), VectorRef::Dense(rhs)) => lhs
+            .as_slice()
+            .iter()
+            .zip(rhs.as_slice())
+            .map(|(left, right)| f64::from(*left) * f64::from(*right))
+            .sum(),
+        (VectorRef::Sparse(lhs), VectorRef::Sparse(rhs)) => sparse_dot(lhs, rhs),
+        (VectorRef::Dense(dense), VectorRef::Sparse(sparse))
+        | (VectorRef::Sparse(sparse), VectorRef::Dense(dense)) => sparse
+            .indices()
+            .iter()
+            .zip(sparse.values())
+            .map(|(index, value)| {
+                let dense_value = usize::try_from(*index)
+                    .ok()
+                    .and_then(|index| dense.as_slice().get(index))
+                    .copied()
+                    .unwrap_or_default();
+                f64::from(dense_value) * f64::from(*value)
+            })
+            .sum(),
+    };
+    Ok(product)
+}
+
+/// Computes exact Euclidean distance using `f64` accumulation.
+///
+/// # Errors
+///
+/// Returns [`VectorError::DimensionMismatch`] when dimensions differ.
+pub fn euclidean_distance(lhs: VectorRef<'_>, rhs: VectorRef<'_>) -> Result<f64, VectorError> {
+    ensure_matching_dimensions(lhs, rhs)?;
+    let squared = lhs.squared_norm() + rhs.squared_norm() - 2.0 * dot_product(lhs, rhs)?;
+    Ok(squared.max(0.0).sqrt())
+}
+
+/// Computes exact cosine similarity using `f64` accumulation.
+///
+/// # Errors
+///
+/// Returns an error when dimensions differ or either vector has zero norm.
+pub fn cosine_similarity(lhs: VectorRef<'_>, rhs: VectorRef<'_>) -> Result<f64, VectorError> {
+    ensure_matching_dimensions(lhs, rhs)?;
+    let lhs_norm = lhs.squared_norm();
+    let rhs_norm = rhs.squared_norm();
+    if lhs_norm == 0.0 || rhs_norm == 0.0 {
+        return Err(VectorError::ZeroNorm);
+    }
+    Ok(dot_product(lhs, rhs)? / (lhs_norm * rhs_norm).sqrt())
+}
+
+fn ensure_matching_dimensions(lhs: VectorRef<'_>, rhs: VectorRef<'_>) -> Result<(), VectorError> {
+    if lhs.dimension() == rhs.dimension() {
+        Ok(())
+    } else {
+        Err(VectorError::DimensionMismatch {
+            left: lhs.dimension(),
+            right: rhs.dimension(),
+        })
+    }
+}
+
+fn sparse_dot(lhs: &SparseVector, rhs: &SparseVector) -> f64 {
+    let (mut left, mut right, mut product) = (0, 0, 0.0);
+    while left < lhs.len() && right < rhs.len() {
+        match lhs.indices()[left].cmp(&rhs.indices()[right]) {
+            std::cmp::Ordering::Less => left += 1,
+            std::cmp::Ordering::Greater => right += 1,
+            std::cmp::Ordering::Equal => {
+                product += f64::from(lhs.values()[left]) * f64::from(rhs.values()[right]);
+                left += 1;
+                right += 1;
+            }
+        }
+    }
+    product
+}
+
 /// Errors raised while constructing vectors or computing metrics.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum VectorError {
@@ -197,4 +328,15 @@ pub enum VectorError {
         /// Logical vector dimension.
         dimension: usize,
     },
+    /// Metric inputs have different dimensions.
+    #[error("vector dimensions differ: {left} and {right}")]
+    DimensionMismatch {
+        /// Left vector dimension.
+        left: usize,
+        /// Right vector dimension.
+        right: usize,
+    },
+    /// Cosine similarity is undefined for a zero vector.
+    #[error("cosine similarity is undefined for a zero-norm vector")]
+    ZeroNorm,
 }

@@ -2,4 +2,7 @@
 
 mod vector;
 
-pub use vector::{DenseVector, SparseVector, VectorError};
+pub use vector::{
+    DenseVector, SparseVector, VectorError, VectorRef, cosine_similarity, dot_product,
+    euclidean_distance,
+};
