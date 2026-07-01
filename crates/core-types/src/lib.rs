@@ -2,4 +2,4 @@
 
 mod vector;
 
-pub use vector::{DenseVector, VectorError};
+pub use vector::{DenseVector, SparseVector, VectorError};
