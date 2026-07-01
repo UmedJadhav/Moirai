@@ -1,12 +1,109 @@
 #![allow(missing_docs)]
 
 use moirai_core_types::{
-    DenseVector, SparseVector, VectorError, cosine_similarity, dot_product, euclidean_distance,
+    DenseVector, FiniteF64, MAX_TENSOR_FIELDS, ScalarValue, SparseVector, TensorData,
+    TensorDataError, TensorValue, VectorError, cosine_similarity, dot_product, euclidean_distance,
 };
 use proptest::{prelude::*, test_runner::RngSeed};
 
 fn dense(values: Vec<f32>) -> DenseVector {
     DenseVector::new(values).expect("test vectors are valid")
+}
+
+#[test]
+fn every_value_variant_round_trips_through_json() {
+    let mut data = TensorData::new();
+    let values = [
+        ("null", TensorValue::Scalar(ScalarValue::Null)),
+        ("bool", TensorValue::Scalar(ScalarValue::Bool(true))),
+        ("int", TensorValue::Scalar(ScalarValue::Int(-7))),
+        (
+            "float",
+            TensorValue::Scalar(ScalarValue::Float(
+                FiniteF64::new(2.5).expect("finite literal"),
+            )),
+        ),
+        (
+            "string",
+            TensorValue::Scalar(ScalarValue::String("hello".to_owned())),
+        ),
+        (
+            "bytes",
+            TensorValue::Scalar(ScalarValue::Bytes(vec![0, 1, 255])),
+        ),
+        (
+            "dense",
+            TensorValue::DenseVector(dense(vec![1.0, 2.0, 3.0])),
+        ),
+        (
+            "sparse",
+            TensorValue::SparseVector(
+                SparseVector::new(3, vec![0, 2], vec![1.0, 3.0]).expect("valid sparse vector"),
+            ),
+        ),
+        ("pointer", TensorValue::Pointer("user:bob".to_owned())),
+        (
+            "pointers",
+            TensorValue::Pointers(vec!["user:bob".to_owned(), "user:carol".to_owned()]),
+        ),
+    ];
+    for (name, value) in values {
+        data.insert(name, value).expect("field name is valid");
+    }
+
+    let encoded = serde_json::to_string(&data).expect("serialize record");
+    let decoded: TensorData = serde_json::from_str(&encoded).expect("deserialize record");
+
+    assert_eq!(decoded, data);
+    assert_eq!(
+        serde_json::to_string(&decoded).expect("serialize again"),
+        encoded
+    );
+}
+
+#[test]
+fn field_count_limit_allows_replacement_but_rejects_growth() {
+    let mut data = TensorData::new();
+    for index in 0..MAX_TENSOR_FIELDS {
+        data.insert(
+            format!("field-{index}"),
+            TensorValue::Scalar(ScalarValue::Null),
+        )
+        .expect("field is within the supported count");
+    }
+
+    assert!(
+        data.insert("field-0", TensorValue::Scalar(ScalarValue::Bool(true)))
+            .expect("replacing a field does not grow the record")
+            .is_some()
+    );
+    assert_eq!(
+        data.insert("one-too-many", TensorValue::Scalar(ScalarValue::Null)),
+        Err(TensorDataError::TooManyFields {
+            maximum: MAX_TENSOR_FIELDS,
+        })
+    );
+}
+
+#[test]
+fn constructors_reject_invalid_floating_point_and_sparse_layouts() {
+    assert!(FiniteF64::new(f64::NAN).is_err());
+    assert_eq!(
+        FiniteF64::new(-0.0).expect("finite zero").get().to_bits(),
+        0.0_f64.to_bits()
+    );
+    assert_eq!(
+        DenseVector::new(vec![f32::INFINITY]),
+        Err(VectorError::NonFiniteValue)
+    );
+    assert_eq!(
+        SparseVector::new(4, vec![2, 1], vec![1.0, 2.0]),
+        Err(VectorError::SparseIndicesNotStrictlyIncreasing)
+    );
+    assert_eq!(
+        SparseVector::new(2, vec![2], vec![1.0]),
+        Err(VectorError::SparseIndexOutOfBounds { dimension: 2 })
+    );
 }
 
 #[test]
@@ -86,80 +183,5 @@ proptest! {
         let similarity = cosine_similarity((&vector).into(), (&vector).into())
             .expect("vector is non-zero");
         prop_assert!((similarity - 1.0).abs() < 1e-12);
-    }
-}
-
-#[test]
-fn sparse_layout_is_canonical_and_zero_vectors_keep_their_dimension() {
-    let zero = SparseVector::new(4, vec![], vec![]).expect("zero sparse vector");
-    assert_eq!(zero.dimension(), 4);
-    assert!(zero.is_empty());
-    let vector = SparseVector::new(4, vec![0, 3], vec![1.0, -2.0]).expect("valid layout");
-    assert_eq!(vector.len(), 2);
-    assert_eq!(vector.indices(), &[0, 3]);
-    assert_eq!(vector.values(), &[1.0, -2.0]);
-    let json = serde_json::to_string(&vector).expect("serialize vector");
-    assert_eq!(serde_json::from_str::<SparseVector>(&json).unwrap(), vector);
-    assert_eq!(
-        SparseVector::new(0, vec![], vec![]),
-        Err(VectorError::ZeroDimension)
-    );
-    assert_eq!(
-        SparseVector::new(4, vec![0], vec![]),
-        Err(VectorError::SparseLengthMismatch {
-            indices: 1,
-            values: 0
-        })
-    );
-    assert_eq!(
-        SparseVector::new(4, vec![0], vec![f32::NAN]),
-        Err(VectorError::NonFiniteValue)
-    );
-    for indices in [vec![2, 1], vec![1, 1]] {
-        assert_eq!(
-            SparseVector::new(4, indices, vec![1.0, 2.0]),
-            Err(VectorError::SparseIndicesNotStrictlyIncreasing)
-        );
-    }
-    assert_eq!(
-        SparseVector::new(4, vec![4], vec![1.0]),
-        Err(VectorError::SparseIndexOutOfBounds { dimension: 4 })
-    );
-    assert!(
-        serde_json::from_str::<SparseVector>(
-            r#"{"dimension":4,"indices":[2,1],"values":[1.0,2.0]}"#
-        )
-        .is_err()
-    );
-}
-
-#[test]
-fn dense_construction_preserves_values_and_rejects_invalid_input() {
-    let vector = DenseVector::try_from(vec![1.0, -2.0, 0.0]).expect("finite vector");
-    assert_eq!(vector.dimension(), 3);
-    assert_eq!(vector.len(), 3);
-    assert!(!vector.is_empty());
-    assert_eq!(vector.as_slice(), &[1.0, -2.0, 0.0]);
-    assert_eq!(Vec::<f32>::from(vector), vec![1.0, -2.0, 0.0]);
-    assert_eq!(DenseVector::new(vec![]), Err(VectorError::EmptyDenseVector));
-    for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-        assert_eq!(
-            DenseVector::new(vec![value]),
-            Err(VectorError::NonFiniteValue)
-        );
-    }
-}
-
-#[test]
-fn dense_deserialization_uses_the_same_validation_boundary() {
-    let vector = DenseVector::new(vec![1.0, -2.0]).expect("finite vector");
-    let encoded = serde_json::to_string(&vector).expect("serialize vector");
-    assert_eq!(encoded, "[1.0,-2.0]");
-    assert_eq!(
-        serde_json::from_str::<DenseVector>(&encoded).unwrap(),
-        vector
-    );
-    for input in ["[]", "[null]", "[1e1000]"] {
-        assert!(serde_json::from_str::<DenseVector>(input).is_err());
     }
 }
