@@ -11,6 +11,7 @@ license = "MIT"
 publish = false
 
 [workspace.dependencies]
+criterion = "0.7"
 proptest = "1.7"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
