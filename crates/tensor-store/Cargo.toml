@@ -12,5 +12,12 @@ moirai-core-types.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "memory_store"
+harness = false
+
 [lints]
 workspace = true

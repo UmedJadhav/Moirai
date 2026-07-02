@@ -47,6 +47,7 @@ pub trait KeyValueStore: Clone + Send + Sync + 'static {
     ///
     /// Returns an error when storage cannot be accessed.
     fn scan_prefix(&self, prefix: &str) -> Result<Vec<(String, TensorData)>, StoreError>;
+
     /// Returns owned prefix-matching records, stopping before the next record
     /// when `should_cancel` requests cancellation.
     ///

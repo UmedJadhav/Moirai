@@ -329,6 +329,7 @@ dependencies = [
 name = "moirai-tensor-store"
 version = "0.1.0"
 dependencies = [
+ "criterion",
  "moirai-core-types",
  "serde_json",
  "thiserror",
