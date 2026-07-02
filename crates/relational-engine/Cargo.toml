@@ -1,0 +1,16 @@
+[package]
+name = "moirai-relational-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Schema-validated relational records over the Moirai tensor store"
+
+[dependencies]
+moirai-core-types.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
