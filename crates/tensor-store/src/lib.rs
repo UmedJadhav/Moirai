@@ -47,6 +47,32 @@ pub trait KeyValueStore: Clone + Send + Sync + 'static {
     ///
     /// Returns an error when storage cannot be accessed.
     fn scan_prefix(&self, prefix: &str) -> Result<Vec<(String, TensorData)>, StoreError>;
+    /// Returns owned prefix-matching records, stopping before the next record
+    /// when `should_cancel` requests cancellation.
+    ///
+    /// A `None` result means cancellation was observed and no partial snapshot
+    /// is published. Implementations should override this method when they can
+    /// check cancellation while materializing their native scan.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when storage cannot be accessed.
+    fn scan_prefix_with_cancellation(
+        &self,
+        prefix: &str,
+        should_cancel: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<Vec<(String, TensorData)>>, StoreError> {
+        if should_cancel() {
+            return Ok(None);
+        }
+        let records = self.scan_prefix(prefix)?;
+        if should_cancel() {
+            Ok(None)
+        } else {
+            Ok(Some(records))
+        }
+    }
+
     /// Applies mutations as one logical operation and returns previous values.
     ///
     /// The default implementation records inverse operations and rolls back a
@@ -206,6 +232,26 @@ impl KeyValueStore for MemoryStore {
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect())
     }
+
+    fn scan_prefix_with_cancellation(
+        &self,
+        prefix: &str,
+        should_cancel: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<Vec<(String, TensorData)>>, StoreError> {
+        let records = self.records.read().map_err(|_| StoreError::LockPoisoned)?;
+        let mut snapshot = Vec::new();
+        for (key, value) in records
+            .range(prefix.to_owned()..)
+            .take_while(|(key, _)| key.starts_with(prefix))
+        {
+            if should_cancel() {
+                return Ok(None);
+            }
+            snapshot.push((key.clone(), value.clone()));
+        }
+        Ok(Some(snapshot))
+    }
+
     fn apply_batch(
         &self,
         mutations: &[StoreMutation],

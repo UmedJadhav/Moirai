@@ -182,6 +182,38 @@ fn oversized_replacement_is_rejected_without_changing_the_record() {
     assert_eq!(store.get("stable"), Ok(Some(record(1))));
 }
 
+#[test]
+fn native_and_default_scans_discard_cancelled_results() {
+    let memory = MemoryStore::new();
+    for key in ["a", "b", "c"] {
+        memory.put(key.to_owned(), record(1)).expect("seed record");
+    }
+    let mut calls = 0;
+    assert_eq!(
+        memory.scan_prefix_with_cancellation("", &mut || {
+            calls += 1;
+            calls == 2
+        }),
+        Ok(None)
+    );
+    assert_eq!(calls, 2);
+    let fallback = FailingStore::new(memory.clone(), usize::MAX);
+    let mut calls = 0;
+    assert_eq!(
+        fallback.scan_prefix_with_cancellation("", &mut || {
+            calls += 1;
+            calls == 2
+        }),
+        Ok(None)
+    );
+    assert_eq!(calls, 2);
+    assert_eq!(
+        memory.scan_prefix_with_cancellation("", &mut || false),
+        Ok(Some(memory.scan_prefix("").unwrap()))
+    );
+    assert_eq!(memory.len(), Ok(3));
+}
+
 fn record(value: i64) -> TensorData {
     let mut data = TensorData::new();
     data.insert("value", TensorValue::Scalar(ScalarValue::Int(value)))
