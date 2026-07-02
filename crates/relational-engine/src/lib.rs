@@ -2,7 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use moirai_core_types::ScalarValue;
+use moirai_core_types::{ScalarValue, TensorData, TensorValue};
+use moirai_tensor_store::{KeyValueStore, StoreError};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -167,6 +168,148 @@ impl RowId {
     }
 }
 
+/// A relational engine backed entirely by a key-value store.
+#[derive(Debug, Clone)]
+pub struct RelationalEngine<S> {
+    store: S,
+}
+
+impl<S: KeyValueStore> RelationalEngine<S> {
+    /// Creates an engine over `store`.
+    #[must_use]
+    pub const fn new(store: S) -> Self {
+        Self { store }
+    }
+
+    /// Creates a table whose schema and identifier allocator are store-resident.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid name, existing table, or storage failure.
+    pub fn create_table(&self, name: &str, schema: Schema) -> Result<(), RelationalError> {
+        self.create_table_with_cancellation(name, schema, || false)
+    }
+
+    /// Creates a table while cooperatively observing cancellation.
+    ///
+    /// Cancellation is checked before storage inspection and immediately before
+    /// the single authoritative mutation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RelationalError::ExecutionInterrupted`] when `should_cancel`
+    /// requests cancellation. Otherwise returns the same errors as
+    /// [`Self::create_table`].
+    pub fn create_table_with_cancellation(
+        &self,
+        name: &str,
+        schema: Schema,
+        mut should_cancel: impl FnMut() -> bool,
+    ) -> Result<(), RelationalError> {
+        check_cancellation(&mut should_cancel)?;
+        validate_identifier(name)?;
+        let key = metadata_key(name);
+        if self.store.get(&key)?.is_some() {
+            return Err(RelationalError::TableExists(name.to_owned()));
+        }
+        let metadata = encode_metadata(&TableMetadata::new(schema))?;
+        check_cancellation(&mut should_cancel)?;
+        self.store.put(key, metadata)?;
+        Ok(())
+    }
+
+    /// Returns a table schema.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the table is missing or metadata is invalid.
+    pub fn schema(&self, name: &str) -> Result<Schema, RelationalError> {
+        Ok(self.metadata(name)?.schema)
+    }
+
+    /// Lists table names in lexical order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when storage cannot be scanned.
+    pub fn list_tables(&self) -> Result<Vec<String>, RelationalError> {
+        self.store
+            .scan_prefix(METADATA_PREFIX)?
+            .into_iter()
+            .map(|(key, _)| {
+                key.strip_prefix(METADATA_PREFIX)
+                    .map(str::to_owned)
+                    .ok_or_else(|| {
+                        RelationalError::CorruptData("invalid table metadata key".into())
+                    })
+            })
+            .collect()
+    }
+
+    fn metadata(&self, table: &str) -> Result<TableMetadata, RelationalError> {
+        validate_identifier(table)?;
+        self.store
+            .get(&metadata_key(table))?
+            .ok_or_else(|| RelationalError::TableNotFound(table.to_owned()))
+            .and_then(|data| decode_metadata(&data))
+    }
+}
+
+const METADATA_PREFIX: &str = "_meta:table:";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TableMetadata {
+    schema: Schema,
+    next_row_id: u64,
+    indexes: BTreeSet<String>,
+}
+
+impl TableMetadata {
+    fn new(schema: Schema) -> Self {
+        Self {
+            schema,
+            next_row_id: 1,
+            indexes: BTreeSet::new(),
+        }
+    }
+}
+
+fn metadata_key(table: &str) -> String {
+    format!("{METADATA_PREFIX}{table}")
+}
+
+fn encode_metadata(metadata: &TableMetadata) -> Result<TensorData, RelationalError> {
+    let mut data = TensorData::new();
+    data.insert(
+        "metadata",
+        TensorValue::Scalar(ScalarValue::Bytes(
+            serde_json::to_vec(metadata).map_err(|error| codec_error(&error))?,
+        )),
+    )?;
+    Ok(data)
+}
+
+fn decode_metadata(data: &TensorData) -> Result<TableMetadata, RelationalError> {
+    let Some(TensorValue::Scalar(ScalarValue::Bytes(bytes))) = data.get("metadata") else {
+        return Err(RelationalError::CorruptData(
+            "table metadata payload is missing".into(),
+        ));
+    };
+    serde_json::from_slice(bytes).map_err(|error| codec_error(&error))
+}
+
+fn codec_error(error: &serde_json::Error) -> RelationalError {
+    RelationalError::Codec(error.to_string())
+}
+
+fn check_cancellation(should_cancel: &mut impl FnMut() -> bool) -> Result<(), RelationalError> {
+    if should_cancel() {
+        Err(RelationalError::ExecutionInterrupted)
+    } else {
+        Ok(())
+    }
+}
+
 fn validate_identifier(value: &str) -> Result<(), RelationalError> {
     if !value.is_empty()
         && value
@@ -182,6 +325,9 @@ fn validate_identifier(value: &str) -> Result<(), RelationalError> {
 /// Errors raised by relational operations.
 #[derive(Debug, Error)]
 pub enum RelationalError {
+    /// Cooperative query execution was interrupted before a result or mutation.
+    #[error("relational execution was interrupted")]
+    ExecutionInterrupted,
     /// An identifier contains unsupported characters or is empty.
     #[error("invalid identifier `{0}`")]
     InvalidIdentifier(String),
@@ -191,4 +337,22 @@ pub enum RelationalError {
     /// Column names must be unique.
     #[error("duplicate column `{0}`")]
     DuplicateColumn(String),
+    /// The requested table already exists.
+    #[error("table `{0}` already exists")]
+    TableExists(String),
+    /// The requested table does not exist.
+    #[error("table `{0}` does not exist")]
+    TableNotFound(String),
+    /// Stored data violates an engine invariant.
+    #[error("corrupt relational data: {0}")]
+    CorruptData(String),
+    /// Encoding or decoding failed.
+    #[error("relational codec failed: {0}")]
+    Codec(String),
+    /// Tensor field validation failed.
+    #[error(transparent)]
+    Tensor(#[from] moirai_core_types::TensorDataError),
+    /// Storage failed.
+    #[error(transparent)]
+    Store(#[from] StoreError),
 }
