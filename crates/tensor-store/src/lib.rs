@@ -47,6 +47,94 @@ pub trait KeyValueStore: Clone + Send + Sync + 'static {
     ///
     /// Returns an error when storage cannot be accessed.
     fn scan_prefix(&self, prefix: &str) -> Result<Vec<(String, TensorData)>, StoreError>;
+    /// Applies mutations as one logical operation and returns previous values.
+    ///
+    /// The default implementation records inverse operations and rolls back a
+    /// partially applied batch when a mutation fails. Stores with a stronger
+    /// native atomicity mechanism should override this method.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a key is invalid, a mutation fails, or rollback
+    /// cannot restore the prior state.
+    fn apply_batch(
+        &self,
+        mutations: &[StoreMutation],
+    ) -> Result<Vec<Option<TensorData>>, StoreError> {
+        for mutation in mutations {
+            validate_mutation(mutation)?;
+        }
+
+        let mut previous = Vec::with_capacity(mutations.len());
+        let mut undo = Vec::with_capacity(mutations.len());
+        for mutation in mutations {
+            let result = match mutation {
+                StoreMutation::Put { key, value } => self.put(key.clone(), value.clone()),
+                StoreMutation::Delete { key } => self.delete(key),
+            };
+            match result {
+                Ok(old_value) => {
+                    if let Some(inverse) = mutation.inverse(old_value.clone()) {
+                        undo.push(inverse);
+                    }
+                    previous.push(old_value);
+                }
+                Err(error) => {
+                    for inverse in undo.iter().rev() {
+                        let rollback = match inverse {
+                            StoreMutation::Put { key, value } => {
+                                self.put(key.clone(), value.clone()).map(|_| ())
+                            }
+                            StoreMutation::Delete { key } => self.delete(key).map(|_| ()),
+                        };
+                        if rollback.is_err() {
+                            return Err(StoreError::RollbackFailed);
+                        }
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        Ok(previous)
+    }
+}
+
+/// A single operation in an atomic storage batch.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StoreMutation {
+    /// Insert or replace a record.
+    Put {
+        /// Record key.
+        key: String,
+        /// New record value.
+        value: TensorData,
+    },
+    /// Delete a record if it exists.
+    Delete {
+        /// Record key.
+        key: String,
+    },
+}
+
+impl StoreMutation {
+    fn key(&self) -> &str {
+        match self {
+            Self::Put { key, .. } | Self::Delete { key } => key,
+        }
+    }
+
+    fn inverse(&self, previous: Option<TensorData>) -> Option<Self> {
+        match previous {
+            Some(value) => Some(Self::Put {
+                key: self.key().to_owned(),
+                value,
+            }),
+            None if matches!(self, Self::Put { .. }) => Some(Self::Delete {
+                key: self.key().to_owned(),
+            }),
+            None => None,
+        }
+    }
 }
 
 /// A cloneable, thread-safe, ordered in-memory store.
@@ -118,6 +206,23 @@ impl KeyValueStore for MemoryStore {
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect())
     }
+    fn apply_batch(
+        &self,
+        mutations: &[StoreMutation],
+    ) -> Result<Vec<Option<TensorData>>, StoreError> {
+        for mutation in mutations {
+            validate_mutation(mutation)?;
+        }
+        let mut records = self.records.write().map_err(|_| StoreError::LockPoisoned)?;
+        let mut previous = Vec::with_capacity(mutations.len());
+        for mutation in mutations {
+            previous.push(match mutation {
+                StoreMutation::Put { key, value } => records.insert(key.clone(), value.clone()),
+                StoreMutation::Delete { key } => records.remove(key),
+            });
+        }
+        Ok(previous)
+    }
 }
 
 /// Validates a storage key against the supported envelope.
@@ -153,6 +258,19 @@ pub fn validate_value(value: &TensorData) -> Result<(), StoreError> {
     serde_json::to_writer(&mut writer, value).map_err(|_| StoreError::RecordTooLarge {
         maximum: MAX_RECORD_BYTES,
     })?;
+    Ok(())
+}
+
+/// Validates every key and value carried by a storage mutation.
+///
+/// # Errors
+///
+/// Returns an error when the mutation exceeds the supported envelope.
+pub fn validate_mutation(mutation: &StoreMutation) -> Result<(), StoreError> {
+    validate_key(mutation.key())?;
+    if let StoreMutation::Put { value, .. } = mutation {
+        validate_value(value)?;
+    }
     Ok(())
 }
 
@@ -217,4 +335,7 @@ pub enum StoreError {
     /// A panic occurred while the in-memory store lock was held.
     #[error("store lock is poisoned")]
     LockPoisoned,
+    /// An inverse operation failed while restoring a partially applied batch.
+    #[error("storage batch rollback failed")]
+    RollbackFailed,
 }
