@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use moirai_core_types::{ScalarValue, TensorData, TensorValue};
-use moirai_tensor_store::{KeyValueStore, StoreError};
+use moirai_tensor_store::{KeyValueStore, StoreError, StoreMutation};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -103,6 +103,10 @@ impl Schema {
     pub fn columns(&self) -> &[Column] {
         &self.columns
     }
+
+    fn column(&self, name: &str) -> Option<&Column> {
+        self.columns.iter().find(|column| column.name == name)
+    }
 }
 
 /// A set of named relational values.
@@ -165,6 +169,27 @@ impl RowId {
     #[must_use]
     pub const fn get(self) -> u64 {
         self.0
+    }
+}
+
+/// A row returned by a table operation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredRow {
+    id: RowId,
+    row: Row,
+}
+
+impl StoredRow {
+    /// Returns the row identifier.
+    #[must_use]
+    pub const fn id(&self) -> RowId {
+        self.id
+    }
+
+    /// Borrows the row values.
+    #[must_use]
+    pub const fn row(&self) -> &Row {
+        &self.row
     }
 }
 
@@ -246,6 +271,95 @@ impl<S: KeyValueStore> RelationalEngine<S> {
             .collect()
     }
 
+    /// Inserts one row and returns its allocated identifier.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid data, exhausted identifiers, or storage
+    /// failure.
+    pub fn insert(&self, table: &str, row: Row) -> Result<RowId, RelationalError> {
+        self.insert_batch(table, vec![row])?
+            .into_iter()
+            .next()
+            .ok_or_else(|| RelationalError::CorruptData("single insert returned no id".into()))
+    }
+
+    /// Inserts every row atomically and returns allocated identifiers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid data, exhausted identifiers, or storage
+    /// failure. Failed batches leave table state unchanged.
+    pub fn insert_batch(&self, table: &str, rows: Vec<Row>) -> Result<Vec<RowId>, RelationalError> {
+        self.insert_batch_with_cancellation(table, rows, || false)
+    }
+
+    /// Inserts every row atomically while cooperatively observing cancellation.
+    ///
+    /// All row and index mutations remain staged until the final cancellation
+    /// check and one atomic store batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RelationalError::ExecutionInterrupted`] when `should_cancel`
+    /// requests cancellation. Otherwise returns the same errors as
+    /// [`Self::insert_batch`].
+    pub fn insert_batch_with_cancellation(
+        &self,
+        table: &str,
+        rows: Vec<Row>,
+        mut should_cancel: impl FnMut() -> bool,
+    ) -> Result<Vec<RowId>, RelationalError> {
+        check_cancellation(&mut should_cancel)?;
+        let mut metadata = self.metadata(table)?;
+        let mut canonical = Vec::with_capacity(rows.len());
+        for row in rows {
+            check_cancellation(&mut should_cancel)?;
+            canonical.push(validate_row(&metadata.schema, &row)?);
+        }
+        if canonical.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut ids = Vec::with_capacity(canonical.len());
+        let mut mutations = Vec::with_capacity(canonical.len() + 1);
+        for row in &canonical {
+            check_cancellation(&mut should_cancel)?;
+            let id = RowId(metadata.next_row_id);
+            metadata.next_row_id = metadata
+                .next_row_id
+                .checked_add(1)
+                .ok_or(RelationalError::IdentifierExhausted)?;
+            let key = row_key(table, id);
+            mutations.push(StoreMutation::Put {
+                key,
+                value: encode_row(row)?,
+            });
+            ids.push(id);
+        }
+        mutations.push(StoreMutation::Put {
+            key: metadata_key(table),
+            value: encode_metadata(&metadata)?,
+        });
+        check_cancellation(&mut should_cancel)?;
+        self.store.apply_batch(&mutations)?;
+        Ok(ids)
+    }
+
+    /// Fetches a row by identifier.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the table is missing, storage fails, or stored data
+    /// is malformed.
+    pub fn get(&self, table: &str, id: RowId) -> Result<Option<StoredRow>, RelationalError> {
+        self.metadata(table)?;
+        self.store
+            .get(&row_key(table, id))?
+            .map(|data| decode_row(&data).map(|row| StoredRow { id, row }))
+            .transpose()
+    }
+
     fn metadata(&self, table: &str) -> Result<TableMetadata, RelationalError> {
         validate_identifier(table)?;
         self.store
@@ -272,6 +386,76 @@ impl TableMetadata {
             indexes: BTreeSet::new(),
         }
     }
+}
+
+fn table_prefix(table: &str) -> String {
+    format!("table:{table}:")
+}
+
+fn row_prefix(table: &str) -> String {
+    format!("{}row:", table_prefix(table))
+}
+
+fn row_key(table: &str, id: RowId) -> String {
+    format!("{}{:020}", row_prefix(table), id.get())
+}
+
+fn encode_row(row: &Row) -> Result<TensorData, RelationalError> {
+    let mut data = TensorData::new();
+    for (name, value) in &row.values {
+        data.insert(name.clone(), TensorValue::Scalar(value.clone()))?;
+    }
+    Ok(data)
+}
+
+fn decode_row(data: &TensorData) -> Result<Row, RelationalError> {
+    let mut row = Row::new();
+    for (name, value) in data.iter() {
+        let TensorValue::Scalar(value) = value else {
+            return Err(RelationalError::CorruptData(
+                "row contains a non-scalar value".into(),
+            ));
+        };
+        row.values.insert(name.to_owned(), value.clone());
+    }
+    Ok(row)
+}
+
+fn validate_row(schema: &Schema, row: &Row) -> Result<Row, RelationalError> {
+    for name in row.values.keys() {
+        if schema.column(name).is_none() {
+            return Err(RelationalError::UnknownColumn(name.clone()));
+        }
+    }
+    let mut canonical = Row::new();
+    for column in schema.columns() {
+        let value = row.get(column.name()).cloned().unwrap_or(Value::Null);
+        if matches!(value, Value::Null) {
+            if !column.is_nullable() {
+                return Err(RelationalError::MissingOrNullColumn(
+                    column.name().to_owned(),
+                ));
+            }
+        } else if !matches_column_type(&value, column.column_type()) {
+            return Err(RelationalError::TypeMismatch {
+                column: column.name().to_owned(),
+                expected: column.column_type(),
+            });
+        }
+        canonical.values.insert(column.name().to_owned(), value);
+    }
+    Ok(canonical)
+}
+
+fn matches_column_type(value: &Value, column_type: ColumnType) -> bool {
+    matches!(
+        (value, column_type),
+        (Value::Int(_), ColumnType::Integer)
+            | (Value::Float(_), ColumnType::Float)
+            | (Value::String(_), ColumnType::String)
+            | (Value::Bool(_), ColumnType::Bool)
+            | (Value::Bytes(_), ColumnType::Bytes)
+    )
 }
 
 fn metadata_key(table: &str) -> String {
@@ -343,6 +527,23 @@ pub enum RelationalError {
     /// The requested table does not exist.
     #[error("table `{0}` does not exist")]
     TableNotFound(String),
+    /// A row or condition refers to an unknown column.
+    #[error("unknown column `{0}`")]
+    UnknownColumn(String),
+    /// A required column is missing or null.
+    #[error("column `{0}` is required and cannot be null")]
+    MissingOrNullColumn(String),
+    /// A value does not match its declared type.
+    #[error("column `{column}` requires type {expected:?}")]
+    TypeMismatch {
+        /// Column name.
+        column: String,
+        /// Required type.
+        expected: ColumnType,
+    },
+    /// No additional row identifier can be allocated.
+    #[error("row identifier space is exhausted")]
+    IdentifierExhausted,
     /// Stored data violates an engine invariant.
     #[error("corrupt relational data: {0}")]
     CorruptData(String),

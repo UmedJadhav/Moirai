@@ -12,6 +12,91 @@ fn schema() -> Schema {
     .unwrap()
 }
 
+fn named_row(name: &str) -> Row {
+    let mut row = Row::new();
+    row.insert("name", Value::String(name.into())).unwrap();
+    row
+}
+
+#[test]
+fn row_batches_canonicalize_nullable_values_and_reopen_allocators() {
+    let store = MemoryStore::new();
+    let engine = RelationalEngine::new(store.clone());
+    let schema = Schema::new(vec![
+        Column::new("name", ColumnType::String, false).unwrap(),
+        Column::new("age", ColumnType::Integer, true).unwrap(),
+    ])
+    .unwrap();
+    engine.create_table("people", schema).unwrap();
+    let ids = engine
+        .insert_batch("people", vec![named_row("Ada"), named_row("Grace")])
+        .unwrap();
+    assert_eq!(ids, [RowId::new(1), RowId::new(2)]);
+    let reopened = RelationalEngine::new(store);
+    let stored = reopened.get("people", ids[0]).unwrap().unwrap();
+    assert_eq!(stored.id(), ids[0]);
+    assert_eq!(stored.row().get("name"), Some(&Value::String("Ada".into())));
+    assert_eq!(stored.row().get("age"), Some(&Value::Null));
+    assert_eq!(
+        reopened.insert("people", named_row("Edsger")).unwrap(),
+        RowId::new(3)
+    );
+    assert_eq!(reopened.get("people", RowId::new(9)).unwrap(), None);
+    assert!(reopened.insert_batch("people", vec![]).unwrap().is_empty());
+}
+
+#[test]
+fn invalid_rows_cancelled_batches_and_store_rejection_preserve_allocator() {
+    let store = MemoryStore::new();
+    let engine = RelationalEngine::new(store.clone());
+    engine.create_table("people", schema()).unwrap();
+    let before = store.scan_prefix("").unwrap();
+    assert!(matches!(
+        engine.insert_batch("people", vec![named_row("Ada"), Row::new()]),
+        Err(RelationalError::MissingOrNullColumn(_))
+    ));
+    let mut wrong = Row::new();
+    wrong.insert("name", Value::Int(1)).unwrap();
+    assert!(matches!(
+        engine.insert("people", wrong),
+        Err(RelationalError::TypeMismatch { .. })
+    ));
+    let mut unknown = named_row("Ada");
+    unknown.insert("extra", Value::Bool(true)).unwrap();
+    assert!(matches!(
+        engine.insert("people", unknown),
+        Err(RelationalError::UnknownColumn(_))
+    ));
+    for cancel_at in 1..=6 {
+        let mut calls = 0;
+        assert!(matches!(
+            engine.insert_batch_with_cancellation(
+                "people",
+                vec![named_row("Ada"), named_row("Grace")],
+                || {
+                    calls += 1;
+                    calls == cancel_at
+                }
+            ),
+            Err(RelationalError::ExecutionInterrupted)
+        ));
+        assert_eq!(calls, cancel_at);
+        assert_eq!(store.scan_prefix("").unwrap(), before);
+    }
+    let oversized = named_row(&"x".repeat(moirai_tensor_store::MAX_RECORD_BYTES));
+    assert!(matches!(
+        engine.insert_batch("people", vec![named_row("Ada"), oversized]),
+        Err(RelationalError::Store(
+            moirai_tensor_store::StoreError::RecordTooLarge { .. }
+        ))
+    ));
+    assert_eq!(store.scan_prefix("").unwrap(), before);
+    assert_eq!(
+        engine.insert("people", named_row("Grace")).unwrap(),
+        RowId::new(1)
+    );
+}
+
 #[test]
 fn tables_reopen_from_store_metadata_in_lexical_order() {
     let store = MemoryStore::new();
@@ -79,6 +164,33 @@ fn malformed_metadata_returns_typed_errors() {
         engine.schema("people"),
         Err(RelationalError::Codec(_))
     ));
+}
+
+#[test]
+fn exhausted_allocator_rejects_batch_without_publishing_a_row() {
+    let store = MemoryStore::new();
+    let engine = RelationalEngine::new(store.clone());
+    engine.create_table("people", schema()).unwrap();
+    let data = store.get("_meta:table:people").unwrap().unwrap();
+    let Some(TensorValue::Scalar(Value::Bytes(bytes))) = data.get("metadata") else {
+        panic!("expected metadata bytes");
+    };
+    let mut metadata: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+    metadata["next_row_id"] = u64::MAX.into();
+    let mut exhausted = TensorData::new();
+    exhausted
+        .insert(
+            "metadata",
+            TensorValue::Scalar(Value::Bytes(serde_json::to_vec(&metadata).unwrap())),
+        )
+        .unwrap();
+    store.put("_meta:table:people".into(), exhausted).unwrap();
+    let before = store.scan_prefix("").unwrap();
+    assert!(matches!(
+        engine.insert("people", named_row("Ada")),
+        Err(RelationalError::IdentifierExhausted)
+    ));
+    assert_eq!(store.scan_prefix("").unwrap(), before);
 }
 
 #[test]
