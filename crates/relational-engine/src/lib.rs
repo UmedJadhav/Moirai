@@ -1588,9 +1588,35 @@ pub enum RelationalError {
 
 #[cfg(test)]
 mod invariant_tests {
+    use std::cell::Cell;
+
     use moirai_tensor_store::MemoryStore;
 
     use super::*;
+
+    #[test]
+    fn cancellation_interrupts_row_scan_before_result_publication() {
+        let engine = RelationalEngine::new(MemoryStore::new());
+        engine.create_table("people", schema()).expect("table");
+        engine
+            .insert_batch(
+                "people",
+                vec![row("ada", 1), row("grace", 2), row("linus", 3)],
+            )
+            .expect("rows");
+        let checks = Cell::new(0_usize);
+
+        let error = engine
+            .select_limited_with_cancellation("people", &Condition::True, 10, || {
+                let next = checks.get() + 1;
+                checks.set(next);
+                next >= 3
+            })
+            .expect_err("scan must be interrupted");
+
+        assert!(matches!(error, RelationalError::ExecutionInterrupted));
+        assert!(checks.get() >= 3);
+    }
 
     #[test]
     fn invariant_code_catalog_has_exact_order_and_labels() {
@@ -1639,12 +1665,122 @@ mod invariant_tests {
         row
     }
 
+    fn violation_code(error: RelationalError) -> RelationalInvariantCode {
+        match error {
+            RelationalError::InvariantViolation(violation) => violation.code(),
+            other => panic!("expected invariant violation, got {other}"),
+        }
+    }
+
     fn audit_codes(report: &RelationalInvariantReport) -> Vec<RelationalInvariantCode> {
         report
             .violations()
             .iter()
             .map(RelationalInvariantViolation::code)
             .collect()
+    }
+
+    fn inject_record_violations(store: &MemoryStore, engine: &RelationalEngine<MemoryStore>) {
+        engine
+            .create_table("a_allocator", schema())
+            .expect("create allocator table");
+        engine
+            .insert("a_allocator", row("ada", 1))
+            .expect("insert allocator row");
+        let mut allocator_metadata = engine.metadata("a_allocator").expect("metadata");
+        allocator_metadata.next_row_id = 1;
+        store
+            .put(
+                metadata_key("a_allocator"),
+                encode_metadata(&allocator_metadata).expect("encode allocator metadata"),
+            )
+            .expect("inject allocator regression");
+
+        let mut invalid_index_metadata = TableMetadata::new(schema());
+        invalid_index_metadata.indexes.insert("missing".to_owned());
+        store
+            .put(
+                metadata_key("b_bad_index_definition"),
+                encode_metadata(&invalid_index_metadata).expect("encode index metadata"),
+            )
+            .expect("inject invalid index definition");
+        store
+            .put(
+                metadata_key("bad-name"),
+                encode_metadata(&TableMetadata::new(schema())).expect("encode table metadata"),
+            )
+            .expect("inject invalid table identifier");
+
+        let mut row_metadata = TableMetadata::new(schema());
+        row_metadata.next_row_id = 2;
+        store
+            .put(
+                metadata_key("c_bad_row_identifier"),
+                encode_metadata(&row_metadata).expect("encode row metadata"),
+            )
+            .expect("inject row metadata");
+        store
+            .put(
+                "table:c_bad_row_identifier:row:1".to_owned(),
+                encode_row(&row("grace", 2)).expect("encode row"),
+            )
+            .expect("inject noncanonical row key");
+        store
+            .put(
+                metadata_key("d_bad_row_schema"),
+                encode_metadata(&row_metadata).expect("encode row metadata"),
+            )
+            .expect("inject malformed row metadata");
+        store
+            .put(
+                row_key("d_bad_row_schema", RowId::new(1)),
+                TensorData::new(),
+            )
+            .expect("inject malformed row");
+    }
+
+    fn inject_index_violations(store: &MemoryStore, engine: &RelationalEngine<MemoryStore>) {
+        engine
+            .create_table("e_missing_index", schema())
+            .expect("create missing-index table");
+        engine
+            .insert("e_missing_index", row("katherine", 3))
+            .expect("insert indexed row");
+        engine
+            .create_index("e_missing_index", "rank")
+            .expect("create missing index");
+        store
+            .delete(
+                &index_key("e_missing_index", "rank", &Value::Int(3)).expect("missing index key"),
+            )
+            .expect("remove required index entry");
+
+        engine
+            .create_table("f_orphan_index", schema())
+            .expect("create orphan-index table");
+        engine
+            .create_index("f_orphan_index", "rank")
+            .expect("create orphan index");
+        store
+            .put(
+                index_key("f_orphan_index", "rank", &Value::Int(4)).expect("orphan index key"),
+                encode_index_pointers(&[]),
+            )
+            .expect("inject orphan index entry");
+
+        engine
+            .create_table("g_malformed_index", schema())
+            .expect("create malformed-index table");
+        engine
+            .create_index("g_malformed_index", "rank")
+            .expect("create malformed index");
+        store
+            .put(
+                index_key("g_malformed_index", "rank", &Value::Int(5))
+                    .expect("malformed index key"),
+                TensorData::new(),
+            )
+            .expect("inject malformed index entry");
     }
 
     #[test]
@@ -1675,6 +1811,53 @@ mod invariant_tests {
         assert_eq!(populated.index_entries(), 2);
         assert!(populated.is_valid());
         assert_eq!(engine.audit_invariants().expect("repeat audit"), populated);
+    }
+
+    #[test]
+    fn audit_aggregates_every_violation_class_in_deterministic_order() {
+        let store = MemoryStore::new();
+        let engine = RelationalEngine::new(store.clone());
+        inject_record_violations(&store, &engine);
+        inject_index_violations(&store, &engine);
+        store
+            .put(metadata_key("h_bad_schema"), TensorData::new())
+            .expect("inject malformed metadata");
+        store
+            .put(
+                "table:ghost:row:00000000000000000001".to_owned(),
+                TensorData::new(),
+            )
+            .expect("inject unexpected record");
+
+        let report = engine.audit_invariants().expect("audit corrupt state");
+        assert_eq!(report.tables(), 9);
+        assert_eq!(report.rows(), 4);
+        assert_eq!(report.indexes(), 4);
+        assert_eq!(report.index_entries(), 2);
+        assert_eq!(
+            audit_codes(&report),
+            [
+                RelationalInvariantCode::IdentifierAllocator,
+                RelationalInvariantCode::IndexDefinition,
+                RelationalInvariantCode::TableIdentifier,
+                RelationalInvariantCode::RowIdentifier,
+                RelationalInvariantCode::RowSchema,
+                RelationalInvariantCode::IndexContents,
+                RelationalInvariantCode::IndexContents,
+                RelationalInvariantCode::IndexContents,
+                RelationalInvariantCode::Schema,
+                RelationalInvariantCode::UnexpectedRecord,
+            ]
+        );
+        assert!(!report.is_valid());
+        assert_eq!(
+            engine.audit_invariants().expect("repeat corrupt audit"),
+            report
+        );
+        assert_eq!(
+            violation_code(engine.check_invariants().expect_err("check must fail")),
+            RelationalInvariantCode::IdentifierAllocator
+        );
     }
 
     #[test]
@@ -1710,35 +1893,170 @@ mod invariant_tests {
     }
 
     #[test]
-    fn empty_report_and_typed_violation_preserve_context() {
-        let report = RelationalInvariantReport::default();
+    fn invariant_report_is_deterministic_for_valid_state() {
+        let engine = RelationalEngine::new(MemoryStore::new());
         assert_eq!(
-            (
-                report.tables(),
-                report.rows(),
-                report.indexes(),
-                report.index_entries()
+            engine.check_invariants().expect("empty state is valid"),
+            RelationalInvariantReport::default()
+        );
+        engine
+            .create_table("people", schema())
+            .expect("create table");
+        engine
+            .insert_batch("people", vec![row("ada", 1), row("grace", 2)])
+            .expect("insert rows");
+        engine.create_index("people", "rank").expect("create index");
+
+        let report = engine.check_invariants().expect("state is valid");
+        assert_eq!(report.tables(), 1);
+        assert_eq!(report.rows(), 2);
+        assert_eq!(report.indexes(), 1);
+        assert_eq!(report.index_entries(), 2);
+        assert_eq!(engine.check_invariants().expect("repeat audit"), report);
+    }
+
+    #[test]
+    fn invariant_checker_classifies_schema_row_and_identifier_corruption() {
+        let store = MemoryStore::new();
+        let engine = RelationalEngine::new(store.clone());
+        engine
+            .create_table("people", schema())
+            .expect("create table");
+        engine.insert("people", row("ada", 1)).expect("insert row");
+
+        let mut incomplete = TensorData::new();
+        incomplete
+            .insert(
+                "name".to_owned(),
+                TensorValue::Scalar(Value::String("ada".to_owned())),
+            )
+            .expect("valid tensor field");
+        store
+            .put(row_key("people", RowId::new(1)), incomplete)
+            .expect("inject incomplete row");
+        assert_eq!(
+            violation_code(engine.check_invariants().expect_err("row must fail")),
+            RelationalInvariantCode::RowSchema
+        );
+
+        store
+            .put(
+                row_key("people", RowId::new(1)),
+                encode_row(&row("ada", 1)).expect("encode"),
+            )
+            .expect("restore row");
+        let mut metadata = engine.metadata("people").expect("metadata");
+        metadata.next_row_id = 1;
+        store
+            .put(
+                metadata_key("people"),
+                encode_metadata(&metadata).expect("encode"),
+            )
+            .expect("inject allocator");
+        assert_eq!(
+            violation_code(engine.check_invariants().expect_err("allocator must fail")),
+            RelationalInvariantCode::IdentifierAllocator
+        );
+
+        store
+            .put(
+                "_meta:table:bad-name".to_owned(),
+                encode_metadata(&TableMetadata::new(schema())).expect("encode"),
+            )
+            .expect("inject invalid identifier");
+        assert_eq!(
+            violation_code(engine.check_invariants().expect_err("identifier must fail")),
+            RelationalInvariantCode::TableIdentifier
+        );
+    }
+
+    #[test]
+    fn invariant_checker_detects_missing_index_and_orphan_records() {
+        let store = MemoryStore::new();
+        let engine = RelationalEngine::new(store.clone());
+        engine
+            .create_table("people", schema())
+            .expect("create table");
+        engine.insert("people", row("ada", 1)).expect("insert row");
+        engine.create_index("people", "rank").expect("create index");
+        let index_storage_key = index_key("people", "rank", &Value::Int(1)).expect("index key");
+        store.delete(&index_storage_key).expect("remove index");
+        assert_eq!(
+            violation_code(engine.check_invariants().expect_err("index must fail")),
+            RelationalInvariantCode::IndexContents
+        );
+
+        engine
+            .rebuild_index("people", "rank")
+            .expect("restore index");
+        store
+            .put(
+                "table:ghost:row:00000000000000000001".to_owned(),
+                TensorData::new(),
+            )
+            .expect("inject orphan");
+        assert_eq!(
+            violation_code(engine.check_invariants().expect_err("orphan must fail")),
+            RelationalInvariantCode::UnexpectedRecord
+        );
+    }
+
+    #[test]
+    fn invariant_checker_classifies_stored_schema_row_id_and_index_definition() {
+        let store = MemoryStore::new();
+        let engine = RelationalEngine::new(store.clone());
+        engine
+            .create_table("people", schema())
+            .expect("create table");
+        let mut metadata = engine.metadata("people").expect("metadata");
+        metadata.schema.columns.clear();
+        store
+            .put(
+                metadata_key("people"),
+                encode_metadata(&metadata).expect("encode metadata"),
+            )
+            .expect("inject schema");
+        assert_eq!(
+            violation_code(engine.check_invariants().expect_err("schema must fail")),
+            RelationalInvariantCode::Schema
+        );
+
+        let metadata = TableMetadata::new(schema());
+        store
+            .put(
+                metadata_key("people"),
+                encode_metadata(&metadata).expect("encode metadata"),
+            )
+            .expect("restore metadata");
+        store
+            .put(
+                "table:people:row:1".to_owned(),
+                encode_row(&row("ada", 1)).expect("encode row"),
+            )
+            .expect("inject row identifier");
+        assert_eq!(
+            violation_code(engine.check_invariants().expect_err("row id must fail")),
+            RelationalInvariantCode::RowIdentifier
+        );
+
+        store
+            .delete("table:people:row:1")
+            .expect("remove invalid row");
+        let mut metadata = TableMetadata::new(schema());
+        metadata.indexes.insert("missing".to_owned());
+        store
+            .put(
+                metadata_key("people"),
+                encode_metadata(&metadata).expect("encode metadata"),
+            )
+            .expect("inject index definition");
+        assert_eq!(
+            violation_code(
+                engine
+                    .check_invariants()
+                    .expect_err("index definition must fail")
             ),
-            (0, 0, 0, 0)
+            RelationalInvariantCode::IndexDefinition
         );
-        assert!(report.is_valid());
-        assert!(report.violations().is_empty());
-        let violation = RelationalInvariantViolation {
-            engine: "relational",
-            code: RelationalInvariantCode::RowSchema,
-            identifier: "table:people:row:00000000000000000001".into(),
-            message: "invalid row".into(),
-        };
-        assert_eq!(violation.engine(), "relational");
-        assert_eq!(violation.code(), RelationalInvariantCode::RowSchema);
-        assert_eq!(
-            violation.identifier(),
-            "table:people:row:00000000000000000001"
-        );
-        assert_eq!(violation.message(), "invalid row");
-        assert!(matches!(
-            RelationalError::from(violation),
-            RelationalError::InvariantViolation(_)
-        ));
     }
 }
