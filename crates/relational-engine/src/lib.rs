@@ -258,6 +258,19 @@ pub struct RelationalInvariantViolation {
 }
 
 impl RelationalInvariantViolation {
+    fn new(
+        code: RelationalInvariantCode,
+        identifier: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            engine: "relational",
+            code,
+            identifier: identifier.into(),
+            message: message.into(),
+        }
+    }
+
     /// Returns the engine that detected the violation.
     #[must_use]
     pub const fn engine(&self) -> &'static str {
@@ -328,6 +341,16 @@ impl RelationalInvariantReport {
     #[must_use]
     pub fn is_valid(&self) -> bool {
         self.violations.is_empty()
+    }
+
+    fn record_violation(
+        &mut self,
+        code: RelationalInvariantCode,
+        identifier: impl Into<String>,
+        message: impl Into<String>,
+    ) {
+        self.violations
+            .push(RelationalInvariantViolation::new(code, identifier, message));
     }
 }
 
@@ -404,6 +427,248 @@ impl<S: KeyValueStore> RelationalEngine<S> {
     #[must_use]
     pub const fn new(store: S) -> Self {
         Self { store }
+    }
+
+    /// Audits every relational table, row, equality index, and identifier allocator.
+    ///
+    /// Independent record failures do not stop the audit. Violations are returned
+    /// in deterministic storage-key and invariant order. Callers must prevent
+    /// concurrent writes or provide a store backed by one stable snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error only when storage cannot be inspected.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one ordered routine makes audit continuation and violation ordering explicit"
+    )]
+    pub fn audit_invariants(&self) -> Result<RelationalInvariantReport, RelationalError> {
+        let metadata_records = self.store.scan_prefix(METADATA_PREFIX)?;
+        let mut report = RelationalInvariantReport {
+            tables: metadata_records.len(),
+            ..RelationalInvariantReport::default()
+        };
+        let mut owned_keys = BTreeSet::new();
+        for (metadata_storage_key, data) in metadata_records {
+            owned_keys.insert(metadata_storage_key.clone());
+            let table = metadata_storage_key
+                .strip_prefix(METADATA_PREFIX)
+                .unwrap_or_default()
+                .to_owned();
+            if let Err(error) = validate_identifier(&table) {
+                report.record_violation(
+                    RelationalInvariantCode::TableIdentifier,
+                    &metadata_storage_key,
+                    error.to_string(),
+                );
+                continue;
+            }
+            let metadata = match decode_metadata(&data) {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    report.record_violation(
+                        RelationalInvariantCode::Schema,
+                        &table,
+                        error.to_string(),
+                    );
+                    continue;
+                }
+            };
+            let schema_is_valid = match validate_stored_schema(&metadata.schema) {
+                Ok(()) => true,
+                Err(message) => {
+                    report.record_violation(RelationalInvariantCode::Schema, &table, message);
+                    false
+                }
+            };
+            report.indexes = report.indexes.saturating_add(metadata.indexes.len());
+            let mut valid_indexes = BTreeSet::new();
+            for column in &metadata.indexes {
+                if schema_is_valid {
+                    if metadata.schema.column(column).is_some() {
+                        valid_indexes.insert(column.clone());
+                    } else {
+                        report.record_violation(
+                            RelationalInvariantCode::IndexDefinition,
+                            format!("{table}.{column}"),
+                            "index refers to an unknown column",
+                        );
+                    }
+                }
+            }
+
+            let mut max_row_id = None::<u64>;
+            let mut expected_indexes = BTreeMap::<String, Vec<String>>::new();
+            let row_records = self.store.scan_prefix(&row_prefix(&table))?;
+            report.rows = report.rows.saturating_add(row_records.len());
+            let mut index_expectations_complete = schema_is_valid;
+            for (key, row_data) in row_records {
+                owned_keys.insert(key.clone());
+                let id = match parse_row_id(&key) {
+                    Ok(id) => Some(id),
+                    Err(error) => {
+                        report.record_violation(
+                            RelationalInvariantCode::RowIdentifier,
+                            &key,
+                            error.to_string(),
+                        );
+                        None
+                    }
+                };
+                if id.is_some_and(|id| id.get() == 0 || row_key(&table, id) != key) {
+                    report.record_violation(
+                        RelationalInvariantCode::RowIdentifier,
+                        &key,
+                        "row key is not the canonical non-zero identifier encoding",
+                    );
+                }
+
+                let row = match decode_row(&row_data) {
+                    Ok(row) => Some(row),
+                    Err(error) => {
+                        report.record_violation(
+                            RelationalInvariantCode::RowSchema,
+                            &key,
+                            error.to_string(),
+                        );
+                        index_expectations_complete = false;
+                        None
+                    }
+                };
+                let canonical_row = if schema_is_valid {
+                    row.as_ref()
+                        .and_then(|row| match validate_row(&metadata.schema, row) {
+                            Ok(canonical) if canonical == *row => Some(row),
+                            Ok(_) => {
+                                report.record_violation(
+                                    RelationalInvariantCode::RowSchema,
+                                    &key,
+                                    "row does not contain the canonical schema field set",
+                                );
+                                index_expectations_complete = false;
+                                None
+                            }
+                            Err(error) => {
+                                report.record_violation(
+                                    RelationalInvariantCode::RowSchema,
+                                    &key,
+                                    error.to_string(),
+                                );
+                                index_expectations_complete = false;
+                                None
+                            }
+                        })
+                } else {
+                    None
+                };
+                if let Some(row) = canonical_row {
+                    for column in &valid_indexes {
+                        let Some(value) = row.get(column) else {
+                            report.record_violation(
+                                RelationalInvariantCode::RowSchema,
+                                &key,
+                                "row is missing an indexed column",
+                            );
+                            index_expectations_complete = false;
+                            continue;
+                        };
+                        expected_indexes
+                            .entry(index_key(&table, column, value)?)
+                            .or_default()
+                            .push(key.clone());
+                    }
+                }
+                if let Some(id) = id {
+                    max_row_id = Some(max_row_id.map_or(id.get(), |current| current.max(id.get())));
+                }
+            }
+
+            if metadata.next_row_id == 0
+                || max_row_id.is_some_and(|maximum| metadata.next_row_id <= maximum)
+            {
+                report.record_violation(
+                    RelationalInvariantCode::IdentifierAllocator,
+                    &table,
+                    "next row identifier does not exceed every stored row identifier",
+                );
+            }
+
+            for column in &metadata.indexes {
+                let index_records = self.store.scan_prefix(&index_prefix(&table, column))?;
+                report.index_entries = report.index_entries.saturating_add(index_records.len());
+                for (key, index_data) in index_records {
+                    owned_keys.insert(key.clone());
+                    let pointers = match decode_index_pointers(&index_data) {
+                        Ok(pointers) => pointers,
+                        Err(error) => {
+                            expected_indexes.remove(&key);
+                            report.record_violation(
+                                RelationalInvariantCode::IndexContents,
+                                &key,
+                                error.to_string(),
+                            );
+                            continue;
+                        }
+                    };
+                    if !valid_indexes.contains(column) {
+                        continue;
+                    }
+                    match expected_indexes.remove(&key) {
+                        Some(expected) if expected == pointers => {}
+                        Some(expected)
+                            if !index_expectations_complete
+                                && expected.iter().all(|required| {
+                                    pointers.iter().any(|actual| actual == required)
+                                }) => {}
+                        Some(_) => report.record_violation(
+                            RelationalInvariantCode::IndexContents,
+                            &key,
+                            "index pointers do not match authoritative rows",
+                        ),
+                        None if index_expectations_complete => report.record_violation(
+                            RelationalInvariantCode::IndexContents,
+                            &key,
+                            "index record has no matching authoritative row value",
+                        ),
+                        None => {}
+                    }
+                }
+            }
+            for (key, _) in expected_indexes {
+                report.record_violation(
+                    RelationalInvariantCode::IndexContents,
+                    key,
+                    "required index record is missing",
+                );
+            }
+        }
+
+        for (key, _) in self.store.scan_prefix("table:")? {
+            if !owned_keys.contains(&key) {
+                report.record_violation(
+                    RelationalInvariantCode::UnexpectedRecord,
+                    key,
+                    "record is not owned by a declared table structure",
+                );
+            }
+        }
+        Ok(report)
+    }
+
+    /// Checks every relational table, row, equality index, and identifier allocator.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RelationalError::InvariantViolation`] for the first deterministic
+    /// violation, or a storage error if state cannot be inspected. Use
+    /// [`Self::audit_invariants`] to collect every safe-to-continue violation.
+    pub fn check_invariants(&self) -> Result<RelationalInvariantReport, RelationalError> {
+        let report = self.audit_invariants()?;
+        if let Some(violation) = report.violations.first() {
+            Err(RelationalError::InvariantViolation(violation.clone()))
+        } else {
+            Ok(report)
+        }
     }
 
     /// Creates a table whose schema and identifier allocator are store-resident.
@@ -980,6 +1245,23 @@ impl TableMetadata {
     }
 }
 
+fn validate_stored_schema(schema: &Schema) -> Result<(), String> {
+    if schema.columns.is_empty() {
+        return Err("schema contains no columns".to_owned());
+    }
+    let mut names = BTreeSet::new();
+    for column in &schema.columns {
+        validate_identifier(&column.name).map_err(|error| error.to_string())?;
+        if !names.insert(column.name.as_str()) {
+            return Err(format!(
+                "schema contains duplicate column `{}`",
+                column.name
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn table_prefix(table: &str) -> String {
     format!("table:{table}:")
 }
@@ -1306,6 +1588,8 @@ pub enum RelationalError {
 
 #[cfg(test)]
 mod invariant_tests {
+    use moirai_tensor_store::MemoryStore;
+
     use super::*;
 
     #[test]
@@ -1336,6 +1620,92 @@ mod invariant_tests {
                 "identifier_allocator",
                 "unexpected_record",
             ]
+        );
+    }
+
+    fn schema() -> Schema {
+        Schema::new(vec![
+            Column::new("name", ColumnType::String, false).expect("valid column"),
+            Column::new("rank", ColumnType::Integer, false).expect("valid column"),
+        ])
+        .expect("valid schema")
+    }
+
+    fn row(name: &str, rank: i64) -> Row {
+        let mut row = Row::new();
+        row.insert("name", Value::String(name.to_owned()))
+            .expect("valid field");
+        row.insert("rank", Value::Int(rank)).expect("valid field");
+        row
+    }
+
+    fn audit_codes(report: &RelationalInvariantReport) -> Vec<RelationalInvariantCode> {
+        report
+            .violations()
+            .iter()
+            .map(RelationalInvariantViolation::code)
+            .collect()
+    }
+
+    #[test]
+    fn audit_reports_empty_minimal_and_populated_state_counts() {
+        let engine = RelationalEngine::new(MemoryStore::new());
+        let empty = engine.audit_invariants().expect("audit empty state");
+        assert_eq!(empty, RelationalInvariantReport::default());
+        assert!(empty.is_valid());
+
+        engine
+            .create_table("people", schema())
+            .expect("create table");
+        let minimal = engine.audit_invariants().expect("audit minimal state");
+        assert_eq!(minimal.tables(), 1);
+        assert_eq!(minimal.rows(), 0);
+        assert_eq!(minimal.indexes(), 0);
+        assert_eq!(minimal.index_entries(), 0);
+        assert!(minimal.is_valid());
+
+        engine
+            .insert_batch("people", vec![row("ada", 1), row("grace", 2)])
+            .expect("insert rows");
+        engine.create_index("people", "rank").expect("create index");
+        let populated = engine.audit_invariants().expect("audit populated state");
+        assert_eq!(populated.tables(), 1);
+        assert_eq!(populated.rows(), 2);
+        assert_eq!(populated.indexes(), 1);
+        assert_eq!(populated.index_entries(), 2);
+        assert!(populated.is_valid());
+        assert_eq!(engine.audit_invariants().expect("repeat audit"), populated);
+    }
+
+    #[test]
+    fn audit_reports_provable_index_failure_with_a_malformed_sibling_row() {
+        let store = MemoryStore::new();
+        let engine = RelationalEngine::new(store.clone());
+        engine
+            .create_table("people", schema())
+            .expect("create table");
+        engine
+            .insert_batch("people", vec![row("ada", 1), row("grace", 2)])
+            .expect("insert rows");
+        engine.create_index("people", "rank").expect("create index");
+        store
+            .put(row_key("people", RowId::new(1)), TensorData::new())
+            .expect("inject malformed row");
+        store
+            .delete(&index_key("people", "rank", &Value::Int(2)).expect("index key"))
+            .expect("remove required index entry");
+
+        let report = engine.audit_invariants().expect("audit state");
+        assert_eq!(
+            audit_codes(&report),
+            [
+                RelationalInvariantCode::RowSchema,
+                RelationalInvariantCode::IndexContents,
+            ]
+        );
+        assert_eq!(
+            report.violations()[1].message(),
+            "required index record is missing"
         );
     }
 
