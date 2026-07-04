@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/core-types", "crates/tensor-store", "crates/relational-engine"]
+members = ["crates/core-types", "crates/tensor-store", "crates/relational-engine", "crates/graph-engine"]
 exclude = ["fuzz"]
 resolver = "3"
 

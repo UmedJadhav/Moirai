@@ -326,6 +326,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "moirai-graph-engine"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "moirai-relational-engine"
 version = "0.1.0"
 dependencies = [
