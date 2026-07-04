@@ -1,6 +1,6 @@
 //! A labeled property graph over the shared tensor store.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use moirai_core_types::{ScalarValue, TensorData, TensorValue};
 use moirai_tensor_store::{KeyValueStore, StoreError, StoreMutation};
@@ -12,6 +12,9 @@ pub type Properties = BTreeMap<String, ScalarValue>;
 
 /// Maximum number of graph entities stored in one database.
 pub const MAX_GRAPH_ENTITIES: usize = 250_000;
+
+/// Maximum number of graph edges stored in one database.
+pub const MAX_GRAPH_EDGES: usize = 1_000_000;
 
 /// A stable graph node identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -46,6 +49,55 @@ impl EdgeId {
     #[must_use]
     pub const fn get(self) -> u64 {
         self.0
+    }
+}
+
+/// A labeled edge between two nodes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Edge {
+    id: EdgeId,
+    from: NodeId,
+    to: NodeId,
+    label: String,
+    directed: bool,
+    properties: Properties,
+}
+
+impl Edge {
+    /// Returns the edge identifier.
+    #[must_use]
+    pub const fn id(&self) -> EdgeId {
+        self.id
+    }
+
+    /// Returns the source endpoint.
+    #[must_use]
+    pub const fn from(&self) -> NodeId {
+        self.from
+    }
+
+    /// Returns the destination endpoint.
+    #[must_use]
+    pub const fn to(&self) -> NodeId {
+        self.to
+    }
+
+    /// Returns the edge label.
+    #[must_use]
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    /// Reports whether the edge has a direction.
+    #[must_use]
+    pub const fn is_directed(&self) -> bool {
+        self.directed
+    }
+
+    /// Returns edge properties.
+    #[must_use]
+    pub const fn properties(&self) -> &Properties {
+        &self.properties
     }
 }
 
@@ -383,6 +435,183 @@ impl<S: KeyValueStore> GraphEngine<S> {
 }
 
 const METADATA_KEY: &str = "_meta:graph";
+const EDGE_PREFIX: &str = "graph:edge:";
+
+#[derive(Serialize, Deserialize)]
+struct EdgeRecord {
+    id: u64,
+    from: u64,
+    to: u64,
+    label: String,
+    directed: bool,
+    properties: Properties,
+}
+
+impl<S: KeyValueStore> GraphEngine<S> {
+    /// Creates an edge after verifying both endpoints.
+    ///
+    /// Parallel edges and self-loops are allowed. Adjacency lists contain an
+    /// edge identifier at most once.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for missing endpoints, an empty label, invalid
+    /// properties, exhausted edge capacity or identifiers, or a storage
+    /// failure.
+    pub fn create_edge(
+        &self,
+        from: NodeId,
+        to: NodeId,
+        label: impl Into<String>,
+        directed: bool,
+        properties: Properties,
+    ) -> Result<Edge, GraphError> {
+        if self.node(from)?.is_none() {
+            return Err(GraphError::NodeNotFound(from));
+        }
+        if self.node(to)?.is_none() {
+            return Err(GraphError::NodeNotFound(to));
+        }
+        let label = label.into();
+        validate_label(&label)?;
+        validate_properties(&properties)?;
+        ensure_graph_capacity(
+            count_graph_edges(&self.store)?,
+            MAX_GRAPH_EDGES,
+            GraphResource::Edges,
+        )?;
+        let mut metadata = self.metadata()?;
+        let id = EdgeId(metadata.next_edge_id);
+        metadata.next_edge_id = metadata
+            .next_edge_id
+            .checked_add(1)
+            .ok_or(GraphError::IdentifierExhausted)?;
+        let edge = Edge {
+            id,
+            from,
+            to,
+            label,
+            directed,
+            properties,
+        };
+        let edge_key = edge_key(id);
+        let mut adjacency = BTreeMap::new();
+        for key in adjacency_keys(&edge) {
+            let pointers = self.adjacency_by_key(&key)?;
+            adjacency.insert(key, pointers);
+        }
+        for pointers in adjacency.values_mut() {
+            insert_sorted_unique(pointers, edge_key.clone());
+        }
+        let mut mutations = vec![StoreMutation::Put {
+            key: edge_key,
+            value: encode_edge(&edge)?,
+        }];
+        mutations.extend(
+            adjacency
+                .into_iter()
+                .map(|(key, pointers)| StoreMutation::Put {
+                    key,
+                    value: encode_adjacency(&pointers),
+                }),
+        );
+        mutations.push(StoreMutation::Put {
+            key: METADATA_KEY.to_owned(),
+            value: encode_metadata(&metadata)?,
+        });
+        self.store.apply_batch(&mutations)?;
+        Ok(edge)
+    }
+
+    /// Fetches an edge by identifier.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed stored data or storage failure.
+    pub fn edge(&self, id: EdgeId) -> Result<Option<Edge>, GraphError> {
+        self.store
+            .get(&edge_key(id))?
+            .map(|data| decode_edge(&data))
+            .transpose()
+    }
+
+    fn adjacency_by_key(&self, key: &str) -> Result<Vec<String>, GraphError> {
+        self.store
+            .get(key)?
+            .map_or_else(|| Ok(Vec::new()), |data| decode_adjacency(&data))
+    }
+}
+
+fn edge_key(id: EdgeId) -> String {
+    format!("{EDGE_PREFIX}{:020}", id.get())
+}
+
+fn adjacency_keys(edge: &Edge) -> BTreeSet<String> {
+    let mut keys = BTreeSet::from([outgoing_key(edge.from), incoming_key(edge.to)]);
+    if !edge.directed {
+        keys.insert(outgoing_key(edge.to));
+        keys.insert(incoming_key(edge.from));
+    }
+    keys
+}
+
+fn count_graph_edges<S: KeyValueStore>(store: &S) -> Result<usize, StoreError> {
+    let edges = store.scan_prefix(EDGE_PREFIX)?.len();
+    let unified = store.scan_prefix("unified/edge/")?.len();
+    Ok(edges.saturating_add(unified))
+}
+
+fn encode_edge(edge: &Edge) -> Result<TensorData, GraphError> {
+    encode_json_field(
+        "edge",
+        &EdgeRecord {
+            id: edge.id.get(),
+            from: edge.from.get(),
+            to: edge.to.get(),
+            label: edge.label.clone(),
+            directed: edge.directed,
+            properties: edge.properties.clone(),
+        },
+    )
+}
+
+fn decode_edge(data: &TensorData) -> Result<Edge, GraphError> {
+    let record: EdgeRecord = decode_json_field(data, "edge")?;
+    Ok(Edge {
+        id: EdgeId(record.id),
+        from: NodeId(record.from),
+        to: NodeId(record.to),
+        label: record.label,
+        directed: record.directed,
+        properties: record.properties,
+    })
+}
+
+fn decode_adjacency(data: &TensorData) -> Result<Vec<String>, GraphError> {
+    let Some(TensorValue::Pointers(pointers)) = data.get("edges") else {
+        return Err(GraphInvariantViolation::new(
+            GraphInvariantCode::AdjacencyContents,
+            "edges",
+            "adjacency edge list is missing",
+        )
+        .into());
+    };
+    if pointers.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return Err(GraphInvariantViolation::new(
+            GraphInvariantCode::AdjacencyContents,
+            "edges",
+            "adjacency edge list is not sorted and unique",
+        )
+        .into());
+    }
+    Ok(pointers.clone())
+}
+
+fn insert_sorted_unique(values: &mut Vec<String>, value: String) {
+    if let Err(position) = values.binary_search(&value) {
+        values.insert(position, value);
+    }
+}
 const NODE_PREFIX: &str = "graph:node:";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -581,6 +810,172 @@ impl std::fmt::Display for GraphResource {
 #[cfg(test)]
 mod invariant_tests {
     use super::*;
+
+    #[test]
+    fn edge_creation_persists_direction_parallel_edges_and_self_loops() {
+        let store = MemoryStore::new();
+        let engine = GraphEngine::new(store.clone());
+        let a = engine.create_node("node", Properties::new()).unwrap().id();
+        let b = engine.create_node("node", Properties::new()).unwrap().id();
+        let directed = engine
+            .create_edge(a, b, "next", true, Properties::new())
+            .unwrap();
+        assert_eq!(
+            (directed.id(), directed.from(), directed.to()),
+            (EdgeId::new(1), a, b)
+        );
+        assert_eq!(directed.label(), "next");
+        assert!(directed.is_directed());
+        assert!(directed.properties().is_empty());
+        let raw = store
+            .get("graph:edge:00000000000000000001")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            raw.get("edge"),
+            Some(&TensorValue::Scalar(ScalarValue::Bytes(
+                br#"{"id":1,"from":1,"to":2,"label":"next","directed":true,"properties":{}}"#
+                    .to_vec()
+            )))
+        );
+        assert_eq!(
+            engine.adjacency_by_key(&outgoing_key(a)).unwrap(),
+            vec![edge_key(directed.id())]
+        );
+        assert!(
+            engine
+                .adjacency_by_key(&incoming_key(a))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            engine
+                .adjacency_by_key(&outgoing_key(b))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            engine.adjacency_by_key(&incoming_key(b)).unwrap(),
+            vec![edge_key(directed.id())]
+        );
+        let parallel = engine
+            .create_edge(a, b, "peer", false, Properties::new())
+            .unwrap();
+        let loop_edge = engine
+            .create_edge(a, a, "self", false, Properties::new())
+            .unwrap();
+        assert!(!parallel.is_directed());
+        assert_eq!(
+            engine.adjacency_by_key(&outgoing_key(a)).unwrap(),
+            vec![
+                edge_key(directed.id()),
+                edge_key(parallel.id()),
+                edge_key(loop_edge.id())
+            ]
+        );
+        assert_eq!(
+            engine.adjacency_by_key(&incoming_key(a)).unwrap(),
+            vec![edge_key(parallel.id()), edge_key(loop_edge.id())]
+        );
+        assert_eq!(
+            engine.adjacency_by_key(&outgoing_key(b)).unwrap(),
+            vec![edge_key(parallel.id())]
+        );
+        assert_eq!(
+            engine.adjacency_by_key(&incoming_key(b)).unwrap(),
+            vec![edge_key(directed.id()), edge_key(parallel.id())]
+        );
+        let reopened = GraphEngine::new(store);
+        assert_eq!(reopened.edge(parallel.id()).unwrap(), Some(parallel));
+        assert!(reopened.edge(EdgeId::new(99)).unwrap().is_none());
+        assert_eq!(
+            reopened
+                .create_edge(b, a, "back", true, Properties::new())
+                .unwrap()
+                .id(),
+            EdgeId::new(4)
+        );
+    }
+
+    #[test]
+    fn edge_creation_rolls_back_every_batch_step_and_reuses_the_identifier() {
+        for (directed, steps) in [(true, 4), (false, 6)] {
+            for fail_at in 1..=steps {
+                let store = InjectedStore::new(MemoryStore::new());
+                let engine = GraphEngine::new(store.clone());
+                let a = engine.create_node("node", Properties::new()).unwrap().id();
+                let b = engine.create_node("node", Properties::new()).unwrap().id();
+                let before = store.scan_prefix("").unwrap();
+                store.arm(fail_at);
+                assert!(matches!(
+                    engine.create_edge(a, b, "edge", directed, Properties::new()),
+                    Err(GraphError::Store(StoreError::LockPoisoned))
+                ));
+                store.disarm();
+                assert_eq!(store.scan_prefix("").unwrap(), before);
+                assert_eq!(
+                    engine
+                        .create_edge(a, b, "edge", directed, Properties::new())
+                        .unwrap()
+                        .id(),
+                    EdgeId::new(1)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn edge_creation_rejects_bad_endpoints_labels_properties_and_adjacency() {
+        let store = MemoryStore::new();
+        let engine = GraphEngine::new(store.clone());
+        let a = engine.create_node("node", Properties::new()).unwrap().id();
+        let before = store.scan_prefix("").unwrap();
+        for (from, to) in [(a, NodeId::new(99)), (NodeId::new(99), a)] {
+            assert!(matches!(
+                engine.create_edge(from, to, "edge", true, Properties::new()),
+                Err(GraphError::NodeNotFound(_))
+            ));
+        }
+        assert!(matches!(
+            engine.create_edge(a, a, "", true, Properties::new()),
+            Err(GraphError::EmptyLabel)
+        ));
+        assert!(matches!(
+            engine.create_edge(
+                a,
+                a,
+                "edge",
+                true,
+                BTreeMap::from([(String::new(), ScalarValue::Null)])
+            ),
+            Err(GraphError::InvalidPropertyName(_))
+        ));
+        assert_eq!(store.scan_prefix("").unwrap(), before);
+        store
+            .put(outgoing_key(a), encode_adjacency(&["z".into(), "a".into()]))
+            .unwrap();
+        let corrupt = store.scan_prefix("").unwrap();
+        assert!(
+            matches!(engine.create_edge(a, a, "edge", true, Properties::new()), Err(GraphError::InvariantViolation(violation)) if violation.code() == GraphInvariantCode::AdjacencyContents)
+        );
+        assert_eq!(store.scan_prefix("").unwrap(), corrupt);
+        assert_eq!(count_graph_edges(&store).unwrap(), 0);
+        store
+            .put("unified/edge/reserved".into(), TensorData::new())
+            .unwrap();
+        assert_eq!(count_graph_edges(&store).unwrap(), 1);
+        assert!(
+            ensure_graph_capacity(MAX_GRAPH_EDGES - 1, MAX_GRAPH_EDGES, GraphResource::Edges)
+                .is_ok()
+        );
+        assert!(matches!(
+            ensure_graph_capacity(MAX_GRAPH_EDGES, MAX_GRAPH_EDGES, GraphResource::Edges),
+            Err(GraphError::ResourceLimitExceeded {
+                resource: GraphResource::Edges,
+                maximum: MAX_GRAPH_EDGES
+            })
+        ));
+    }
 
     #[test]
     fn node_replacement_is_exact_and_rejections_preserve_state() {
