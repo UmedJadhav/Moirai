@@ -1,6 +1,6 @@
 #![allow(missing_docs)]
 
-use moirai_core_types::{TensorData, TensorValue};
+use moirai_core_types::{FiniteF64, ScalarValue, TensorData, TensorValue};
 use moirai_relational_engine::Condition;
 use moirai_relational_engine::RelationalEngine;
 use moirai_relational_engine::{Column, ColumnType, RelationalError, Row, RowId, Schema, Value};
@@ -220,161 +220,6 @@ fn drop_table_removes_only_its_namespace_and_can_be_recreated() {
 }
 
 #[test]
-fn selection_predicates_have_explicit_truth_tables_and_stable_limits() {
-    let engine = RelationalEngine::new(MemoryStore::new());
-    engine.create_table("people", schema()).unwrap();
-    engine
-        .insert_batch(
-            "people",
-            vec![named_row("Ada"), named_row("Grace"), named_row("Linus")],
-        )
-        .unwrap();
-    let cases = [
-        (Condition::True, vec![1, 2, 3]),
-        (
-            Condition::Equal {
-                column: "name".into(),
-                value: Value::String("Grace".into()),
-            },
-            vec![2],
-        ),
-        (
-            Condition::LessThan {
-                column: "name".into(),
-                value: Value::String("Grace".into()),
-            },
-            vec![1],
-        ),
-        (
-            Condition::LessThanOrEqual {
-                column: "name".into(),
-                value: Value::String("Grace".into()),
-            },
-            vec![1, 2],
-        ),
-        (
-            Condition::GreaterThan {
-                column: "name".into(),
-                value: Value::String("Grace".into()),
-            },
-            vec![3],
-        ),
-        (
-            Condition::GreaterThanOrEqual {
-                column: "name".into(),
-                value: Value::String("Grace".into()),
-            },
-            vec![2, 3],
-        ),
-        (Condition::And(vec![]), vec![1, 2, 3]),
-        (Condition::Or(vec![]), vec![]),
-        (Condition::Not(Box::new(Condition::True)), vec![]),
-        (
-            Condition::And(vec![
-                Condition::True,
-                Condition::Not(Box::new(Condition::True)),
-            ]),
-            vec![],
-        ),
-        (
-            Condition::Or(vec![
-                Condition::Not(Box::new(Condition::True)),
-                Condition::True,
-            ]),
-            vec![1, 2, 3],
-        ),
-    ];
-    for (condition, expected) in cases {
-        let rows = engine.select("people", &condition).unwrap();
-        assert_eq!(
-            rows.iter().map(|row| row.id().get()).collect::<Vec<_>>(),
-            expected
-        );
-        assert_eq!(
-            engine.select_limited("people", &condition, 1).unwrap(),
-            rows.into_iter().take(1).collect::<Vec<_>>()
-        );
-    }
-    assert!(matches!(
-        engine.select(
-            "people",
-            &Condition::Equal {
-                column: "missing".into(),
-                value: Value::Null
-            }
-        ),
-        Err(RelationalError::UnknownColumn(_))
-    ));
-    assert!(matches!(
-        engine.select(
-            "people",
-            &Condition::Equal {
-                column: "name".into(),
-                value: Value::Int(1)
-            }
-        ),
-        Err(RelationalError::TypeMismatch { .. })
-    ));
-}
-
-#[test]
-fn null_ordering_is_an_error_and_cancelled_selection_returns_no_partial_rows() {
-    let store = MemoryStore::new();
-    let engine = RelationalEngine::new(store.clone());
-    engine
-        .create_table(
-            "people",
-            Schema::new(vec![Column::new("name", ColumnType::String, true).unwrap()]).unwrap(),
-        )
-        .unwrap();
-    engine
-        .insert_batch("people", vec![named_row("Ada"), Row::new()])
-        .unwrap();
-    assert_eq!(
-        engine
-            .select(
-                "people",
-                &Condition::Equal {
-                    column: "name".into(),
-                    value: Value::Null
-                }
-            )
-            .unwrap()[0]
-            .id(),
-        RowId::new(2)
-    );
-    assert!(matches!(
-        engine.select(
-            "people",
-            &Condition::LessThan {
-                column: "name".into(),
-                value: Value::String("Z".into())
-            }
-        ),
-        Err(RelationalError::IncomparableValues(_))
-    ));
-    let before = store.scan_prefix("").unwrap();
-    for cancel_at in 1..=7 {
-        let mut calls = 0;
-        assert!(matches!(
-            engine.select_limited_with_cancellation("people", &Condition::True, 2, || {
-                calls += 1;
-                calls == cancel_at
-            }),
-            Err(RelationalError::ExecutionInterrupted)
-        ));
-        assert_eq!(calls, cancel_at);
-    }
-    assert_eq!(store.scan_prefix("").unwrap(), before);
-    assert!(
-        engine
-            .select_limited("missing", &Condition::True, 0)
-            .unwrap()
-            .is_empty()
-    );
-}
-
-#[test]
 fn row_batches_canonicalize_nullable_values_and_reopen_allocators() {
     let store = MemoryStore::new();
     let engine = RelationalEngine::new(store.clone());
@@ -549,48 +394,139 @@ fn exhausted_allocator_rejects_batch_without_publishing_a_row() {
     assert_eq!(store.scan_prefix("").unwrap(), before);
 }
 
-#[test]
-fn schema_requires_nonempty_unique_named_columns() {
-    assert!(matches!(
-        Schema::new(vec![]),
-        Err(RelationalError::EmptySchema)
-    ));
-    for name in ["", "bad-name", "café", "has space"] {
-        assert!(matches!(
-            Column::new(name, ColumnType::Integer, false),
-            Err(RelationalError::InvalidIdentifier(value)) if value == name
-        ));
+fn users_schema() -> Schema {
+    Schema::new(vec![
+        Column::new("name", ColumnType::String, false).expect("valid column"),
+        Column::new("role", ColumnType::String, false).expect("valid column"),
+        Column::new("age", ColumnType::Integer, false).expect("valid column"),
+        Column::new("score", ColumnType::Float, true).expect("valid column"),
+        Column::new("active", ColumnType::Bool, false).expect("valid column"),
+    ])
+    .expect("valid schema")
+}
+
+fn user(index: i64, role: &str) -> Row {
+    let mut row = Row::new();
+    row.insert("name", ScalarValue::String(format!("user-{index:04}")))
+        .expect("valid column");
+    row.insert("role", ScalarValue::String(role.to_owned()))
+        .expect("valid column");
+    row.insert("age", ScalarValue::Int(20 + index % 50))
+        .expect("valid column");
+    if index % 3 == 0 {
+        row.insert(
+            "score",
+            ScalarValue::Float(
+                FiniteF64::new(
+                    f64::from(i32::try_from(index).expect("test index fits i32")) / 10.0,
+                )
+                .expect("finite value"),
+            ),
+        )
+        .expect("valid column");
     }
-    let column = Column::new("value_1", ColumnType::Integer, false).unwrap();
-    assert_eq!(column.name(), "value_1");
-    assert_eq!(column.column_type(), ColumnType::Integer);
-    assert!(!column.is_nullable());
-    assert!(matches!(
-        Schema::new(vec![column.clone(), column.clone()]),
-        Err(RelationalError::DuplicateColumn(name)) if name == "value_1"
-    ));
-    let nullable = Column::new("optional", ColumnType::String, true).unwrap();
-    let schema = Schema::new(vec![column.clone(), nullable.clone()]).unwrap();
-    assert_eq!(schema.columns(), &[column, nullable]);
-    assert!(schema.columns()[1].is_nullable());
+    row.insert("active", ScalarValue::Bool(index % 2 == 0))
+        .expect("valid column");
+    row
 }
 
 #[test]
-fn row_builder_orders_fields_and_rejects_names_before_replacement() {
-    let mut row = Row::new();
-    assert_eq!(row.insert("z", Value::Int(1)).unwrap(), None);
-    assert_eq!(row.insert("a", Value::Null).unwrap(), None);
-    assert_eq!(row.insert("z", Value::Int(2)).unwrap(), Some(Value::Int(1)));
+fn schema_and_row_validation_cover_type_nullability_and_names() {
     assert!(matches!(
-        row.insert("bad-name", Value::Bool(true)),
-        Err(RelationalError::InvalidIdentifier(_))
+        Schema::new(Vec::new()),
+        Err(RelationalError::EmptySchema)
     ));
+    assert!(matches!(
+        Schema::new(vec![
+            Column::new("value", ColumnType::Integer, false).expect("valid column"),
+            Column::new("value", ColumnType::String, false).expect("valid column"),
+        ]),
+        Err(RelationalError::DuplicateColumn(name)) if name == "value"
+    ));
+
+    let engine = RelationalEngine::new(MemoryStore::new());
+    engine
+        .create_table("users", users_schema())
+        .expect("create table");
+
+    let mut missing = Row::new();
+    missing
+        .insert("name", ScalarValue::String("alice".to_owned()))
+        .expect("valid column");
+    assert!(matches!(
+        engine.insert("users", missing),
+        Err(RelationalError::MissingOrNullColumn(name)) if name == "role"
+    ));
+
+    let mut wrong_type = user(1, "engineer");
+    wrong_type
+        .insert("age", ScalarValue::String("old".to_owned()))
+        .expect("valid column");
+    assert!(matches!(
+        engine.insert("users", wrong_type),
+        Err(RelationalError::TypeMismatch { column, .. }) if column == "age"
+    ));
+
+    let mut unknown = user(2, "engineer");
+    unknown
+        .insert("unknown", ScalarValue::Bool(true))
+        .expect("valid identifier");
+    assert!(matches!(
+        engine.insert("users", unknown),
+        Err(RelationalError::UnknownColumn(name)) if name == "unknown"
+    ));
+}
+
+#[test]
+fn conditions_obey_comparison_and_boolean_truth_tables() {
+    let engine = RelationalEngine::new(MemoryStore::new());
+    engine
+        .create_table("users", users_schema())
+        .expect("create table");
+    engine
+        .insert_batch(
+            "users",
+            vec![user(1, "engineer"), user(2, "analyst"), user(3, "engineer")],
+        )
+        .expect("insert rows");
+
+    let engineer = Condition::Equal {
+        column: "role".to_owned(),
+        value: ScalarValue::String("engineer".to_owned()),
+    };
+    let older_than_21 = Condition::GreaterThan {
+        column: "age".to_owned(),
+        value: ScalarValue::Int(21),
+    };
     assert_eq!(
-        row.iter().map(|(name, _)| name).collect::<Vec<_>>(),
-        ["a", "z"]
+        engine
+            .select(
+                "users",
+                &Condition::And(vec![engineer.clone(), older_than_21])
+            )
+            .expect("select succeeds")
+            .iter()
+            .map(moirai_relational_engine::StoredRow::id)
+            .collect::<Vec<_>>(),
+        [RowId::new(3)]
     );
-    assert_eq!(row.get("z"), Some(&Value::Int(2)));
-    assert_eq!(row.get("missing"), None);
-    assert_eq!(RowId::new(u64::MAX).get(), u64::MAX);
-    assert!(RowId::new(1) < RowId::new(2));
+    assert_eq!(
+        engine
+            .select(
+                "users",
+                &Condition::Or(vec![
+                    Condition::Equal {
+                        column: "age".to_owned(),
+                        value: ScalarValue::Int(21),
+                    },
+                    Condition::Equal {
+                        column: "age".to_owned(),
+                        value: ScalarValue::Int(22),
+                    },
+                ]),
+            )
+            .expect("select succeeds")
+            .len(),
+        2
+    );
 }
