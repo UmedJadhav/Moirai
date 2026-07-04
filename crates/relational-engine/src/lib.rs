@@ -180,6 +180,157 @@ pub struct StoredRow {
     row: Row,
 }
 
+macro_rules! define_relational_invariant_codes {
+    ($($(#[$attribute:meta])* $variant:ident = $discriminant:literal => $label:literal),+ $(,)?) => {
+        /// Stable categories reported by the relational invariant checker.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        #[non_exhaustive]
+        #[repr(u8)]
+        pub enum RelationalInvariantCode {
+            $(
+                $(#[$attribute])*
+                $variant = $discriminant,
+            )+
+        }
+
+        impl RelationalInvariantCode {
+            /// Number of relational invariant categories.
+            pub const COUNT: usize = [$(stringify!($variant)),+].len();
+
+            /// Every relational invariant category in deterministic audit order.
+            pub const ALL: [Self; Self::COUNT] = [$(Self::$variant),+];
+
+            /// Returns the stable machine-readable label for this category.
+            #[must_use]
+            pub const fn machine_label(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $label,)+
+                }
+            }
+        }
+
+        const _: () = {
+            let mut seen = [false; RelationalInvariantCode::COUNT];
+            let mut index = 0;
+            while index < RelationalInvariantCode::COUNT {
+                let discriminant = RelationalInvariantCode::ALL[index] as usize;
+                assert!(discriminant < RelationalInvariantCode::COUNT);
+                assert!(!seen[discriminant]);
+                seen[discriminant] = true;
+                index += 1;
+            }
+            index = 0;
+            while index < RelationalInvariantCode::COUNT {
+                assert!(seen[index]);
+                index += 1;
+            }
+        };
+    };
+}
+
+define_relational_invariant_codes! {
+    /// A table metadata key or its embedded table identity is invalid.
+    TableIdentifier = 0 => "table_identifier",
+    /// Stored table metadata or its schema is invalid.
+    Schema = 1 => "schema",
+    /// A row storage key or row identifier is invalid.
+    RowIdentifier = 2 => "row_identifier",
+    /// A stored row does not conform to its table schema.
+    RowSchema = 3 => "row_schema",
+    /// An equality-index declaration is invalid.
+    IndexDefinition = 4 => "index_definition",
+    /// Equality-index contents do not exactly match authoritative rows.
+    IndexContents = 5 => "index_contents",
+    /// The next row identifier could reuse an existing identifier.
+    IdentifierAllocator = 6 => "identifier_allocator",
+    /// A relational storage key is not owned by a declared table structure.
+    UnexpectedRecord = 7 => "unexpected_record",
+}
+
+/// Structured context for one relational invariant violation.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("{engine} invariant {code:?} at `{identifier}`: {message}")]
+pub struct RelationalInvariantViolation {
+    engine: &'static str,
+    code: RelationalInvariantCode,
+    identifier: String,
+    message: String,
+}
+
+impl RelationalInvariantViolation {
+    /// Returns the engine that detected the violation.
+    #[must_use]
+    pub const fn engine(&self) -> &'static str {
+        self.engine
+    }
+
+    /// Returns the stable machine-readable invariant code.
+    #[must_use]
+    pub const fn code(&self) -> RelationalInvariantCode {
+        self.code
+    }
+
+    /// Returns a safe storage key or logical identifier for the failing record.
+    #[must_use]
+    pub fn identifier(&self) -> &str {
+        &self.identifier
+    }
+
+    /// Returns the diagnostic message.
+    #[must_use]
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+/// Deterministic results from a complete relational invariant audit.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RelationalInvariantReport {
+    tables: usize,
+    rows: usize,
+    indexes: usize,
+    index_entries: usize,
+    violations: Vec<RelationalInvariantViolation>,
+}
+
+impl RelationalInvariantReport {
+    /// Returns the number of checked tables.
+    #[must_use]
+    pub const fn tables(&self) -> usize {
+        self.tables
+    }
+
+    /// Returns the number of checked rows.
+    #[must_use]
+    pub const fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// Returns the number of checked index definitions.
+    #[must_use]
+    pub const fn indexes(&self) -> usize {
+        self.indexes
+    }
+
+    /// Returns the number of checked index records.
+    #[must_use]
+    pub const fn index_entries(&self) -> usize {
+        self.index_entries
+    }
+
+    /// Returns violations in deterministic storage-key and invariant order.
+    #[must_use]
+    pub fn violations(&self) -> &[RelationalInvariantViolation] {
+        &self.violations
+    }
+
+    /// Reports whether the audited relational state satisfies every checked invariant.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.violations.is_empty()
+    }
+}
+
 impl StoredRow {
     /// Returns the row identifier.
     #[must_use]
@@ -1136,6 +1287,9 @@ pub enum RelationalError {
     /// A comparison includes null or mismatched value types.
     #[error("column `{0}` contains incomparable values")]
     IncomparableValues(String),
+    /// A complete relational audit found inconsistent stored state.
+    #[error(transparent)]
+    InvariantViolation(#[from] RelationalInvariantViolation),
     /// Stored data violates an engine invariant.
     #[error("corrupt relational data: {0}")]
     CorruptData(String),
@@ -1148,4 +1302,73 @@ pub enum RelationalError {
     /// Storage failed.
     #[error(transparent)]
     Store(#[from] StoreError),
+}
+
+#[cfg(test)]
+mod invariant_tests {
+    use super::*;
+
+    #[test]
+    fn invariant_code_catalog_has_exact_order_and_labels() {
+        assert_eq!(RelationalInvariantCode::COUNT, 8);
+        assert_eq!(
+            RelationalInvariantCode::ALL,
+            [
+                RelationalInvariantCode::TableIdentifier,
+                RelationalInvariantCode::Schema,
+                RelationalInvariantCode::RowIdentifier,
+                RelationalInvariantCode::RowSchema,
+                RelationalInvariantCode::IndexDefinition,
+                RelationalInvariantCode::IndexContents,
+                RelationalInvariantCode::IdentifierAllocator,
+                RelationalInvariantCode::UnexpectedRecord,
+            ]
+        );
+        assert_eq!(
+            RelationalInvariantCode::ALL.map(RelationalInvariantCode::machine_label),
+            [
+                "table_identifier",
+                "schema",
+                "row_identifier",
+                "row_schema",
+                "index_definition",
+                "index_contents",
+                "identifier_allocator",
+                "unexpected_record",
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_report_and_typed_violation_preserve_context() {
+        let report = RelationalInvariantReport::default();
+        assert_eq!(
+            (
+                report.tables(),
+                report.rows(),
+                report.indexes(),
+                report.index_entries()
+            ),
+            (0, 0, 0, 0)
+        );
+        assert!(report.is_valid());
+        assert!(report.violations().is_empty());
+        let violation = RelationalInvariantViolation {
+            engine: "relational",
+            code: RelationalInvariantCode::RowSchema,
+            identifier: "table:people:row:00000000000000000001".into(),
+            message: "invalid row".into(),
+        };
+        assert_eq!(violation.engine(), "relational");
+        assert_eq!(violation.code(), RelationalInvariantCode::RowSchema);
+        assert_eq!(
+            violation.identifier(),
+            "table:people:row:00000000000000000001"
+        );
+        assert_eq!(violation.message(), "invalid row");
+        assert!(matches!(
+            RelationalError::from(violation),
+            RelationalError::InvariantViolation(_)
+        ));
+    }
 }
