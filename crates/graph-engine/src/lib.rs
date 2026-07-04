@@ -1,6 +1,14 @@
 //! A labeled property graph over the shared tensor store.
 
+use std::collections::BTreeMap;
+
+use moirai_core_types::{ScalarValue, TensorData, TensorValue};
+use moirai_tensor_store::{KeyValueStore, StoreError};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+/// Ordered scalar properties attached to a graph element.
+pub type Properties = BTreeMap<String, ScalarValue>;
 
 /// A stable graph node identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -118,6 +126,19 @@ pub struct GraphInvariantViolation {
 }
 
 impl GraphInvariantViolation {
+    fn new(
+        code: GraphInvariantCode,
+        identifier: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            engine: "graph",
+            code,
+            identifier: identifier.into(),
+            message: message.into(),
+        }
+    }
+
     /// Returns the engine that detected the violation.
     #[must_use]
     pub const fn engine(&self) -> &'static str {
@@ -187,9 +208,169 @@ impl GraphInvariantReport {
 /// Compatibility name for the graph invariant report.
 pub type InvariantReport = GraphInvariantReport;
 
+/// A labeled property graph node.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Node {
+    id: NodeId,
+    label: String,
+    properties: Properties,
+}
+
+impl Node {
+    /// Returns the node identifier.
+    #[must_use]
+    pub const fn id(&self) -> NodeId {
+        self.id
+    }
+
+    /// Returns the node label.
+    #[must_use]
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    /// Returns node properties.
+    #[must_use]
+    pub const fn properties(&self) -> &Properties {
+        &self.properties
+    }
+}
+
+/// A graph engine backed entirely by a key-value store.
+#[derive(Debug, Clone)]
+pub struct GraphEngine<S> {
+    store: S,
+}
+
+impl<S: KeyValueStore> GraphEngine<S> {
+    /// Creates an engine over `store`.
+    #[must_use]
+    pub const fn new(store: S) -> Self {
+        Self { store }
+    }
+
+    /// Fetches a node by identifier.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed stored data or storage failure.
+    pub fn node(&self, id: NodeId) -> Result<Option<Node>, GraphError> {
+        self.store
+            .get(&node_key(id))?
+            .map(|data| decode_node(&data))
+            .transpose()
+    }
+}
+
+const NODE_PREFIX: &str = "graph:node:";
+
+#[derive(Serialize, Deserialize)]
+struct NodeRecord {
+    id: u64,
+    label: String,
+    properties: Properties,
+}
+
+fn node_key(id: NodeId) -> String {
+    format!("{NODE_PREFIX}{:020}", id.get())
+}
+
+fn decode_node(data: &TensorData) -> Result<Node, GraphError> {
+    let record: NodeRecord = decode_json_field(data, "node")?;
+    Ok(Node {
+        id: NodeId(record.id),
+        label: record.label,
+        properties: record.properties,
+    })
+}
+
+fn decode_json_field<T: for<'de> Deserialize<'de>>(
+    data: &TensorData,
+    name: &str,
+) -> Result<T, GraphError> {
+    let Some(TensorValue::Scalar(ScalarValue::Bytes(bytes))) = data.get(name) else {
+        let code = match name {
+            "node" => GraphInvariantCode::NodeRecord,
+            "edge" => GraphInvariantCode::EdgeRecord,
+            _ => GraphInvariantCode::IdentifierAllocator,
+        };
+        return Err(GraphInvariantViolation::new(
+            code,
+            name,
+            format!("record field `{name}` is missing"),
+        )
+        .into());
+    };
+    serde_json::from_slice(bytes).map_err(|error| codec_error(&error))
+}
+
+fn codec_error(error: &serde_json::Error) -> GraphError {
+    GraphError::Codec(error.to_string())
+}
+
+/// Errors raised by graph operations.
+#[derive(Debug, Error)]
+pub enum GraphError {
+    /// Stored graph state violates an invariant.
+    #[error(transparent)]
+    InvariantViolation(#[from] GraphInvariantViolation),
+    /// Encoding or decoding failed.
+    #[error("graph codec failed: {0}")]
+    Codec(String),
+    /// Storage failed.
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
 #[cfg(test)]
 mod invariant_tests {
     use super::*;
+
+    #[test]
+    fn node_reads_decode_canonical_bytes_and_preserve_missing_state() {
+        let store = moirai_tensor_store::MemoryStore::new();
+        let engine = GraphEngine::new(store.clone());
+        assert_eq!(engine.node(NodeId::new(1)).unwrap(), None);
+        let mut data = TensorData::new();
+        data.insert(
+            "node",
+            TensorValue::Scalar(ScalarValue::Bytes(
+                br#"{"id":1,"label":"person","properties":{"name":{"string":"Ada"}}}"#.to_vec(),
+            )),
+        )
+        .unwrap();
+        store
+            .put("graph:node:00000000000000000001".into(), data)
+            .unwrap();
+        let node = engine.node(NodeId::new(1)).unwrap().unwrap();
+        assert_eq!(node.id(), NodeId::new(1));
+        assert_eq!(node.label(), "person");
+        assert_eq!(
+            node.properties().get("name"),
+            Some(&ScalarValue::String("Ada".into()))
+        );
+    }
+
+    #[test]
+    fn malformed_node_payloads_return_typed_errors() {
+        let store = moirai_tensor_store::MemoryStore::new();
+        let engine = GraphEngine::new(store.clone());
+        let key = "graph:node:00000000000000000001";
+        store.put(key.into(), TensorData::new()).unwrap();
+        assert!(matches!(engine.node(NodeId::new(1)),
+            Err(GraphError::InvariantViolation(error)) if error.code() == GraphInvariantCode::NodeRecord));
+        let mut data = TensorData::new();
+        data.insert(
+            "node",
+            TensorValue::Scalar(ScalarValue::Bytes(b"{".to_vec())),
+        )
+        .unwrap();
+        store.put(key.into(), data).unwrap();
+        assert!(matches!(
+            engine.node(NodeId::new(1)),
+            Err(GraphError::Codec(_))
+        ));
+    }
 
     #[test]
     fn invariant_code_catalog_has_stable_inventory_and_labels() {
