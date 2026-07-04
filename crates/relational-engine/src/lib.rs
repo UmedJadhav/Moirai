@@ -391,7 +391,8 @@ impl<S: KeyValueStore> RelationalEngine<S> {
         }
 
         let mut ids = Vec::with_capacity(canonical.len());
-        let mut mutations = Vec::with_capacity(canonical.len() + 1);
+        let mut indexed_entries = BTreeMap::new();
+        let mut mutations = Vec::with_capacity(canonical.len() + metadata.indexes.len() + 1);
         for row in &canonical {
             check_cancellation(&mut should_cancel)?;
             let id = RowId(metadata.next_row_id);
@@ -400,12 +401,27 @@ impl<S: KeyValueStore> RelationalEngine<S> {
                 .checked_add(1)
                 .ok_or(RelationalError::IdentifierExhausted)?;
             let key = row_key(table, id);
+            for column in &metadata.indexes {
+                check_cancellation(&mut should_cancel)?;
+                let value = row.get(column).ok_or_else(|| {
+                    RelationalError::CorruptData("canonical row is missing a column".into())
+                })?;
+                self.add_index_pointer(table, column, value, &key, &mut indexed_entries)?;
+            }
             mutations.push(StoreMutation::Put {
                 key,
                 value: encode_row(row)?,
             });
             ids.push(id);
         }
+        mutations.extend(
+            indexed_entries
+                .into_iter()
+                .map(|(key, value)| StoreMutation::Put {
+                    key,
+                    value: encode_index_pointers(&value),
+                }),
+        );
         mutations.push(StoreMutation::Put {
             key: metadata_key(table),
             value: encode_metadata(&metadata)?,
@@ -445,7 +461,12 @@ impl<S: KeyValueStore> RelationalEngine<S> {
     ) -> Result<Vec<StoredRow>, RelationalError> {
         let metadata = self.metadata(table)?;
         validate_condition(&metadata.schema, condition)?;
-        let candidates = self.scan_rows(table)?;
+        let candidates = match condition {
+            Condition::Equal { column, value } if metadata.indexes.contains(column) => {
+                self.rows_from_index(table, column, value)?
+            }
+            _ => self.scan_rows(table)?,
+        };
         candidates
             .into_iter()
             .filter_map(|stored| match evaluate(condition, &stored.row) {
@@ -495,7 +516,12 @@ impl<S: KeyValueStore> RelationalEngine<S> {
         }
         let metadata = self.metadata(table)?;
         validate_condition(&metadata.schema, condition)?;
-        let candidates = self.scan_rows_with_cancellation(table, &mut should_cancel)?;
+        let candidates = match condition {
+            Condition::Equal { column, value } if metadata.indexes.contains(column) => {
+                self.rows_from_index_with_cancellation(table, column, value, &mut should_cancel)?
+            }
+            _ => self.scan_rows_with_cancellation(table, &mut should_cancel)?,
+        };
         let mut selected = Vec::with_capacity(limit.min(candidates.len()));
         for stored in candidates {
             check_cancellation(&mut should_cancel)?;
@@ -526,10 +552,22 @@ impl<S: KeyValueStore> RelationalEngine<S> {
         }
         let updated = validate_row(&metadata.schema, &updated)?;
         let key = row_key(table, id);
-        let mutations = vec![StoreMutation::Put {
+        let mut index_entries = BTreeMap::new();
+        for column in &metadata.indexes {
+            let old = stored.row.get(column).ok_or_else(|| {
+                RelationalError::CorruptData("stored row is missing an indexed column".into())
+            })?;
+            let new = updated.get(column).ok_or_else(|| {
+                RelationalError::CorruptData("updated row is missing an indexed column".into())
+            })?;
+            self.remove_index_pointer(table, column, old, &key, &mut index_entries)?;
+            self.add_index_pointer(table, column, new, &key, &mut index_entries)?;
+        }
+        let mut mutations = vec![StoreMutation::Put {
             key,
             value: encode_row(&updated)?,
         }];
+        mutations.extend(index_mutations(index_entries));
         self.store.apply_batch(&mutations)?;
         Ok(updated)
     }
@@ -540,14 +578,57 @@ impl<S: KeyValueStore> RelationalEngine<S> {
     ///
     /// Returns an error for malformed stored data or storage failure.
     pub fn delete(&self, table: &str, id: RowId) -> Result<Option<Row>, RelationalError> {
-        self.metadata(table)?;
+        let metadata = self.metadata(table)?;
         let Some(stored) = self.get(table, id)? else {
             return Ok(None);
         };
         let key = row_key(table, id);
-        let mutations = vec![StoreMutation::Delete { key }];
+        let mut index_entries = BTreeMap::new();
+        for column in &metadata.indexes {
+            let value = stored.row.get(column).ok_or_else(|| {
+                RelationalError::CorruptData("stored row is missing an indexed column".into())
+            })?;
+            self.remove_index_pointer(table, column, value, &key, &mut index_entries)?;
+        }
+        let mut mutations = vec![StoreMutation::Delete { key }];
+        mutations.extend(index_mutations(index_entries));
         self.store.apply_batch(&mutations)?;
         Ok(Some(stored.row))
+    }
+
+    /// Creates a rebuildable equality index.
+    ///
+    /// Returns `false` when the index already exists.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unknown column, malformed rows, or storage
+    /// failure.
+    pub fn create_index(&self, table: &str, column: &str) -> Result<bool, RelationalError> {
+        let mut metadata = self.metadata(table)?;
+        if metadata.schema.column(column).is_none() {
+            return Err(RelationalError::UnknownColumn(column.to_owned()));
+        }
+        if metadata.indexes.contains(column) {
+            return Ok(false);
+        }
+        metadata.indexes.insert(column.to_owned());
+        self.rebuild_index_with_metadata(table, column, &metadata)?;
+        Ok(true)
+    }
+
+    /// Rebuilds an equality index solely from authoritative rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the table or index is missing, rows are malformed,
+    /// or storage fails.
+    pub fn rebuild_index(&self, table: &str, column: &str) -> Result<(), RelationalError> {
+        let metadata = self.metadata(table)?;
+        if !metadata.indexes.contains(column) {
+            return Err(RelationalError::IndexNotFound(column.to_owned()));
+        }
+        self.rebuild_index_with_metadata(table, column, &metadata)
     }
 
     fn scan_rows(&self, table: &str) -> Result<Vec<StoredRow>, RelationalError> {
@@ -580,6 +661,144 @@ impl<S: KeyValueStore> RelationalEngine<S> {
             });
         }
         Ok(rows)
+    }
+
+    fn rows_from_index(
+        &self,
+        table: &str,
+        column: &str,
+        value: &Value,
+    ) -> Result<Vec<StoredRow>, RelationalError> {
+        let Some(data) = self.store.get(&index_key(table, column, value)?)? else {
+            return Ok(Vec::new());
+        };
+        decode_index_pointers(&data)?
+            .into_iter()
+            .map(|key| {
+                let id = parse_row_id(&key)?;
+                self.store
+                    .get(&key)?
+                    .ok_or_else(|| {
+                        RelationalError::CorruptData("index points to a missing row".into())
+                    })
+                    .and_then(|data| decode_row(&data))
+                    .map(|row| StoredRow { id, row })
+            })
+            .collect()
+    }
+
+    fn rows_from_index_with_cancellation(
+        &self,
+        table: &str,
+        column: &str,
+        value: &Value,
+        should_cancel: &mut impl FnMut() -> bool,
+    ) -> Result<Vec<StoredRow>, RelationalError> {
+        let Some(data) = self.store.get(&index_key(table, column, value)?)? else {
+            return Ok(Vec::new());
+        };
+        let pointers = decode_index_pointers(&data)?;
+        let mut rows = Vec::with_capacity(pointers.len());
+        for key in pointers {
+            check_cancellation(should_cancel)?;
+            let id = parse_row_id(&key)?;
+            let data = self.store.get(&key)?.ok_or_else(|| {
+                RelationalError::CorruptData("index points to a missing row".into())
+            })?;
+            rows.push(StoredRow {
+                id,
+                row: decode_row(&data)?,
+            });
+        }
+        Ok(rows)
+    }
+
+    fn add_index_pointer(
+        &self,
+        table: &str,
+        column: &str,
+        value: &Value,
+        row_key: &str,
+        entries: &mut BTreeMap<String, Vec<String>>,
+    ) -> Result<(), RelationalError> {
+        let key = index_key(table, column, value)?;
+        if !entries.contains_key(&key) {
+            let pointers = self
+                .store
+                .get(&key)?
+                .map_or_else(|| Ok(Vec::new()), |data| decode_index_pointers(&data))?;
+            entries.insert(key.clone(), pointers);
+        }
+        let pointers = entries.get_mut(&key).ok_or_else(|| {
+            RelationalError::CorruptData("index entry disappeared during mutation".into())
+        })?;
+        if let Err(position) = pointers.binary_search_by(|probe| probe.as_str().cmp(row_key)) {
+            pointers.insert(position, row_key.to_owned());
+        }
+        Ok(())
+    }
+
+    fn remove_index_pointer(
+        &self,
+        table: &str,
+        column: &str,
+        value: &Value,
+        row_key: &str,
+        entries: &mut BTreeMap<String, Vec<String>>,
+    ) -> Result<(), RelationalError> {
+        let key = index_key(table, column, value)?;
+        if !entries.contains_key(&key) {
+            let pointers = self
+                .store
+                .get(&key)?
+                .map_or_else(|| Ok(Vec::new()), |data| decode_index_pointers(&data))?;
+            entries.insert(key.clone(), pointers);
+        }
+        if let Some(pointers) = entries.get_mut(&key) {
+            if let Ok(position) = pointers.binary_search_by(|probe| probe.as_str().cmp(row_key)) {
+                pointers.remove(position);
+            }
+        }
+        Ok(())
+    }
+
+    fn rebuild_index_with_metadata(
+        &self,
+        table: &str,
+        column: &str,
+        metadata: &TableMetadata,
+    ) -> Result<(), RelationalError> {
+        let mut mutations = self
+            .store
+            .scan_prefix(&index_prefix(table, column))?
+            .into_iter()
+            .map(|(key, _)| StoreMutation::Delete { key })
+            .collect::<Vec<_>>();
+        let mut entries = BTreeMap::<String, Vec<String>>::new();
+        for (key, data) in self.store.scan_prefix(&row_prefix(table))? {
+            let row = decode_row(&data)?;
+            let value = row.get(column).ok_or_else(|| {
+                RelationalError::CorruptData("stored row is missing indexed column".into())
+            })?;
+            entries
+                .entry(index_key(table, column, value)?)
+                .or_default()
+                .push(key);
+        }
+        mutations.extend(
+            entries
+                .into_iter()
+                .map(|(key, pointers)| StoreMutation::Put {
+                    key,
+                    value: encode_index_pointers(&pointers),
+                }),
+        );
+        mutations.push(StoreMutation::Put {
+            key: metadata_key(table),
+            value: encode_metadata(metadata)?,
+        });
+        self.store.apply_batch(&mutations)?;
+        Ok(())
     }
 
     fn metadata(&self, table: &str) -> Result<TableMetadata, RelationalError> {
@@ -622,6 +841,29 @@ fn row_key(table: &str, id: RowId) -> String {
     format!("{}{:020}", row_prefix(table), id.get())
 }
 
+fn index_prefix(table: &str, column: &str) -> String {
+    format!("{}index:{column}:", table_prefix(table))
+}
+
+fn index_key(table: &str, column: &str, value: &Value) -> Result<String, RelationalError> {
+    let encoded = serde_json::to_vec(value).map_err(|error| codec_error(&error))?;
+    Ok(format!(
+        "{}{}",
+        index_prefix(table, column),
+        encode_hex(&encoded)
+    ))
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = String::with_capacity(bytes.len().saturating_mul(2));
+    for byte in bytes {
+        encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+        encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    encoded
+}
+
 fn encode_row(row: &Row) -> Result<TensorData, RelationalError> {
     let mut data = TensorData::new();
     for (name, value) in &row.values {
@@ -641,6 +883,22 @@ fn decode_row(data: &TensorData) -> Result<Row, RelationalError> {
         row.values.insert(name.to_owned(), value.clone());
     }
     Ok(row)
+}
+
+fn encode_index_pointers(pointers: &[String]) -> TensorData {
+    let mut data = TensorData::new();
+    data.insert("rows", TensorValue::Pointers(pointers.to_vec()))
+        .expect("constant field name is valid");
+    data
+}
+
+fn decode_index_pointers(data: &TensorData) -> Result<Vec<String>, RelationalError> {
+    let Some(TensorValue::Pointers(pointers)) = data.get("rows") else {
+        return Err(RelationalError::CorruptData(
+            "index pointer list is missing".into(),
+        ));
+    };
+    Ok(pointers.clone())
 }
 
 fn validate_row(schema: &Schema, row: &Row) -> Result<Row, RelationalError> {
@@ -794,6 +1052,19 @@ fn decode_metadata(data: &TensorData) -> Result<TableMetadata, RelationalError> 
     serde_json::from_slice(bytes).map_err(|error| codec_error(&error))
 }
 
+fn index_mutations(entries: BTreeMap<String, Vec<String>>) -> impl Iterator<Item = StoreMutation> {
+    entries.into_iter().map(|(key, pointers)| {
+        if pointers.is_empty() {
+            StoreMutation::Delete { key }
+        } else {
+            StoreMutation::Put {
+                key,
+                value: encode_index_pointers(&pointers),
+            }
+        }
+    })
+}
+
 fn codec_error(error: &serde_json::Error) -> RelationalError {
     RelationalError::Codec(error.to_string())
 }
@@ -853,6 +1124,9 @@ pub enum RelationalError {
         /// Required type.
         expected: ColumnType,
     },
+    /// The requested index does not exist.
+    #[error("index on column `{0}` does not exist")]
+    IndexNotFound(String),
     /// No additional row identifier can be allocated.
     #[error("row identifier space is exhausted")]
     IdentifierExhausted,

@@ -20,6 +20,137 @@ fn named_row(name: &str) -> Row {
 }
 
 #[test]
+fn equality_indexes_track_mutations_reopen_and_rebuild_from_rows() {
+    let store = MemoryStore::new();
+    let engine = RelationalEngine::new(store.clone());
+    engine.create_table("people", schema()).unwrap();
+    engine
+        .insert_batch(
+            "people",
+            vec![named_row("Ada"), named_row("Grace"), named_row("Ada")],
+        )
+        .unwrap();
+    assert!(matches!(
+        engine.rebuild_index("people", "name"),
+        Err(RelationalError::IndexNotFound(_))
+    ));
+    assert!(matches!(
+        engine.create_index("people", "missing"),
+        Err(RelationalError::UnknownColumn(_))
+    ));
+    assert!(engine.create_index("people", "name").unwrap());
+    assert!(!engine.create_index("people", "name").unwrap());
+    let ada = Condition::Equal {
+        column: "name".into(),
+        value: Value::String("Ada".into()),
+    };
+    let ids = |engine: &RelationalEngine<MemoryStore>| {
+        engine
+            .select("people", &ada)
+            .unwrap()
+            .iter()
+            .map(|row| row.id().get())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&engine), [1, 3]);
+    assert_eq!(
+        engine.select_limited("people", &ada, 1).unwrap()[0].id(),
+        RowId::new(1)
+    );
+    engine
+        .insert_batch("people", vec![named_row("Ada"), named_row("Ada")])
+        .unwrap();
+    engine
+        .update("people", RowId::new(2), named_row("Ada"))
+        .unwrap();
+    engine
+        .update("people", RowId::new(3), named_row("Grace"))
+        .unwrap();
+    engine
+        .update("people", RowId::new(4), named_row("Ada"))
+        .unwrap();
+    engine.delete("people", RowId::new(1)).unwrap();
+    let reopened = RelationalEngine::new(store.clone());
+    assert_eq!(ids(&reopened), [2, 4, 5]);
+    let healthy = store.scan_prefix("").unwrap();
+    let indexes = store.scan_prefix("table:people:index:name:").unwrap();
+    for (key, _) in &indexes {
+        store.delete(key).unwrap();
+    }
+    store
+        .put("table:people:index:name:orphan".into(), TensorData::new())
+        .unwrap();
+    assert!(ids(&reopened).is_empty());
+    reopened.rebuild_index("people", "name").unwrap();
+    assert_eq!(ids(&reopened), [2, 4, 5]);
+    assert_eq!(store.scan_prefix("").unwrap(), healthy);
+    for id in [2, 4, 5] {
+        reopened.delete("people", RowId::new(id)).unwrap();
+    }
+    assert!(ids(&reopened).is_empty());
+    assert_eq!(
+        store.scan_prefix("table:people:index:name:").unwrap().len(),
+        1
+    );
+    reopened.drop_table("people").unwrap();
+    assert!(store.scan_prefix("").unwrap().is_empty());
+}
+
+#[test]
+fn indexed_cancellation_and_malformed_rebuild_publish_nothing() {
+    let store = MemoryStore::new();
+    let engine = RelationalEngine::new(store.clone());
+    engine.create_table("people", schema()).unwrap();
+    engine
+        .insert_batch("people", vec![named_row("Ada"), named_row("Ada")])
+        .unwrap();
+    engine.create_index("people", "name").unwrap();
+    let before = store.scan_prefix("").unwrap();
+    for gate in 1..=8 {
+        let mut checks = 0;
+        assert!(matches!(
+            engine.insert_batch_with_cancellation(
+                "people",
+                vec![named_row("Ada"), named_row("Grace")],
+                || {
+                    checks += 1;
+                    checks == gate
+                }
+            ),
+            Err(RelationalError::ExecutionInterrupted)
+        ));
+        assert_eq!(store.scan_prefix("").unwrap(), before);
+    }
+    let ada = Condition::Equal {
+        column: "name".into(),
+        value: Value::String("Ada".into()),
+    };
+    for gate in 1..=5 {
+        let mut checks = 0;
+        assert!(matches!(
+            engine.select_limited_with_cancellation("people", &ada, 10, || {
+                checks += 1;
+                checks == gate
+            }),
+            Err(RelationalError::ExecutionInterrupted)
+        ));
+    }
+    let mut broken = TensorData::new();
+    broken
+        .insert("wrong", TensorValue::Scalar(Value::Int(1)))
+        .unwrap();
+    store
+        .put("table:people:row:00000000000000000001".into(), broken)
+        .unwrap();
+    let corrupt = store.scan_prefix("").unwrap();
+    assert!(matches!(
+        engine.rebuild_index("people", "name"),
+        Err(RelationalError::CorruptData(_))
+    ));
+    assert_eq!(store.scan_prefix("").unwrap(), corrupt);
+}
+
+#[test]
 fn updates_validate_complete_rows_and_deletes_do_not_reuse_identifiers() {
     let store = MemoryStore::new();
     let engine = RelationalEngine::new(store.clone());
