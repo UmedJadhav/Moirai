@@ -323,6 +323,63 @@ impl<S: KeyValueStore> GraphEngine<S> {
             |data| decode_metadata(&data),
         )
     }
+
+    /// Replaces all properties on a node.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the node is missing, properties are invalid, or
+    /// storage fails.
+    pub fn update_node_properties(
+        &self,
+        id: NodeId,
+        properties: Properties,
+    ) -> Result<Node, GraphError> {
+        validate_properties(&properties)?;
+        let mut node = self.node(id)?.ok_or(GraphError::NodeNotFound(id))?;
+        node.properties = properties;
+        self.store.put(node_key(id), encode_node(&node)?)?;
+        Ok(node)
+    }
+
+    /// Returns every node in ascending identifier order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed stored data or storage failure.
+    pub fn all_nodes(&self) -> Result<Vec<Node>, GraphError> {
+        self.store
+            .scan_prefix(NODE_PREFIX)?
+            .into_iter()
+            .map(|(_, data)| decode_node(&data))
+            .collect()
+    }
+
+    /// Finds nodes by optional label and an exact property subset.
+    ///
+    /// Results are ordered by identifier.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed stored data or storage failure.
+    pub fn find_nodes(
+        &self,
+        label: Option<&str>,
+        properties: &Properties,
+    ) -> Result<Vec<Node>, GraphError> {
+        validate_properties(properties)?;
+        self.all_nodes().map(|nodes| {
+            nodes
+                .into_iter()
+                .filter(|node| label.is_none_or(|expected| node.label == expected))
+                .filter(|node| {
+                    properties
+                        .iter()
+                        .all(|(name, value)| node.properties.get(name) == Some(value))
+                })
+                .collect()
+        })
+    }
 }
 
 const METADATA_KEY: &str = "_meta:graph";
@@ -474,6 +531,9 @@ pub enum GraphError {
     /// Property names must be non-empty.
     #[error("invalid property name `{0}`")]
     InvalidPropertyName(String),
+    /// The requested node does not exist.
+    #[error("node {} does not exist", .0.get())]
+    NodeNotFound(NodeId),
     /// No additional graph identifier can be allocated.
     #[error("graph identifier space is exhausted")]
     IdentifierExhausted,
@@ -521,6 +581,67 @@ impl std::fmt::Display for GraphResource {
 #[cfg(test)]
 mod invariant_tests {
     use super::*;
+
+    #[test]
+    fn node_replacement_is_exact_and_rejections_preserve_state() {
+        let store = MemoryStore::new();
+        let engine = GraphEngine::new(store.clone());
+        let first = engine
+            .create_node(
+                "person",
+                BTreeMap::from([("old".into(), ScalarValue::Bool(true))]),
+            )
+            .unwrap();
+        let second = engine.create_node("person", Properties::new()).unwrap();
+        let properties = BTreeMap::from([("role".into(), ScalarValue::String("engineer".into()))]);
+        let changed = engine
+            .update_node_properties(first.id(), properties.clone())
+            .unwrap();
+        assert_eq!(changed.id(), first.id());
+        assert_eq!(changed.label(), "person");
+        assert_eq!(changed.properties(), &properties);
+        assert_eq!(engine.node(first.id()).unwrap(), Some(changed.clone()));
+        assert_eq!(engine.all_nodes().unwrap(), vec![changed, second]);
+        let before = store.scan_prefix("").unwrap();
+        assert!(
+            matches!(engine.update_node_properties(NodeId::new(99), Properties::new()), Err(GraphError::NodeNotFound(id)) if id == NodeId::new(99))
+        );
+        assert!(matches!(
+            engine.update_node_properties(
+                first.id(),
+                BTreeMap::from([(String::new(), ScalarValue::Null)])
+            ),
+            Err(GraphError::InvalidPropertyName(_))
+        ));
+        assert_eq!(store.scan_prefix("").unwrap(), before);
+        assert_eq!(
+            GraphEngine::new(store)
+                .find_nodes(None, &properties)
+                .unwrap()
+                .iter()
+                .map(Node::id)
+                .collect::<Vec<_>>(),
+            vec![first.id()]
+        );
+    }
+
+    #[test]
+    fn failed_node_replacement_preserves_the_original_record() {
+        let store = InjectedStore::new(MemoryStore::new());
+        let engine = GraphEngine::new(store.clone());
+        let node = engine.create_node("person", Properties::new()).unwrap();
+        let before = store.scan_prefix("").unwrap();
+        store.arm(1);
+        assert!(matches!(
+            engine.update_node_properties(
+                node.id(),
+                BTreeMap::from([("value".into(), ScalarValue::Int(7))])
+            ),
+            Err(GraphError::Store(StoreError::LockPoisoned))
+        ));
+        store.disarm();
+        assert_eq!(store.scan_prefix("").unwrap(), before);
+    }
     use moirai_tensor_store::MemoryStore;
     use std::sync::{
         Arc,
