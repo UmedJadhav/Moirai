@@ -329,8 +329,10 @@ dependencies = [
 name = "moirai-relational-engine"
 version = "0.1.0"
 dependencies = [
+ "criterion",
  "moirai-core-types",
  "moirai-tensor-store",
+ "proptest",
  "serde",
  "serde_json",
  "thiserror",

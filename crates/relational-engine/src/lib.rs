@@ -1,7 +1,9 @@
 //! A deterministic relational view over a shared tensor store.
 
-use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use moirai_core_types::{ScalarValue, TensorData, TensorValue};
 use moirai_tensor_store::{KeyValueStore, StoreError, StoreMutation};
@@ -1047,6 +1049,14 @@ impl<S: KeyValueStore> RelationalEngine<S> {
         self.rebuild_index_with_metadata(table, column, &metadata)
     }
 
+    fn metadata(&self, table: &str) -> Result<TableMetadata, RelationalError> {
+        validate_identifier(table)?;
+        self.store
+            .get(&metadata_key(table))?
+            .ok_or_else(|| RelationalError::TableNotFound(table.to_owned()))
+            .and_then(|data| decode_metadata(&data))
+    }
+
     fn scan_rows(&self, table: &str) -> Result<Vec<StoredRow>, RelationalError> {
         self.store
             .scan_prefix(&row_prefix(table))?
@@ -1216,14 +1226,6 @@ impl<S: KeyValueStore> RelationalEngine<S> {
         self.store.apply_batch(&mutations)?;
         Ok(())
     }
-
-    fn metadata(&self, table: &str) -> Result<TableMetadata, RelationalError> {
-        validate_identifier(table)?;
-        self.store
-            .get(&metadata_key(table))?
-            .ok_or_else(|| RelationalError::TableNotFound(table.to_owned()))
-            .and_then(|data| decode_metadata(&data))
-    }
 }
 
 const METADATA_PREFIX: &str = "_meta:table:";
@@ -1245,6 +1247,18 @@ impl TableMetadata {
     }
 }
 
+fn validate_identifier(value: &str) -> Result<(), RelationalError> {
+    if !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        Ok(())
+    } else {
+        Err(RelationalError::InvalidIdentifier(value.to_owned()))
+    }
+}
+
 fn validate_stored_schema(schema: &Schema) -> Result<(), String> {
     if schema.columns.is_empty() {
         return Err("schema contains no columns".to_owned());
@@ -1260,6 +1274,10 @@ fn validate_stored_schema(schema: &Schema) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn metadata_key(table: &str) -> String {
+    format!("{METADATA_PREFIX}{table}")
 }
 
 fn table_prefix(table: &str) -> String {
@@ -1295,6 +1313,26 @@ fn encode_hex(bytes: &[u8]) -> String {
         encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
     }
     encoded
+}
+
+fn encode_metadata(metadata: &TableMetadata) -> Result<TensorData, RelationalError> {
+    let mut data = TensorData::new();
+    data.insert(
+        "metadata",
+        TensorValue::Scalar(ScalarValue::Bytes(
+            serde_json::to_vec(metadata).map_err(|error| codec_error(&error))?,
+        )),
+    )?;
+    Ok(data)
+}
+
+fn decode_metadata(data: &TensorData) -> Result<TableMetadata, RelationalError> {
+    let Some(TensorValue::Scalar(ScalarValue::Bytes(bytes))) = data.get("metadata") else {
+        return Err(RelationalError::CorruptData(
+            "table metadata payload is missing".into(),
+        ));
+    };
+    serde_json::from_slice(bytes).map_err(|error| codec_error(&error))
 }
 
 fn encode_row(row: &Row) -> Result<TensorData, RelationalError> {
@@ -1334,6 +1372,16 @@ fn decode_index_pointers(data: &TensorData) -> Result<Vec<String>, RelationalErr
     Ok(pointers.clone())
 }
 
+fn parse_row_id(key: &str) -> Result<RowId, RelationalError> {
+    let value = key
+        .rsplit(':')
+        .next()
+        .ok_or_else(|| RelationalError::CorruptData("row key has no identifier".into()))?
+        .parse::<u64>()
+        .map_err(|_| RelationalError::CorruptData("row key has invalid identifier".into()))?;
+    Ok(RowId(value))
+}
+
 fn validate_row(schema: &Schema, row: &Row) -> Result<Row, RelationalError> {
     for name in row.values.keys() {
         if schema.column(name).is_none() {
@@ -1369,16 +1417,6 @@ fn matches_column_type(value: &Value, column_type: ColumnType) -> bool {
             | (Value::Bool(_), ColumnType::Bool)
             | (Value::Bytes(_), ColumnType::Bytes)
     )
-}
-
-fn parse_row_id(key: &str) -> Result<RowId, RelationalError> {
-    let value = key
-        .rsplit(':')
-        .next()
-        .ok_or_else(|| RelationalError::CorruptData("row key has no identifier".into()))?
-        .parse::<u64>()
-        .map_err(|_| RelationalError::CorruptData("row key has invalid identifier".into()))?;
-    Ok(RowId(value))
 }
 
 fn validate_condition(schema: &Schema, condition: &Condition) -> Result<(), RelationalError> {
@@ -1461,30 +1499,6 @@ fn compare(row: &Row, column: &str, expected: &Value) -> Result<Ordering, Relati
     Ok(ordering)
 }
 
-fn metadata_key(table: &str) -> String {
-    format!("{METADATA_PREFIX}{table}")
-}
-
-fn encode_metadata(metadata: &TableMetadata) -> Result<TensorData, RelationalError> {
-    let mut data = TensorData::new();
-    data.insert(
-        "metadata",
-        TensorValue::Scalar(ScalarValue::Bytes(
-            serde_json::to_vec(metadata).map_err(|error| codec_error(&error))?,
-        )),
-    )?;
-    Ok(data)
-}
-
-fn decode_metadata(data: &TensorData) -> Result<TableMetadata, RelationalError> {
-    let Some(TensorValue::Scalar(ScalarValue::Bytes(bytes))) = data.get("metadata") else {
-        return Err(RelationalError::CorruptData(
-            "table metadata payload is missing".into(),
-        ));
-    };
-    serde_json::from_slice(bytes).map_err(|error| codec_error(&error))
-}
-
 fn index_mutations(entries: BTreeMap<String, Vec<String>>) -> impl Iterator<Item = StoreMutation> {
     entries.into_iter().map(|(key, pointers)| {
         if pointers.is_empty() {
@@ -1507,18 +1521,6 @@ fn check_cancellation(should_cancel: &mut impl FnMut() -> bool) -> Result<(), Re
         Err(RelationalError::ExecutionInterrupted)
     } else {
         Ok(())
-    }
-}
-
-fn validate_identifier(value: &str) -> Result<(), RelationalError> {
-    if !value.is_empty()
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-    {
-        Ok(())
-    } else {
-        Err(RelationalError::InvalidIdentifier(value.to_owned()))
     }
 }
 
@@ -1557,18 +1559,18 @@ pub enum RelationalError {
         /// Required type.
         expected: ColumnType,
     },
-    /// The requested index does not exist.
-    #[error("index on column `{0}` does not exist")]
-    IndexNotFound(String),
-    /// No additional row identifier can be allocated.
-    #[error("row identifier space is exhausted")]
-    IdentifierExhausted,
     /// The requested row does not exist.
     #[error("row {} does not exist", .0.get())]
     RowNotFound(RowId),
     /// A comparison includes null or mismatched value types.
     #[error("column `{0}` contains incomparable values")]
     IncomparableValues(String),
+    /// The requested index does not exist.
+    #[error("index on column `{0}` does not exist")]
+    IndexNotFound(String),
+    /// No additional row identifier can be allocated.
+    #[error("row identifier space is exhausted")]
+    IdentifierExhausted,
     /// A complete relational audit found inconsistent stored state.
     #[error(transparent)]
     InvariantViolation(#[from] RelationalInvariantViolation),
