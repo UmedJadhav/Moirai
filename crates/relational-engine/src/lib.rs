@@ -320,6 +320,26 @@ impl<S: KeyValueStore> RelationalEngine<S> {
             .collect()
     }
 
+    /// Drops a table, all rows, and every derived index entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the table is missing or storage fails.
+    pub fn drop_table(&self, name: &str) -> Result<(), RelationalError> {
+        self.metadata(name)?;
+        let mut mutations = self
+            .store
+            .scan_prefix(&table_prefix(name))?
+            .into_iter()
+            .map(|(key, _)| StoreMutation::Delete { key })
+            .collect::<Vec<_>>();
+        mutations.push(StoreMutation::Delete {
+            key: metadata_key(name),
+        });
+        self.store.apply_batch(&mutations)?;
+        Ok(())
+    }
+
     /// Inserts one row and returns its allocated identifier.
     ///
     /// # Errors
@@ -487,6 +507,47 @@ impl<S: KeyValueStore> RelationalEngine<S> {
             }
         }
         Ok(selected)
+    }
+
+    /// Replaces selected fields after validating the complete resulting row.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the row is missing, changes are invalid, or storage
+    /// fails.
+    pub fn update(&self, table: &str, id: RowId, changes: Row) -> Result<Row, RelationalError> {
+        let metadata = self.metadata(table)?;
+        let stored = self
+            .get(table, id)?
+            .ok_or(RelationalError::RowNotFound(id))?;
+        let mut updated = stored.row.clone();
+        for (name, value) in changes.values {
+            updated.values.insert(name, value);
+        }
+        let updated = validate_row(&metadata.schema, &updated)?;
+        let key = row_key(table, id);
+        let mutations = vec![StoreMutation::Put {
+            key,
+            value: encode_row(&updated)?,
+        }];
+        self.store.apply_batch(&mutations)?;
+        Ok(updated)
+    }
+
+    /// Deletes a row and returns it when present.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed stored data or storage failure.
+    pub fn delete(&self, table: &str, id: RowId) -> Result<Option<Row>, RelationalError> {
+        self.metadata(table)?;
+        let Some(stored) = self.get(table, id)? else {
+            return Ok(None);
+        };
+        let key = row_key(table, id);
+        let mutations = vec![StoreMutation::Delete { key }];
+        self.store.apply_batch(&mutations)?;
+        Ok(Some(stored.row))
     }
 
     fn scan_rows(&self, table: &str) -> Result<Vec<StoredRow>, RelationalError> {
@@ -795,6 +856,9 @@ pub enum RelationalError {
     /// No additional row identifier can be allocated.
     #[error("row identifier space is exhausted")]
     IdentifierExhausted,
+    /// The requested row does not exist.
+    #[error("row {} does not exist", .0.get())]
+    RowNotFound(RowId),
     /// A comparison includes null or mismatched value types.
     #[error("column `{0}` contains incomparable values")]
     IncomparableValues(String),

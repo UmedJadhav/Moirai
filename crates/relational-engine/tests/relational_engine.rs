@@ -20,6 +20,75 @@ fn named_row(name: &str) -> Row {
 }
 
 #[test]
+fn updates_validate_complete_rows_and_deletes_do_not_reuse_identifiers() {
+    let store = MemoryStore::new();
+    let engine = RelationalEngine::new(store.clone());
+    engine.create_table("people", schema()).unwrap();
+    let id = engine.insert("people", named_row("Ada")).unwrap();
+    let before = store.scan_prefix("").unwrap();
+    let mut invalid = Row::new();
+    invalid.insert("name", Value::Null).unwrap();
+    assert!(matches!(
+        engine.update("people", id, invalid),
+        Err(RelationalError::MissingOrNullColumn(_))
+    ));
+    let mut unknown = Row::new();
+    unknown.insert("extra", Value::Int(1)).unwrap();
+    assert!(matches!(
+        engine.update("people", id, unknown),
+        Err(RelationalError::UnknownColumn(_))
+    ));
+    assert_eq!(store.scan_prefix("").unwrap(), before);
+    assert_eq!(
+        engine.update("people", id, named_row("Grace")).unwrap(),
+        named_row("Grace")
+    );
+    let reopened = RelationalEngine::new(store);
+    assert_eq!(
+        reopened.get("people", id).unwrap().unwrap().row(),
+        &named_row("Grace")
+    );
+    assert_eq!(
+        reopened.delete("people", id).unwrap(),
+        Some(named_row("Grace"))
+    );
+    assert_eq!(reopened.delete("people", id).unwrap(), None);
+    assert!(
+        matches!(reopened.update("people", id, named_row("Ada")), Err(RelationalError::RowNotFound(missing)) if missing == id)
+    );
+    assert_eq!(
+        reopened.insert("people", named_row("Linus")).unwrap(),
+        RowId::new(2)
+    );
+}
+
+#[test]
+fn drop_table_removes_only_its_namespace_and_can_be_recreated() {
+    let store = MemoryStore::new();
+    let engine = RelationalEngine::new(store.clone());
+    for table in ["people", "people2"] {
+        engine.create_table(table, schema()).unwrap();
+        engine.insert(table, named_row("Ada")).unwrap();
+    }
+    store.put("outside".into(), TensorData::new()).unwrap();
+    engine.drop_table("people").unwrap();
+    assert!(store.scan_prefix("table:people:").unwrap().is_empty());
+    assert!(store.get("_meta:table:people").unwrap().is_none());
+    assert_eq!(engine.list_tables().unwrap(), ["people2"]);
+    assert!(engine.get("people2", RowId::new(1)).unwrap().is_some());
+    assert!(store.get("outside").unwrap().is_some());
+    assert!(matches!(
+        engine.drop_table("people"),
+        Err(RelationalError::TableNotFound(_))
+    ));
+    engine.create_table("people", schema()).unwrap();
+    assert_eq!(
+        engine.insert("people", named_row("Grace")).unwrap(),
+        RowId::new(1)
+    );
+}
+
+#[test]
 fn selection_predicates_have_explicit_truth_tables_and_stable_limits() {
     let engine = RelationalEngine::new(MemoryStore::new());
     engine.create_table("people", schema()).unwrap();
