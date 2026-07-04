@@ -1,6 +1,7 @@
 #![allow(missing_docs)]
 
 use moirai_core_types::{TensorData, TensorValue};
+use moirai_relational_engine::Condition;
 use moirai_relational_engine::RelationalEngine;
 use moirai_relational_engine::{Column, ColumnType, RelationalError, Row, RowId, Schema, Value};
 use moirai_tensor_store::{KeyValueStore, MemoryStore};
@@ -16,6 +17,161 @@ fn named_row(name: &str) -> Row {
     let mut row = Row::new();
     row.insert("name", Value::String(name.into())).unwrap();
     row
+}
+
+#[test]
+fn selection_predicates_have_explicit_truth_tables_and_stable_limits() {
+    let engine = RelationalEngine::new(MemoryStore::new());
+    engine.create_table("people", schema()).unwrap();
+    engine
+        .insert_batch(
+            "people",
+            vec![named_row("Ada"), named_row("Grace"), named_row("Linus")],
+        )
+        .unwrap();
+    let cases = [
+        (Condition::True, vec![1, 2, 3]),
+        (
+            Condition::Equal {
+                column: "name".into(),
+                value: Value::String("Grace".into()),
+            },
+            vec![2],
+        ),
+        (
+            Condition::LessThan {
+                column: "name".into(),
+                value: Value::String("Grace".into()),
+            },
+            vec![1],
+        ),
+        (
+            Condition::LessThanOrEqual {
+                column: "name".into(),
+                value: Value::String("Grace".into()),
+            },
+            vec![1, 2],
+        ),
+        (
+            Condition::GreaterThan {
+                column: "name".into(),
+                value: Value::String("Grace".into()),
+            },
+            vec![3],
+        ),
+        (
+            Condition::GreaterThanOrEqual {
+                column: "name".into(),
+                value: Value::String("Grace".into()),
+            },
+            vec![2, 3],
+        ),
+        (Condition::And(vec![]), vec![1, 2, 3]),
+        (Condition::Or(vec![]), vec![]),
+        (Condition::Not(Box::new(Condition::True)), vec![]),
+        (
+            Condition::And(vec![
+                Condition::True,
+                Condition::Not(Box::new(Condition::True)),
+            ]),
+            vec![],
+        ),
+        (
+            Condition::Or(vec![
+                Condition::Not(Box::new(Condition::True)),
+                Condition::True,
+            ]),
+            vec![1, 2, 3],
+        ),
+    ];
+    for (condition, expected) in cases {
+        let rows = engine.select("people", &condition).unwrap();
+        assert_eq!(
+            rows.iter().map(|row| row.id().get()).collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            engine.select_limited("people", &condition, 1).unwrap(),
+            rows.into_iter().take(1).collect::<Vec<_>>()
+        );
+    }
+    assert!(matches!(
+        engine.select(
+            "people",
+            &Condition::Equal {
+                column: "missing".into(),
+                value: Value::Null
+            }
+        ),
+        Err(RelationalError::UnknownColumn(_))
+    ));
+    assert!(matches!(
+        engine.select(
+            "people",
+            &Condition::Equal {
+                column: "name".into(),
+                value: Value::Int(1)
+            }
+        ),
+        Err(RelationalError::TypeMismatch { .. })
+    ));
+}
+
+#[test]
+fn null_ordering_is_an_error_and_cancelled_selection_returns_no_partial_rows() {
+    let store = MemoryStore::new();
+    let engine = RelationalEngine::new(store.clone());
+    engine
+        .create_table(
+            "people",
+            Schema::new(vec![Column::new("name", ColumnType::String, true).unwrap()]).unwrap(),
+        )
+        .unwrap();
+    engine
+        .insert_batch("people", vec![named_row("Ada"), Row::new()])
+        .unwrap();
+    assert_eq!(
+        engine
+            .select(
+                "people",
+                &Condition::Equal {
+                    column: "name".into(),
+                    value: Value::Null
+                }
+            )
+            .unwrap()[0]
+            .id(),
+        RowId::new(2)
+    );
+    assert!(matches!(
+        engine.select(
+            "people",
+            &Condition::LessThan {
+                column: "name".into(),
+                value: Value::String("Z".into())
+            }
+        ),
+        Err(RelationalError::IncomparableValues(_))
+    ));
+    let before = store.scan_prefix("").unwrap();
+    for cancel_at in 1..=7 {
+        let mut calls = 0;
+        assert!(matches!(
+            engine.select_limited_with_cancellation("people", &Condition::True, 2, || {
+                calls += 1;
+                calls == cancel_at
+            }),
+            Err(RelationalError::ExecutionInterrupted)
+        ));
+        assert_eq!(calls, cancel_at);
+    }
+    assert_eq!(store.scan_prefix("").unwrap(), before);
+    assert!(
+        engine
+            .select_limited("missing", &Condition::True, 0)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]

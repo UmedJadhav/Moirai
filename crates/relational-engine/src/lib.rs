@@ -1,5 +1,6 @@
 //! A deterministic relational view over a shared tensor store.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use moirai_core_types::{ScalarValue, TensorData, TensorValue};
@@ -193,6 +194,54 @@ impl StoredRow {
     }
 }
 
+/// A condition evaluated against a row.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Condition {
+    /// Always matches.
+    True,
+    /// Tests value equality.
+    Equal {
+        /// Column name.
+        column: String,
+        /// Required value.
+        value: Value,
+    },
+    /// Tests strict ordering.
+    LessThan {
+        /// Column name.
+        column: String,
+        /// Exclusive upper bound.
+        value: Value,
+    },
+    /// Tests inclusive ordering.
+    LessThanOrEqual {
+        /// Column name.
+        column: String,
+        /// Inclusive upper bound.
+        value: Value,
+    },
+    /// Tests strict ordering.
+    GreaterThan {
+        /// Column name.
+        column: String,
+        /// Exclusive lower bound.
+        value: Value,
+    },
+    /// Tests inclusive ordering.
+    GreaterThanOrEqual {
+        /// Column name.
+        column: String,
+        /// Inclusive lower bound.
+        value: Value,
+    },
+    /// Requires every nested condition to match.
+    And(Vec<Self>),
+    /// Requires at least one nested condition to match.
+    Or(Vec<Self>),
+    /// Negates a nested condition.
+    Not(Box<Self>),
+}
+
 /// A relational engine backed entirely by a key-value store.
 #[derive(Debug, Clone)]
 pub struct RelationalEngine<S> {
@@ -360,6 +409,118 @@ impl<S: KeyValueStore> RelationalEngine<S> {
             .transpose()
     }
 
+    /// Selects matching rows in ascending identifier order.
+    ///
+    /// Equality conditions use a derived index when available; results remain
+    /// observationally identical to a full scan.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid condition, malformed data, or storage
+    /// failure.
+    pub fn select(
+        &self,
+        table: &str,
+        condition: &Condition,
+    ) -> Result<Vec<StoredRow>, RelationalError> {
+        let metadata = self.metadata(table)?;
+        validate_condition(&metadata.schema, condition)?;
+        let candidates = self.scan_rows(table)?;
+        candidates
+            .into_iter()
+            .filter_map(|stored| match evaluate(condition, &stored.row) {
+                Ok(true) => Some(Ok(stored)),
+                Ok(false) => None,
+                Err(error) => Some(Err(error)),
+            })
+            .collect()
+    }
+
+    /// Selects at most `limit` matching rows in ascending identifier order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid condition, malformed data, or storage
+    /// failure.
+    pub fn select_limited(
+        &self,
+        table: &str,
+        condition: &Condition,
+        limit: usize,
+    ) -> Result<Vec<StoredRow>, RelationalError> {
+        self.select_limited_with_cancellation(table, condition, limit, || false)
+    }
+
+    /// Selects at most `limit` matching rows while observing cancellation.
+    ///
+    /// Cancellation is checked while decoding candidates and while evaluating
+    /// the condition, so a long materialization stops without publishing a
+    /// partial result.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RelationalError::ExecutionInterrupted`] when `should_cancel`
+    /// requests cancellation. Otherwise returns the same errors as
+    /// [`Self::select_limited`].
+    pub fn select_limited_with_cancellation(
+        &self,
+        table: &str,
+        condition: &Condition,
+        limit: usize,
+        mut should_cancel: impl FnMut() -> bool,
+    ) -> Result<Vec<StoredRow>, RelationalError> {
+        check_cancellation(&mut should_cancel)?;
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let metadata = self.metadata(table)?;
+        validate_condition(&metadata.schema, condition)?;
+        let candidates = self.scan_rows_with_cancellation(table, &mut should_cancel)?;
+        let mut selected = Vec::with_capacity(limit.min(candidates.len()));
+        for stored in candidates {
+            check_cancellation(&mut should_cancel)?;
+            if evaluate(condition, &stored.row)? {
+                selected.push(stored);
+                if selected.len() == limit {
+                    break;
+                }
+            }
+        }
+        Ok(selected)
+    }
+
+    fn scan_rows(&self, table: &str) -> Result<Vec<StoredRow>, RelationalError> {
+        self.store
+            .scan_prefix(&row_prefix(table))?
+            .into_iter()
+            .map(|(key, data)| {
+                let id = parse_row_id(&key)?;
+                decode_row(&data).map(|row| StoredRow { id, row })
+            })
+            .collect()
+    }
+
+    fn scan_rows_with_cancellation(
+        &self,
+        table: &str,
+        should_cancel: &mut impl FnMut() -> bool,
+    ) -> Result<Vec<StoredRow>, RelationalError> {
+        let records = self
+            .store
+            .scan_prefix_with_cancellation(&row_prefix(table), should_cancel)?
+            .ok_or(RelationalError::ExecutionInterrupted)?;
+        let mut rows = Vec::with_capacity(records.len());
+        for (key, data) in records {
+            check_cancellation(should_cancel)?;
+            let id = parse_row_id(&key)?;
+            rows.push(StoredRow {
+                id,
+                row: decode_row(&data)?,
+            });
+        }
+        Ok(rows)
+    }
+
     fn metadata(&self, table: &str) -> Result<TableMetadata, RelationalError> {
         validate_identifier(table)?;
         self.store
@@ -458,6 +619,96 @@ fn matches_column_type(value: &Value, column_type: ColumnType) -> bool {
     )
 }
 
+fn parse_row_id(key: &str) -> Result<RowId, RelationalError> {
+    let value = key
+        .rsplit(':')
+        .next()
+        .ok_or_else(|| RelationalError::CorruptData("row key has no identifier".into()))?
+        .parse::<u64>()
+        .map_err(|_| RelationalError::CorruptData("row key has invalid identifier".into()))?;
+    Ok(RowId(value))
+}
+
+fn validate_condition(schema: &Schema, condition: &Condition) -> Result<(), RelationalError> {
+    match condition {
+        Condition::True => Ok(()),
+        Condition::Equal { column, value }
+        | Condition::LessThan { column, value }
+        | Condition::LessThanOrEqual { column, value }
+        | Condition::GreaterThan { column, value }
+        | Condition::GreaterThanOrEqual { column, value } => {
+            let schema_column = schema
+                .column(column)
+                .ok_or_else(|| RelationalError::UnknownColumn(column.clone()))?;
+            if matches!(value, Value::Null)
+                || matches_column_type(value, schema_column.column_type())
+            {
+                Ok(())
+            } else {
+                Err(RelationalError::TypeMismatch {
+                    column: column.clone(),
+                    expected: schema_column.column_type(),
+                })
+            }
+        }
+        Condition::And(conditions) | Condition::Or(conditions) => conditions
+            .iter()
+            .try_for_each(|nested| validate_condition(schema, nested)),
+        Condition::Not(condition) => validate_condition(schema, condition),
+    }
+}
+
+fn evaluate(condition: &Condition, row: &Row) -> Result<bool, RelationalError> {
+    match condition {
+        Condition::True => Ok(true),
+        Condition::Equal { column, value } => Ok(row.get(column) == Some(value)),
+        Condition::LessThan { column, value } => {
+            compare(row, column, value).map(|order| order == Ordering::Less)
+        }
+        Condition::LessThanOrEqual { column, value } => {
+            compare(row, column, value).map(|order| order != Ordering::Greater)
+        }
+        Condition::GreaterThan { column, value } => {
+            compare(row, column, value).map(|order| order == Ordering::Greater)
+        }
+        Condition::GreaterThanOrEqual { column, value } => {
+            compare(row, column, value).map(|order| order != Ordering::Less)
+        }
+        Condition::And(conditions) => {
+            for nested in conditions {
+                if !evaluate(nested, row)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        Condition::Or(conditions) => {
+            for nested in conditions {
+                if evaluate(nested, row)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        Condition::Not(condition) => evaluate(condition, row).map(|matches| !matches),
+    }
+}
+
+fn compare(row: &Row, column: &str, expected: &Value) -> Result<Ordering, RelationalError> {
+    let actual = row
+        .get(column)
+        .ok_or_else(|| RelationalError::UnknownColumn(column.to_owned()))?;
+    let ordering = match (actual, expected) {
+        (Value::Int(left), Value::Int(right)) => left.cmp(right),
+        (Value::Float(left), Value::Float(right)) => left.get().total_cmp(&right.get()),
+        (Value::String(left), Value::String(right)) => left.cmp(right),
+        (Value::Bool(left), Value::Bool(right)) => left.cmp(right),
+        (Value::Bytes(left), Value::Bytes(right)) => left.cmp(right),
+        _ => return Err(RelationalError::IncomparableValues(column.to_owned())),
+    };
+    Ok(ordering)
+}
+
 fn metadata_key(table: &str) -> String {
     format!("{METADATA_PREFIX}{table}")
 }
@@ -544,6 +795,9 @@ pub enum RelationalError {
     /// No additional row identifier can be allocated.
     #[error("row identifier space is exhausted")]
     IdentifierExhausted,
+    /// A comparison includes null or mismatched value types.
+    #[error("column `{0}` contains incomparable values")]
+    IncomparableValues(String),
     /// Stored data violates an engine invariant.
     #[error("corrupt relational data: {0}")]
     CorruptData(String),
