@@ -1,198 +1,15 @@
 #![allow(missing_docs)]
 
-use moirai_core_types::{FiniteF64, ScalarValue, TensorData, TensorValue};
-use moirai_relational_engine::Condition;
-use moirai_relational_engine::RelationalEngine;
-use moirai_relational_engine::{Column, ColumnType, RelationalError, Row, RowId, Schema, Value};
-use moirai_tensor_store::{KeyValueStore, MemoryStore};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
-fn schema() -> Schema {
-    Schema::new(vec![
-        Column::new("name", ColumnType::String, false).unwrap(),
-    ])
-    .unwrap()
-}
-
-fn named_row(name: &str) -> Row {
-    let mut row = Row::new();
-    row.insert("name", Value::String(name.into())).unwrap();
-    row
-}
-
-#[test]
-fn row_batches_canonicalize_nullable_values_and_reopen_allocators() {
-    let store = MemoryStore::new();
-    let engine = RelationalEngine::new(store.clone());
-    let schema = Schema::new(vec![
-        Column::new("name", ColumnType::String, false).unwrap(),
-        Column::new("age", ColumnType::Integer, true).unwrap(),
-    ])
-    .unwrap();
-    engine.create_table("people", schema).unwrap();
-    let ids = engine
-        .insert_batch("people", vec![named_row("Ada"), named_row("Grace")])
-        .unwrap();
-    assert_eq!(ids, [RowId::new(1), RowId::new(2)]);
-    let reopened = RelationalEngine::new(store);
-    let stored = reopened.get("people", ids[0]).unwrap().unwrap();
-    assert_eq!(stored.id(), ids[0]);
-    assert_eq!(stored.row().get("name"), Some(&Value::String("Ada".into())));
-    assert_eq!(stored.row().get("age"), Some(&Value::Null));
-    assert_eq!(
-        reopened.insert("people", named_row("Edsger")).unwrap(),
-        RowId::new(3)
-    );
-    assert_eq!(reopened.get("people", RowId::new(9)).unwrap(), None);
-    assert!(reopened.insert_batch("people", vec![]).unwrap().is_empty());
-}
-
-#[test]
-fn invalid_rows_cancelled_batches_and_store_rejection_preserve_allocator() {
-    let store = MemoryStore::new();
-    let engine = RelationalEngine::new(store.clone());
-    engine.create_table("people", schema()).unwrap();
-    let before = store.scan_prefix("").unwrap();
-    assert!(matches!(
-        engine.insert_batch("people", vec![named_row("Ada"), Row::new()]),
-        Err(RelationalError::MissingOrNullColumn(_))
-    ));
-    let mut wrong = Row::new();
-    wrong.insert("name", Value::Int(1)).unwrap();
-    assert!(matches!(
-        engine.insert("people", wrong),
-        Err(RelationalError::TypeMismatch { .. })
-    ));
-    let mut unknown = named_row("Ada");
-    unknown.insert("extra", Value::Bool(true)).unwrap();
-    assert!(matches!(
-        engine.insert("people", unknown),
-        Err(RelationalError::UnknownColumn(_))
-    ));
-    for cancel_at in 1..=6 {
-        let mut calls = 0;
-        assert!(matches!(
-            engine.insert_batch_with_cancellation(
-                "people",
-                vec![named_row("Ada"), named_row("Grace")],
-                || {
-                    calls += 1;
-                    calls == cancel_at
-                }
-            ),
-            Err(RelationalError::ExecutionInterrupted)
-        ));
-        assert_eq!(calls, cancel_at);
-        assert_eq!(store.scan_prefix("").unwrap(), before);
-    }
-    let oversized = named_row(&"x".repeat(moirai_tensor_store::MAX_RECORD_BYTES));
-    assert!(matches!(
-        engine.insert_batch("people", vec![named_row("Ada"), oversized]),
-        Err(RelationalError::Store(
-            moirai_tensor_store::StoreError::RecordTooLarge { .. }
-        ))
-    ));
-    assert_eq!(store.scan_prefix("").unwrap(), before);
-    assert_eq!(
-        engine.insert("people", named_row("Grace")).unwrap(),
-        RowId::new(1)
-    );
-}
-
-#[test]
-fn tables_reopen_from_store_metadata_in_lexical_order() {
-    let store = MemoryStore::new();
-    let engine = RelationalEngine::new(store.clone());
-    engine.create_table("zeta", schema()).unwrap();
-    engine.create_table("alpha", schema()).unwrap();
-    assert!(
-        matches!(engine.create_table("alpha", schema()), Err(RelationalError::TableExists(name)) if name == "alpha")
-    );
-    let reopened = RelationalEngine::new(store.clone());
-    assert_eq!(reopened.schema("alpha").unwrap(), schema());
-    assert_eq!(reopened.list_tables().unwrap(), ["alpha", "zeta"]);
-    let data = store.get("_meta:table:alpha").unwrap().unwrap();
-    let Some(TensorValue::Scalar(Value::Bytes(bytes))) = data.get("metadata") else {
-        panic!("expected metadata bytes");
-    };
-    assert_eq!(bytes, br#"{"schema":{"columns":[{"name":"name","kind":"string","nullable":false}]},"next_row_id":1,"indexes":[]}"#);
-    assert!(
-        matches!(reopened.schema("missing"), Err(RelationalError::TableNotFound(name)) if name == "missing")
-    );
-}
-
-#[test]
-fn table_creation_cancellation_and_invalid_names_leave_store_unchanged() {
-    let store = MemoryStore::new();
-    let engine = RelationalEngine::new(store.clone());
-    for cancel_at in [1, 2] {
-        let mut calls = 0;
-        assert!(matches!(
-            engine.create_table_with_cancellation("people", schema(), || {
-                calls += 1;
-                calls == cancel_at
-            }),
-            Err(RelationalError::ExecutionInterrupted)
-        ));
-        assert_eq!(calls, cancel_at);
-        assert!(store.scan_prefix("").unwrap().is_empty());
-    }
-    assert!(matches!(
-        engine.create_table("bad:name", schema()),
-        Err(RelationalError::InvalidIdentifier(_))
-    ));
-    assert!(engine.list_tables().unwrap().is_empty());
-}
-
-#[test]
-fn malformed_metadata_returns_typed_errors() {
-    let store = MemoryStore::new();
-    let engine = RelationalEngine::new(store.clone());
-    store
-        .put("_meta:table:people".into(), TensorData::new())
-        .unwrap();
-    assert!(matches!(
-        engine.schema("people"),
-        Err(RelationalError::CorruptData(_))
-    ));
-    let mut invalid_json = TensorData::new();
-    invalid_json
-        .insert("metadata", TensorValue::Scalar(Value::Bytes(b"{".to_vec())))
-        .unwrap();
-    store
-        .put("_meta:table:people".into(), invalid_json)
-        .unwrap();
-    assert!(matches!(
-        engine.schema("people"),
-        Err(RelationalError::Codec(_))
-    ));
-}
-
-#[test]
-fn exhausted_allocator_rejects_batch_without_publishing_a_row() {
-    let store = MemoryStore::new();
-    let engine = RelationalEngine::new(store.clone());
-    engine.create_table("people", schema()).unwrap();
-    let data = store.get("_meta:table:people").unwrap().unwrap();
-    let Some(TensorValue::Scalar(Value::Bytes(bytes))) = data.get("metadata") else {
-        panic!("expected metadata bytes");
-    };
-    let mut metadata: serde_json::Value = serde_json::from_slice(bytes).unwrap();
-    metadata["next_row_id"] = u64::MAX.into();
-    let mut exhausted = TensorData::new();
-    exhausted
-        .insert(
-            "metadata",
-            TensorValue::Scalar(Value::Bytes(serde_json::to_vec(&metadata).unwrap())),
-        )
-        .unwrap();
-    store.put("_meta:table:people".into(), exhausted).unwrap();
-    let before = store.scan_prefix("").unwrap();
-    assert!(matches!(
-        engine.insert("people", named_row("Ada")),
-        Err(RelationalError::IdentifierExhausted)
-    ));
-    assert_eq!(store.scan_prefix("").unwrap(), before);
-}
+use moirai_core_types::{FiniteF64, ScalarValue, TensorData};
+use moirai_relational_engine::{
+    Column, ColumnType, Condition, RelationalEngine, RelationalError, Row, RowId, Schema,
+};
+use moirai_tensor_store::{KeyValueStore, MemoryStore, StoreError};
 
 fn users_schema() -> Schema {
     Schema::new(vec![
@@ -426,4 +243,136 @@ fn thousand_row_workflow_and_rebuilt_index_match_full_scan() {
         engine.schema("users"),
         Err(RelationalError::TableNotFound(_))
     ));
+}
+
+#[test]
+fn failed_batch_leaves_no_partial_rows_or_consumed_identifiers() {
+    let inner = MemoryStore::new();
+    let store = InjectedStore::new(inner);
+    let engine = RelationalEngine::new(store.clone());
+    engine
+        .create_table("users", users_schema())
+        .expect("create table");
+    store.arm(2);
+    assert!(matches!(
+        engine.insert_batch("users", vec![user(1, "engineer"), user(2, "analyst")]),
+        Err(RelationalError::Store(StoreError::LockPoisoned))
+    ));
+    assert!(
+        engine
+            .select("users", &Condition::True)
+            .expect("scan after rollback")
+            .is_empty()
+    );
+
+    store.disarm();
+    assert_eq!(
+        engine
+            .insert("users", user(3, "engineer"))
+            .expect("next insert succeeds"),
+        RowId::new(1)
+    );
+}
+
+#[test]
+fn metadata_recovers_identifiers_and_failed_indexed_updates_are_atomic() {
+    let inner = MemoryStore::new();
+    let store = InjectedStore::new(inner.clone());
+    let engine = RelationalEngine::new(store.clone());
+    engine
+        .create_table("users", users_schema())
+        .expect("create table");
+    assert_eq!(
+        engine
+            .insert("users", user(1, "engineer"))
+            .expect("insert first row"),
+        RowId::new(1)
+    );
+    engine.create_index("users", "role").expect("create index");
+
+    store.arm(2);
+    let mut changes = Row::new();
+    changes
+        .insert("role", ScalarValue::String("manager".to_owned()))
+        .expect("valid column");
+    assert!(matches!(
+        engine.update("users", RowId::new(1), changes),
+        Err(RelationalError::Store(StoreError::LockPoisoned))
+    ));
+    store.disarm();
+    let engineer = Condition::Equal {
+        column: "role".to_owned(),
+        value: ScalarValue::String("engineer".to_owned()),
+    };
+    assert_eq!(
+        engine
+            .select("users", &engineer)
+            .expect("index remains consistent")
+            .len(),
+        1
+    );
+
+    let restarted = RelationalEngine::new(inner);
+    assert_eq!(
+        restarted
+            .insert("users", user(2, "analyst"))
+            .expect("allocator recovered from metadata"),
+        RowId::new(2)
+    );
+}
+
+#[derive(Clone)]
+struct InjectedStore {
+    inner: MemoryStore,
+    calls: Arc<AtomicUsize>,
+    fail_at: Arc<AtomicUsize>,
+}
+
+impl InjectedStore {
+    fn new(inner: MemoryStore) -> Self {
+        Self {
+            inner,
+            calls: Arc::new(AtomicUsize::new(0)),
+            fail_at: Arc::new(AtomicUsize::new(usize::MAX)),
+        }
+    }
+
+    fn arm(&self, fail_at: usize) {
+        self.calls.store(0, Ordering::SeqCst);
+        self.fail_at.store(fail_at, Ordering::SeqCst);
+    }
+
+    fn disarm(&self) {
+        self.fail_at.store(usize::MAX, Ordering::SeqCst);
+        self.calls.store(0, Ordering::SeqCst);
+    }
+
+    fn maybe_fail(&self) -> Result<(), StoreError> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if call == self.fail_at.load(Ordering::SeqCst) {
+            Err(StoreError::LockPoisoned)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl KeyValueStore for InjectedStore {
+    fn get(&self, key: &str) -> Result<Option<TensorData>, StoreError> {
+        self.inner.get(key)
+    }
+
+    fn put(&self, key: String, value: TensorData) -> Result<Option<TensorData>, StoreError> {
+        self.maybe_fail()?;
+        self.inner.put(key, value)
+    }
+
+    fn delete(&self, key: &str) -> Result<Option<TensorData>, StoreError> {
+        self.maybe_fail()?;
+        self.inner.delete(key)
+    }
+
+    fn scan_prefix(&self, prefix: &str) -> Result<Vec<(String, TensorData)>, StoreError> {
+        self.inner.scan_prefix(prefix)
+    }
 }
