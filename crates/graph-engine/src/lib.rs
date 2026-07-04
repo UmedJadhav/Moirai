@@ -3,12 +3,15 @@
 use std::collections::BTreeMap;
 
 use moirai_core_types::{ScalarValue, TensorData, TensorValue};
-use moirai_tensor_store::{KeyValueStore, StoreError};
+use moirai_tensor_store::{KeyValueStore, StoreError, StoreMutation};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Ordered scalar properties attached to a graph element.
 pub type Properties = BTreeMap<String, ScalarValue>;
+
+/// Maximum number of graph entities stored in one database.
+pub const MAX_GRAPH_ENTITIES: usize = 250_000;
 
 /// A stable graph node identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -249,6 +252,57 @@ impl<S: KeyValueStore> GraphEngine<S> {
         Self { store }
     }
 
+    /// Creates a node and atomically initializes both adjacency lists.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an empty label, invalid property name, exhausted
+    /// entity capacity or identifiers, or a storage failure.
+    pub fn create_node(
+        &self,
+        label: impl Into<String>,
+        properties: Properties,
+    ) -> Result<Node, GraphError> {
+        let label = label.into();
+        validate_label(&label)?;
+        validate_properties(&properties)?;
+        ensure_graph_capacity(
+            count_graph_entities(&self.store)?,
+            MAX_GRAPH_ENTITIES,
+            GraphResource::Entities,
+        )?;
+        let mut metadata = self.metadata()?;
+        let id = NodeId(metadata.next_node_id);
+        metadata.next_node_id = metadata
+            .next_node_id
+            .checked_add(1)
+            .ok_or(GraphError::IdentifierExhausted)?;
+        let node = Node {
+            id,
+            label,
+            properties,
+        };
+        self.store.apply_batch(&[
+            StoreMutation::Put {
+                key: node_key(id),
+                value: encode_node(&node)?,
+            },
+            StoreMutation::Put {
+                key: outgoing_key(id),
+                value: encode_adjacency(&[]),
+            },
+            StoreMutation::Put {
+                key: incoming_key(id),
+                value: encode_adjacency(&[]),
+            },
+            StoreMutation::Put {
+                key: METADATA_KEY.to_owned(),
+                value: encode_metadata(&metadata)?,
+            },
+        ])?;
+        Ok(node)
+    }
+
     /// Fetches a node by identifier.
     ///
     /// # Errors
@@ -262,7 +316,32 @@ impl<S: KeyValueStore> GraphEngine<S> {
     }
 }
 
+impl<S: KeyValueStore> GraphEngine<S> {
+    fn metadata(&self) -> Result<GraphMetadata, GraphError> {
+        self.store.get(METADATA_KEY)?.map_or_else(
+            || Ok(GraphMetadata::default()),
+            |data| decode_metadata(&data),
+        )
+    }
+}
+
+const METADATA_KEY: &str = "_meta:graph";
 const NODE_PREFIX: &str = "graph:node:";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct GraphMetadata {
+    next_node_id: u64,
+    next_edge_id: u64,
+}
+
+impl Default for GraphMetadata {
+    fn default() -> Self {
+        Self {
+            next_node_id: 1,
+            next_edge_id: 1,
+        }
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 struct NodeRecord {
@@ -304,6 +383,84 @@ fn decode_json_field<T: for<'de> Deserialize<'de>>(
     serde_json::from_slice(bytes).map_err(|error| codec_error(&error))
 }
 
+fn validate_label(label: &str) -> Result<(), GraphError> {
+    if label.is_empty() {
+        Err(GraphError::EmptyLabel)
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_properties(properties: &Properties) -> Result<(), GraphError> {
+    if let Some((name, _)) = properties.iter().find(|(name, _)| name.is_empty()) {
+        Err(GraphError::InvalidPropertyName(name.clone()))
+    } else {
+        Ok(())
+    }
+}
+
+fn count_graph_entities<S: KeyValueStore>(store: &S) -> Result<usize, StoreError> {
+    let nodes = store.scan_prefix(NODE_PREFIX)?.len();
+    let unified = store.scan_prefix("unified/entity/")?.len();
+    Ok(nodes.saturating_add(unified))
+}
+
+fn ensure_graph_capacity(
+    current: usize,
+    maximum: usize,
+    resource: GraphResource,
+) -> Result<(), GraphError> {
+    if current >= maximum {
+        Err(GraphError::ResourceLimitExceeded { resource, maximum })
+    } else {
+        Ok(())
+    }
+}
+
+fn encode_json_field<T: Serialize>(name: &str, value: &T) -> Result<TensorData, GraphError> {
+    let bytes = serde_json::to_vec(value).map_err(|error| codec_error(&error))?;
+    let mut data = TensorData::new();
+    data.insert(
+        name.to_owned(),
+        TensorValue::Scalar(ScalarValue::Bytes(bytes)),
+    )?;
+    Ok(data)
+}
+
+fn encode_node(node: &Node) -> Result<TensorData, GraphError> {
+    encode_json_field(
+        "node",
+        &NodeRecord {
+            id: node.id.get(),
+            label: node.label.clone(),
+            properties: node.properties.clone(),
+        },
+    )
+}
+
+fn encode_metadata(metadata: &GraphMetadata) -> Result<TensorData, GraphError> {
+    encode_json_field("metadata", metadata)
+}
+
+fn decode_metadata(data: &TensorData) -> Result<GraphMetadata, GraphError> {
+    decode_json_field(data, "metadata")
+}
+
+fn encode_adjacency(pointers: &[String]) -> TensorData {
+    let mut data = TensorData::new();
+    data.insert("edges", TensorValue::Pointers(pointers.to_vec()))
+        .expect("constant field name is valid");
+    data
+}
+
+fn outgoing_key(id: NodeId) -> String {
+    format!("graph:out:{:020}", id.get())
+}
+
+fn incoming_key(id: NodeId) -> String {
+    format!("graph:in:{:020}", id.get())
+}
+
 fn codec_error(error: &serde_json::Error) -> GraphError {
     GraphError::Codec(error.to_string())
 }
@@ -311,20 +468,247 @@ fn codec_error(error: &serde_json::Error) -> GraphError {
 /// Errors raised by graph operations.
 #[derive(Debug, Error)]
 pub enum GraphError {
+    /// Labels must be non-empty.
+    #[error("graph label must not be empty")]
+    EmptyLabel,
+    /// Property names must be non-empty.
+    #[error("invalid property name `{0}`")]
+    InvalidPropertyName(String),
+    /// No additional graph identifier can be allocated.
+    #[error("graph identifier space is exhausted")]
+    IdentifierExhausted,
+    /// A database-level graph resource has reached its supported maximum.
+    #[error("{resource} limit of {maximum} has been reached")]
+    ResourceLimitExceeded {
+        /// Exhausted resource.
+        resource: GraphResource,
+        /// Supported maximum count.
+        maximum: usize,
+    },
     /// Stored graph state violates an invariant.
     #[error(transparent)]
     InvariantViolation(#[from] GraphInvariantViolation),
     /// Encoding or decoding failed.
     #[error("graph codec failed: {0}")]
     Codec(String),
+    /// Tensor field validation failed.
+    #[error(transparent)]
+    Tensor(#[from] moirai_core_types::TensorDataError),
     /// Storage failed.
     #[error(transparent)]
     Store(#[from] StoreError),
 }
 
+/// Database-level graph resources with fixed capacity limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum GraphResource {
+    /// Graph entities across graph and unified records.
+    Entities,
+    /// Graph edges across graph and unified records.
+    Edges,
+}
+
+impl std::fmt::Display for GraphResource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Entities => "graph entity",
+            Self::Edges => "graph edge",
+        })
+    }
+}
+
 #[cfg(test)]
 mod invariant_tests {
     use super::*;
+    use moirai_tensor_store::MemoryStore;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[test]
+    fn node_creation_rolls_back_every_batch_step_without_consuming_an_id() {
+        for fail_at in 1..=4 {
+            let store = InjectedStore::new(MemoryStore::new());
+            let engine = GraphEngine::new(store.clone());
+            store.arm(fail_at);
+            assert!(matches!(
+                engine.create_node("person", Properties::new()),
+                Err(GraphError::Store(StoreError::LockPoisoned))
+            ));
+            store.disarm();
+            assert!(store.scan_prefix("").unwrap().is_empty());
+            assert_eq!(
+                engine
+                    .create_node("person", Properties::new())
+                    .unwrap()
+                    .id(),
+                NodeId::new(1)
+            );
+        }
+    }
+
+    #[derive(Clone)]
+    struct InjectedStore {
+        inner: MemoryStore,
+        calls: Arc<AtomicUsize>,
+        fail_at: Arc<AtomicUsize>,
+    }
+
+    impl InjectedStore {
+        fn new(inner: MemoryStore) -> Self {
+            Self {
+                inner,
+                calls: Arc::new(AtomicUsize::new(0)),
+                fail_at: Arc::new(AtomicUsize::new(usize::MAX)),
+            }
+        }
+
+        fn arm(&self, fail_at: usize) {
+            self.calls.store(0, Ordering::SeqCst);
+            self.fail_at.store(fail_at, Ordering::SeqCst);
+        }
+
+        fn disarm(&self) {
+            self.fail_at.store(usize::MAX, Ordering::SeqCst);
+            self.calls.store(0, Ordering::SeqCst);
+        }
+
+        fn maybe_fail(&self) -> Result<(), StoreError> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if call == self.fail_at.load(Ordering::SeqCst) {
+                Err(StoreError::LockPoisoned)
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl KeyValueStore for InjectedStore {
+        fn get(&self, key: &str) -> Result<Option<TensorData>, StoreError> {
+            self.inner.get(key)
+        }
+
+        fn put(&self, key: String, value: TensorData) -> Result<Option<TensorData>, StoreError> {
+            self.maybe_fail()?;
+            self.inner.put(key, value)
+        }
+
+        fn delete(&self, key: &str) -> Result<Option<TensorData>, StoreError> {
+            self.maybe_fail()?;
+            self.inner.delete(key)
+        }
+
+        fn scan_prefix(&self, prefix: &str) -> Result<Vec<(String, TensorData)>, StoreError> {
+            self.inner.scan_prefix(prefix)
+        }
+    }
+
+    #[test]
+    fn node_creation_publishes_canonical_records_and_resumes_allocator() {
+        let store = moirai_tensor_store::MemoryStore::new();
+        let engine = GraphEngine::new(store.clone());
+        let node = engine.create_node("person", Properties::new()).unwrap();
+        assert_eq!(node.id(), NodeId::new(1));
+        let records = store.scan_prefix("").unwrap();
+        assert_eq!(
+            records
+                .iter()
+                .map(|(key, _)| key.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "_meta:graph",
+                "graph:in:00000000000000000001",
+                "graph:node:00000000000000000001",
+                "graph:out:00000000000000000001",
+            ]
+        );
+        assert_eq!(
+            records[0].1.get("metadata"),
+            Some(&TensorValue::Scalar(ScalarValue::Bytes(
+                br#"{"next_node_id":2,"next_edge_id":1}"#.to_vec(),
+            )))
+        );
+        assert_eq!(
+            records[2].1.get("node"),
+            Some(&TensorValue::Scalar(ScalarValue::Bytes(
+                br#"{"id":1,"label":"person","properties":{}}"#.to_vec(),
+            )))
+        );
+        for index in [1, 3] {
+            assert_eq!(
+                records[index].1.get("edges"),
+                Some(&TensorValue::Pointers(vec![]))
+            );
+        }
+        let reopened = GraphEngine::new(store);
+        assert_eq!(reopened.node(node.id()).unwrap(), Some(node));
+        assert_eq!(
+            reopened
+                .create_node("person", Properties::new())
+                .unwrap()
+                .id(),
+            NodeId::new(2)
+        );
+    }
+
+    #[test]
+    fn node_creation_rejects_invalid_input_and_allocator_overflow_without_writes() {
+        let store = moirai_tensor_store::MemoryStore::new();
+        let engine = GraphEngine::new(store.clone());
+        assert!(matches!(
+            engine.create_node("", Properties::new()),
+            Err(GraphError::EmptyLabel)
+        ));
+        assert!(matches!(
+            engine.create_node(
+                "person",
+                BTreeMap::from([(String::new(), ScalarValue::Null)])
+            ),
+            Err(GraphError::InvalidPropertyName(_))
+        ));
+        assert!(store.scan_prefix("").unwrap().is_empty());
+        store
+            .put(
+                METADATA_KEY.into(),
+                encode_metadata(&GraphMetadata {
+                    next_node_id: u64::MAX,
+                    next_edge_id: 1,
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        let before = store.scan_prefix("").unwrap();
+        assert!(matches!(
+            engine.create_node("person", Properties::new()),
+            Err(GraphError::IdentifierExhausted)
+        ));
+        assert_eq!(store.scan_prefix("").unwrap(), before);
+        assert!(
+            ensure_graph_capacity(
+                MAX_GRAPH_ENTITIES - 1,
+                MAX_GRAPH_ENTITIES,
+                GraphResource::Entities
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            ensure_graph_capacity(
+                MAX_GRAPH_ENTITIES,
+                MAX_GRAPH_ENTITIES,
+                GraphResource::Entities
+            ),
+            Err(GraphError::ResourceLimitExceeded {
+                resource: GraphResource::Entities,
+                maximum: MAX_GRAPH_ENTITIES
+            })
+        ));
+        store
+            .put("unified/entity/reserved".into(), TensorData::new())
+            .unwrap();
+        assert_eq!(count_graph_entities(&store).unwrap(), 1);
+    }
 
     #[test]
     fn node_reads_decode_canonical_bytes_and_preserve_missing_state() {
