@@ -452,6 +452,82 @@ fn decode_item_checked(data: &TensorData) -> Result<VectorItem, VectorEngineErro
 
 const COLLECTION_PREFIX: &str = "_meta:vector:";
 
+impl<S: KeyValueStore> VectorEngine<S> {
+    #[cfg(test)]
+    fn search_full_sort(
+        &self,
+        collection: &str,
+        query: &Embedding,
+        k: usize,
+        filter: Option<&MetadataFilter>,
+    ) -> Result<Vec<SearchResult>, VectorEngineError> {
+        let info = self.collection(collection)?;
+        ensure_dimension(info.dimension, query)?;
+        let mut candidates = self
+            .store
+            .scan_prefix(&item_prefix(collection))?
+            .into_iter()
+            .map(|(_, data)| decode_item_checked(&data))
+            .filter_map(|item| match item {
+                Ok(item) if filter.is_none_or(|predicate| predicate.matches(&item.metadata)) => {
+                    Some(score_candidate(info.metric, query, item))
+                }
+                Ok(_) => None,
+                Err(error) => Some(Err(error)),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        candidates.sort_by(Candidate::best_order);
+        candidates.truncate(k);
+        Ok(candidates.into_iter().map(Candidate::into_result).collect())
+    }
+}
+
+#[cfg(test)]
+mod ranking_tests {
+    use super::*;
+    use moirai_tensor_store::MemoryStore;
+
+    #[test]
+    fn bounded_heap_matches_full_sort_for_all_metrics_and_k_values() {
+        for metric in [
+            DistanceMetric::Cosine,
+            DistanceMetric::DotProduct,
+            DistanceMetric::Euclidean,
+        ] {
+            let engine = VectorEngine::new(MemoryStore::new());
+            engine
+                .create_collection("items", 3, metric)
+                .expect("collection is valid");
+            for index in 0_u16..100 {
+                let value = f32::from(index) / 10.0;
+                engine
+                    .upsert(
+                        "items",
+                        format!("item:{index:03}"),
+                        Embedding::Dense(
+                            DenseVector::new(vec![value, 1.0 - value, value / 2.0])
+                                .expect("finite vector"),
+                        ),
+                        Metadata::new(),
+                    )
+                    .expect("upsert succeeds");
+            }
+            let query =
+                Embedding::Dense(DenseVector::new(vec![0.25, 0.75, 0.5]).expect("finite vector"));
+            for k in [0, 1, 3, 10, 100, 200] {
+                assert_eq!(
+                    engine
+                        .search("items", &query, k, None)
+                        .expect("search succeeds"),
+                    engine
+                        .search_full_sort("items", &query, k, None)
+                        .expect("reference search succeeds")
+                );
+            }
+        }
+    }
+}
+
 /// A metric score whose variant states its ordering semantics.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum RankedScore {
