@@ -819,6 +819,243 @@ impl<S: KeyValueStore> GraphEngine<S> {
         }
     }
 
+    /// Audits every graph record, endpoint, adjacency list, and identifier allocator.
+    ///
+    /// The audit continues after independent record failures and returns violations
+    /// in deterministic storage-key order. Callers must prevent concurrent writes
+    /// or provide a store backed by one stable snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error only when storage cannot be inspected.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one ordered routine makes audit continuation and violation ordering explicit"
+    )]
+    pub fn audit_invariants(&self) -> Result<GraphInvariantReport, GraphError> {
+        let node_records = self.store.scan_prefix(NODE_PREFIX)?;
+        let edge_records = self.store.scan_prefix(EDGE_PREFIX)?;
+        let outgoing_records = self.store.scan_prefix("graph:out:")?;
+        let incoming_records = self.store.scan_prefix("graph:in:")?;
+        let mut report = GraphInvariantReport {
+            nodes: node_records.len(),
+            edges: edge_records.len(),
+            adjacency_records: outgoing_records
+                .len()
+                .saturating_add(incoming_records.len()),
+            violations: Vec::new(),
+        };
+        let graph_entities = count_graph_entities(&self.store)?;
+        if graph_entities > MAX_GRAPH_ENTITIES {
+            report.violations.push(GraphInvariantViolation::new(
+                GraphInvariantCode::ResourceLimit,
+                "entities",
+                format!(
+                    "stored graph entity count {graph_entities} exceeds maximum {MAX_GRAPH_ENTITIES}"
+                ),
+            ));
+        }
+        let graph_edges = count_graph_edges(&self.store)?;
+        if graph_edges > MAX_GRAPH_EDGES {
+            report.violations.push(GraphInvariantViolation::new(
+                GraphInvariantCode::ResourceLimit,
+                "edges",
+                format!("stored graph edge count {graph_edges} exceeds maximum {MAX_GRAPH_EDGES}"),
+            ));
+        }
+        let mut owned_keys = BTreeSet::new();
+        let mut nodes = BTreeMap::<NodeId, Node>::new();
+        let mut maximum_node_id = None::<u64>;
+
+        for (storage_key, data) in node_records {
+            owned_keys.insert(storage_key.clone());
+            match decode_node(&data) {
+                Ok(node) => {
+                    if node.id.get() == 0 || node_key(node.id) != storage_key {
+                        report.violations.push(GraphInvariantViolation::new(
+                            GraphInvariantCode::NodeIdentifier,
+                            &storage_key,
+                            "node key is not the canonical non-zero identifier encoding",
+                        ));
+                    }
+                    if let Err(error) = validate_label(&node.label)
+                        .and_then(|()| validate_properties(&node.properties))
+                    {
+                        report.violations.push(GraphInvariantViolation::new(
+                            GraphInvariantCode::NodeRecord,
+                            &storage_key,
+                            error.to_string(),
+                        ));
+                    }
+                    maximum_node_id = Some(
+                        maximum_node_id.map_or(node.id.get(), |value| value.max(node.id.get())),
+                    );
+                    nodes.insert(node.id, node);
+                }
+                Err(error) => report.violations.push(GraphInvariantViolation::new(
+                    GraphInvariantCode::NodeRecord,
+                    &storage_key,
+                    error.to_string(),
+                )),
+            }
+        }
+
+        let mut edges = Vec::new();
+        let mut maximum_edge_id = None::<u64>;
+        for (storage_key, data) in edge_records {
+            owned_keys.insert(storage_key.clone());
+            match decode_edge(&data) {
+                Ok(edge) => {
+                    if edge.id.get() == 0 || edge_key(edge.id) != storage_key {
+                        report.violations.push(GraphInvariantViolation::new(
+                            GraphInvariantCode::EdgeIdentifier,
+                            &storage_key,
+                            "edge key is not the canonical non-zero identifier encoding",
+                        ));
+                    }
+                    if let Err(error) = validate_label(&edge.label)
+                        .and_then(|()| validate_properties(&edge.properties))
+                    {
+                        report.violations.push(GraphInvariantViolation::new(
+                            GraphInvariantCode::EdgeRecord,
+                            &storage_key,
+                            error.to_string(),
+                        ));
+                    }
+                    maximum_edge_id = Some(
+                        maximum_edge_id.map_or(edge.id.get(), |value| value.max(edge.id.get())),
+                    );
+                    edges.push(edge);
+                }
+                Err(error) => report.violations.push(GraphInvariantViolation::new(
+                    GraphInvariantCode::EdgeRecord,
+                    &storage_key,
+                    error.to_string(),
+                )),
+            }
+        }
+
+        let mut expected = BTreeMap::<String, Vec<String>>::new();
+        for id in nodes.keys() {
+            expected.insert(outgoing_key(*id), Vec::new());
+            expected.insert(incoming_key(*id), Vec::new());
+        }
+        for edge in &edges {
+            let storage_key = edge_key(edge.id);
+            if !nodes.contains_key(&edge.from) || !nodes.contains_key(&edge.to) {
+                report.violations.push(GraphInvariantViolation::new(
+                    GraphInvariantCode::MissingEndpoint,
+                    &storage_key,
+                    "edge has a missing endpoint",
+                ));
+            }
+            for adjacency_key in adjacency_keys(edge) {
+                if let Some(pointers) = expected.get_mut(&adjacency_key) {
+                    insert_sorted_unique(pointers, storage_key.clone());
+                }
+            }
+        }
+
+        for (storage_key, data) in outgoing_records.into_iter().chain(incoming_records) {
+            owned_keys.insert(storage_key.clone());
+            match decode_adjacency(&data) {
+                Ok(actual) => match expected.remove(&storage_key) {
+                    Some(required) if actual == required => {}
+                    Some(_) => report.violations.push(GraphInvariantViolation::new(
+                        GraphInvariantCode::AdjacencyContents,
+                        &storage_key,
+                        "adjacency pointers do not match authoritative edges",
+                    )),
+                    None => report.violations.push(GraphInvariantViolation::new(
+                        GraphInvariantCode::AdjacencyContents,
+                        &storage_key,
+                        "adjacency record has no matching node",
+                    )),
+                },
+                Err(error) => {
+                    expected.remove(&storage_key);
+                    report.violations.push(GraphInvariantViolation::new(
+                        GraphInvariantCode::AdjacencyContents,
+                        &storage_key,
+                        error.to_string(),
+                    ));
+                }
+            }
+        }
+        for (storage_key, _) in expected {
+            report.violations.push(GraphInvariantViolation::new(
+                GraphInvariantCode::AdjacencyContents,
+                storage_key,
+                "required adjacency record is missing",
+            ));
+        }
+
+        let metadata = match self.store.get(METADATA_KEY)? {
+            Some(data) => {
+                owned_keys.insert(METADATA_KEY.to_owned());
+                match decode_metadata(&data) {
+                    Ok(metadata) => Some(metadata),
+                    Err(error) => {
+                        report.violations.push(GraphInvariantViolation::new(
+                            GraphInvariantCode::IdentifierAllocator,
+                            METADATA_KEY,
+                            error.to_string(),
+                        ));
+                        None
+                    }
+                }
+            }
+            None => Some(GraphMetadata::default()),
+        };
+        if let Some(metadata) = metadata {
+            if metadata.next_node_id == 0
+                || maximum_node_id.is_some_and(|maximum| metadata.next_node_id <= maximum)
+            {
+                report.violations.push(GraphInvariantViolation::new(
+                    GraphInvariantCode::IdentifierAllocator,
+                    METADATA_KEY,
+                    "next node identifier does not exceed every stored node identifier",
+                ));
+            }
+            if metadata.next_edge_id == 0
+                || maximum_edge_id.is_some_and(|maximum| metadata.next_edge_id <= maximum)
+            {
+                report.violations.push(GraphInvariantViolation::new(
+                    GraphInvariantCode::IdentifierAllocator,
+                    METADATA_KEY,
+                    "next edge identifier does not exceed every stored edge identifier",
+                ));
+            }
+        }
+
+        for (storage_key, _) in self.store.scan_prefix("graph:")? {
+            if !owned_keys.contains(&storage_key) {
+                report.violations.push(GraphInvariantViolation::new(
+                    GraphInvariantCode::UnexpectedRecord,
+                    storage_key,
+                    "record is not owned by a known graph structure",
+                ));
+            }
+        }
+        Ok(report)
+    }
+
+    /// Verifies endpoint and bidirectional adjacency invariants across the graph.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GraphError::InvariantViolation`] for the first deterministic
+    /// violation, or a storage error if state cannot be inspected. Use
+    /// [`Self::audit_invariants`] to collect every safe-to-continue violation.
+    pub fn check_invariants(&self) -> Result<InvariantReport, GraphError> {
+        let report = self.audit_invariants()?;
+        if let Some(violation) = report.violations.first() {
+            Err(GraphError::InvariantViolation(violation.clone()))
+        } else {
+            Ok(report)
+        }
+    }
+
     fn edge_by_key(&self, key: &str) -> Result<Edge, GraphError> {
         self.store
             .get(key)?
@@ -1122,6 +1359,114 @@ impl std::fmt::Display for GraphResource {
 #[cfg(test)]
 mod invariant_tests {
     use super::*;
+    fn codes(report: &GraphInvariantReport) -> Vec<GraphInvariantCode> {
+        report
+            .violations()
+            .iter()
+            .map(GraphInvariantViolation::code)
+            .collect()
+    }
+
+    fn populated_graph() -> (MemoryStore, GraphEngine<MemoryStore>, Node, Node, Edge) {
+        let store = MemoryStore::new();
+        let engine = GraphEngine::new(store.clone());
+        let left = engine
+            .create_node("person", Properties::new())
+            .expect("create left node");
+        let right = engine
+            .create_node("person", Properties::new())
+            .expect("create right node");
+        let edge = engine
+            .create_edge(left.id(), right.id(), "knows", true, Properties::new())
+            .expect("create edge");
+        (store, engine, left, right, edge)
+    }
+
+    #[test]
+    fn valid_audit_reports_repeatable_counts() {
+        let (_, engine, _, _, _) = populated_graph();
+        let first = engine.audit_invariants().expect("audit graph");
+        let second = engine.audit_invariants().expect("repeat audit");
+        assert_eq!(first, second);
+        assert!(first.is_valid());
+        assert_eq!(first.nodes(), 2);
+        assert_eq!(first.edges(), 1);
+        assert_eq!(first.adjacency_records(), 4);
+    }
+
+    #[test]
+    fn audit_codes_noncanonical_node_storage_key() {
+        let (store, engine, left, _, _) = populated_graph();
+        let record = store
+            .get(&node_key(left.id()))
+            .expect("read node")
+            .expect("stored node");
+        store
+            .put(format!("{NODE_PREFIX}{:020}", 99), record)
+            .expect("inject node key mismatch");
+        assert!(
+            codes(&engine.audit_invariants().expect("audit"))
+                .contains(&GraphInvariantCode::NodeIdentifier)
+        );
+    }
+
+    #[test]
+    fn audit_codes_malformed_node_record() {
+        let store = MemoryStore::new();
+        let engine = GraphEngine::new(store.clone());
+        store
+            .put(format!("{NODE_PREFIX}{:020}", 1), TensorData::new())
+            .expect("inject malformed node");
+        assert!(
+            codes(&engine.audit_invariants().expect("audit"))
+                .contains(&GraphInvariantCode::NodeRecord)
+        );
+    }
+
+    #[test]
+    fn audit_codes_noncanonical_edge_storage_key() {
+        let (store, engine, _, _, edge) = populated_graph();
+        let record = store
+            .get(&edge_key(edge.id()))
+            .expect("read edge")
+            .expect("stored edge");
+        store
+            .put(format!("{EDGE_PREFIX}{:020}", 99), record)
+            .expect("inject edge key mismatch");
+        assert!(
+            codes(&engine.audit_invariants().expect("audit"))
+                .contains(&GraphInvariantCode::EdgeIdentifier)
+        );
+    }
+
+    #[test]
+    fn audit_codes_malformed_edge_record() {
+        let store = MemoryStore::new();
+        let engine = GraphEngine::new(store.clone());
+        store
+            .put(format!("{EDGE_PREFIX}{:020}", 1), TensorData::new())
+            .expect("inject malformed edge");
+        assert!(
+            codes(&engine.audit_invariants().expect("audit"))
+                .contains(&GraphInvariantCode::EdgeRecord)
+        );
+    }
+
+    #[test]
+    fn audit_collects_independent_violations_in_one_run() {
+        let store = MemoryStore::new();
+        let engine = GraphEngine::new(store.clone());
+        store
+            .put(format!("{NODE_PREFIX}{:020}", 1), TensorData::new())
+            .expect("inject malformed node");
+        store
+            .put("graph:mystery".to_owned(), TensorData::new())
+            .expect("inject unknown record");
+        let found = codes(&engine.audit_invariants().expect("audit"));
+        assert!(found.contains(&GraphInvariantCode::NodeRecord));
+        assert!(found.contains(&GraphInvariantCode::UnexpectedRecord));
+    }
+
     #[test]
     fn traversal_depth_boundary_is_exact() {
         let engine = GraphEngine::new(MemoryStore::new());
