@@ -1,11 +1,19 @@
 //! Deterministic exact search for dense and sparse embeddings.
 
+use std::collections::BTreeMap;
+
 use moirai_core_types::{
     DenseVector, ScalarValue, SparseVector, TensorData, TensorValue, VectorError,
 };
 use moirai_tensor_store::{KeyValueStore, StoreError};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+/// Ordered scalar metadata attached to an embedding.
+pub type Metadata = BTreeMap<String, ScalarValue>;
+
+/// Maximum number of embeddings stored in one database.
+pub const MAX_STORED_EMBEDDINGS: usize = 250_000;
 
 /// A validated dense or sparse embedding.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -110,6 +118,34 @@ impl CollectionInfo {
     }
 }
 
+/// A stored embedding and its metadata.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VectorItem {
+    key: String,
+    embedding: Embedding,
+    metadata: Metadata,
+}
+
+impl VectorItem {
+    /// Returns the stable item key.
+    #[must_use]
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    /// Returns the embedding.
+    #[must_use]
+    pub const fn embedding(&self) -> &Embedding {
+        &self.embedding
+    }
+
+    /// Returns item metadata.
+    #[must_use]
+    pub const fn metadata(&self) -> &Metadata {
+        &self.metadata
+    }
+}
+
 /// An exact vector engine backed entirely by a key-value store.
 #[derive(Debug, Clone)]
 pub struct VectorEngine<S> {
@@ -189,6 +225,213 @@ impl<S: KeyValueStore> VectorEngine<S> {
             .map(|(_, data)| decode_collection_checked(&data))
             .collect()
     }
+}
+
+impl<S: KeyValueStore> VectorEngine<S> {
+    /// Inserts or replaces an embedding under a stable key.
+    ///
+    /// Returns the previous item when replacing one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an empty key, a mismatched or oversized dimension,
+    /// malformed metadata, a missing collection, exhausted embedding capacity,
+    /// or a storage failure.
+    pub fn upsert(
+        &self,
+        collection: &str,
+        key: impl Into<String>,
+        embedding: Embedding,
+        metadata: Metadata,
+    ) -> Result<Option<VectorItem>, VectorEngineError> {
+        let info = self.collection(collection)?;
+        let key = key.into();
+        validate_item_key(&key)?;
+        validate_metadata(&metadata)?;
+        ensure_dimension(info.dimension, &embedding)?;
+        let store_key = item_key(collection, &key);
+        if self.store.get(&store_key)?.is_none() {
+            ensure_capacity(
+                count_stored_embeddings(&self.store)?,
+                MAX_STORED_EMBEDDINGS,
+                VectorResource::Embeddings,
+            )?;
+        }
+        let previous = self
+            .store
+            .put(
+                store_key,
+                encode_item(&VectorItem {
+                    key,
+                    embedding,
+                    metadata,
+                })?,
+            )?
+            .map(|data| decode_item_checked(&data))
+            .transpose()?;
+        Ok(previous)
+    }
+
+    /// Fetches an embedding by stable key.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the collection is missing, the key is invalid, or
+    /// stored data is malformed.
+    pub fn get(
+        &self,
+        collection: &str,
+        key: &str,
+    ) -> Result<Option<VectorItem>, VectorEngineError> {
+        self.collection(collection)?;
+        validate_item_key(key)?;
+        self.store
+            .get(&item_key(collection, key))?
+            .map(|data| decode_item_checked(&data))
+            .transpose()
+    }
+
+    /// Lists every item in stable key order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the collection is missing, stored data is
+    /// malformed, or storage fails.
+    pub fn items(&self, collection: &str) -> Result<Vec<VectorItem>, VectorEngineError> {
+        self.collection(collection)?;
+        self.store
+            .scan_prefix(&item_prefix(collection))?
+            .into_iter()
+            .map(|(_, data)| decode_item_checked(&data))
+            .collect()
+    }
+}
+
+fn item_prefix(collection: &str) -> String {
+    format!("vector:{collection}:item:")
+}
+
+fn item_key(collection: &str, key: &str) -> String {
+    format!("{}{}", item_prefix(collection), encode_hex(key.as_bytes()))
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = String::with_capacity(bytes.len().saturating_mul(2));
+    for byte in bytes {
+        encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+        encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    encoded
+}
+
+fn validate_item_key(key: &str) -> Result<(), VectorEngineError> {
+    if key.is_empty() {
+        Err(VectorEngineError::EmptyItemKey)
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_metadata(metadata: &Metadata) -> Result<(), VectorEngineError> {
+    if metadata.keys().any(String::is_empty) {
+        Err(VectorEngineError::EmptyMetadataField)
+    } else {
+        Ok(())
+    }
+}
+
+fn ensure_dimension(expected: usize, embedding: &Embedding) -> Result<(), VectorEngineError> {
+    validate_embedding_dimension(embedding.dimension())?;
+    if embedding.dimension() == expected {
+        Ok(())
+    } else {
+        Err(VectorEngineError::DimensionMismatch {
+            expected,
+            actual: embedding.dimension(),
+        })
+    }
+}
+
+fn count_stored_embeddings<S: KeyValueStore>(store: &S) -> Result<usize, StoreError> {
+    let vector_embeddings = store
+        .scan_prefix("vector:")?
+        .into_iter()
+        .filter(|(_, data)| data.get("embedding").is_some())
+        .count();
+    let unified_embeddings = store
+        .scan_prefix("unified/entity/")?
+        .into_iter()
+        .filter(|(_, data)| data.get("_embedding").is_some())
+        .count();
+    Ok(vector_embeddings.saturating_add(unified_embeddings))
+}
+
+fn embedding_is_finite(embedding: &Embedding) -> bool {
+    match embedding {
+        Embedding::Dense(vector) => vector.as_slice().iter().all(|value| value.is_finite()),
+        Embedding::Sparse(vector) => vector.values().iter().all(|value| value.is_finite()),
+    }
+}
+
+fn encode_item(item: &VectorItem) -> Result<TensorData, VectorEngineError> {
+    let mut data = TensorData::new();
+    data.insert(
+        "key",
+        TensorValue::Scalar(ScalarValue::String(item.key.clone())),
+    )?;
+    data.insert(
+        "embedding",
+        match &item.embedding {
+            Embedding::Dense(vector) => TensorValue::DenseVector(vector.clone()),
+            Embedding::Sparse(vector) => TensorValue::SparseVector(vector.clone()),
+        },
+    )?;
+    data.insert(
+        "metadata",
+        TensorValue::Scalar(ScalarValue::Bytes(
+            serde_json::to_vec(&item.metadata).map_err(|error| codec_error(&error))?,
+        )),
+    )?;
+    Ok(data)
+}
+
+fn decode_item(data: &TensorData) -> Result<VectorItem, VectorEngineError> {
+    let Some(TensorValue::Scalar(ScalarValue::String(key))) = data.get("key") else {
+        return Err(VectorEngineError::CorruptData("item key is missing".into()));
+    };
+    let embedding = match data.get("embedding") {
+        Some(TensorValue::DenseVector(vector)) => Embedding::Dense(vector.clone()),
+        Some(TensorValue::SparseVector(vector)) => Embedding::Sparse(vector.clone()),
+        _ => {
+            return Err(VectorEngineError::CorruptData(
+                "item embedding is missing".into(),
+            ));
+        }
+    };
+    let Some(TensorValue::Scalar(ScalarValue::Bytes(metadata))) = data.get("metadata") else {
+        return Err(VectorEngineError::CorruptData(
+            "item metadata is missing".into(),
+        ));
+    };
+    Ok(VectorItem {
+        key: key.clone(),
+        embedding,
+        metadata: serde_json::from_slice(metadata).map_err(|error| codec_error(&error))?,
+    })
+}
+
+fn decode_item_checked(data: &TensorData) -> Result<VectorItem, VectorEngineError> {
+    let item = decode_item(data)?;
+    validate_item_key(&item.key)?;
+    validate_metadata(&item.metadata)?;
+    validate_embedding_dimension(item.embedding.dimension())?;
+    if !embedding_is_finite(&item.embedding) {
+        return Err(VectorEngineError::CorruptData(
+            "item embedding contains a non-finite value".into(),
+        ));
+    }
+    Ok(item)
 }
 
 const COLLECTION_PREFIX: &str = "_meta:vector:";
@@ -286,6 +529,20 @@ pub enum VectorEngineError {
     /// Collection dimensions must be positive.
     #[error("collection dimension must be greater than zero")]
     ZeroDimension,
+    /// Stable item keys must be non-empty.
+    #[error("item key must not be empty")]
+    EmptyItemKey,
+    /// Metadata field names must be non-empty.
+    #[error("metadata field name must not be empty")]
+    EmptyMetadataField,
+    /// An embedding has the wrong dimension.
+    #[error("embedding dimension is {actual}, expected {expected}")]
+    DimensionMismatch {
+        /// Required dimension.
+        expected: usize,
+        /// Supplied dimension.
+        actual: usize,
+    },
     /// An embedding or collection dimension exceeds the supported maximum.
     #[error("vector dimension {actual} exceeds maximum {maximum}")]
     DimensionTooLarge {
@@ -328,18 +585,65 @@ pub enum VectorEngineError {
 pub enum VectorResource {
     /// Vector collections.
     Collections,
+    /// Stored embeddings across vector and unified records.
+    Embeddings,
 }
 
 impl std::fmt::Display for VectorResource {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
             Self::Collections => "vector collection",
+            Self::Embeddings => "stored embedding",
         })
     }
 }
 
 #[cfg(test)]
 mod collection_tests {
+    #[test]
+    fn collection_and_dimension_limits_reject_without_side_effects() {
+        let store = MemoryStore::new();
+        let engine = VectorEngine::new(store.clone());
+        for index in 0..MAX_VECTOR_COLLECTIONS {
+            engine
+                .create_collection(
+                    &format!("c{index}"),
+                    if index == 0 { MAX_VECTOR_DIMENSION } else { 1 },
+                    DistanceMetric::Cosine,
+                )
+                .expect("collection within limit");
+        }
+        assert!(matches!(
+            engine.create_collection("overflow", 1, DistanceMetric::Cosine),
+            Err(VectorEngineError::ResourceLimitExceeded {
+                resource: VectorResource::Collections,
+                maximum: MAX_VECTOR_COLLECTIONS,
+            })
+        ));
+        assert!(engine.collection("overflow").is_err());
+        assert_eq!(
+            engine.list_collections().expect("list collections").len(),
+            MAX_VECTOR_COLLECTIONS
+        );
+
+        let boundary = Embedding::Dense(
+            DenseVector::new(vec![0.0; MAX_VECTOR_DIMENSION]).expect("boundary vector"),
+        );
+        engine
+            .upsert("c0", "boundary", boundary, Metadata::new())
+            .expect("boundary dimension");
+        let oversized = Embedding::Dense(
+            DenseVector::new(vec![0.0; MAX_VECTOR_DIMENSION + 1]).expect("oversized vector"),
+        );
+        assert!(matches!(
+            engine.upsert("c0", "oversized", oversized, Metadata::new()),
+            Err(VectorEngineError::DimensionTooLarge {
+                maximum: MAX_VECTOR_DIMENSION,
+                actual,
+            }) if actual == MAX_VECTOR_DIMENSION + 1
+        ));
+        assert_eq!(engine.get("c0", "oversized").expect("read item"), None);
+    }
     use moirai_tensor_store::MemoryStore;
 
     use super::*;
@@ -432,6 +736,101 @@ mod collection_tests {
                 resource: VectorResource::Collections,
                 maximum: MAX_VECTOR_COLLECTIONS,
             })
+        ));
+        assert_eq!(store.scan_prefix("").expect("snapshot"), before);
+    }
+}
+
+#[cfg(test)]
+mod item_tests {
+    use moirai_tensor_store::MemoryStore;
+
+    use super::*;
+
+    fn dense(values: &[f32]) -> Embedding {
+        Embedding::Dense(DenseVector::new(values.to_vec()).expect("finite vector"))
+    }
+
+    #[test]
+    fn replacement_and_reopen_preserve_metadata_and_lexical_keys() {
+        let store = MemoryStore::new();
+        let engine = VectorEngine::new(store.clone());
+        engine
+            .create_collection("items", 2, DistanceMetric::Cosine)
+            .expect("collection");
+        let metadata =
+            Metadata::from([("label".to_owned(), ScalarValue::String("first".to_owned()))]);
+        for key in ["é", "a:z", "a", "a/", "z"] {
+            assert_eq!(
+                engine
+                    .upsert("items", key, dense(&[1.0, 0.0]), metadata.clone())
+                    .expect("insert"),
+                None
+            );
+        }
+        let previous = engine
+            .upsert("items", "a", dense(&[0.0, 1.0]), Metadata::new())
+            .expect("replace")
+            .expect("previous");
+        assert_eq!(previous.key(), "a");
+        assert_eq!(previous.embedding(), &dense(&[1.0, 0.0]));
+        assert_eq!(previous.metadata(), &metadata);
+        assert!(
+            store
+                .get("vector:items:item:613a7a")
+                .expect("encoded key")
+                .is_some()
+        );
+        let reopened = VectorEngine::new(store);
+        assert_eq!(
+            reopened
+                .items("items")
+                .expect("items")
+                .iter()
+                .map(VectorItem::key)
+                .collect::<Vec<_>>(),
+            ["a", "a/", "a:z", "z", "é"]
+        );
+        let current = reopened.get("items", "a").expect("get").expect("present");
+        assert_eq!(current.embedding(), &dense(&[0.0, 1.0]));
+        assert!(current.metadata().is_empty());
+        assert_eq!(reopened.get("items", "missing").expect("absent"), None);
+    }
+
+    #[test]
+    fn invalid_insertions_leave_the_complete_store_unchanged() {
+        let store = MemoryStore::new();
+        let engine = VectorEngine::new(store.clone());
+        engine
+            .create_collection("items", 2, DistanceMetric::Euclidean)
+            .expect("collection");
+        engine
+            .upsert("items", "kept", dense(&[1.0, 2.0]), Metadata::new())
+            .expect("insert");
+        let before = store.scan_prefix("").expect("snapshot");
+        assert!(matches!(
+            engine.upsert("items", "", dense(&[1.0, 2.0]), Metadata::new()),
+            Err(VectorEngineError::EmptyItemKey)
+        ));
+        assert!(matches!(
+            engine.upsert("items", "kept", dense(&[1.0]), Metadata::new()),
+            Err(VectorEngineError::DimensionMismatch {
+                expected: 2,
+                actual: 1
+            })
+        ));
+        assert!(matches!(
+            engine.upsert(
+                "items",
+                "kept",
+                dense(&[1.0, 2.0]),
+                Metadata::from([(String::new(), ScalarValue::String("invalid".to_owned()))])
+            ),
+            Err(VectorEngineError::EmptyMetadataField)
+        ));
+        assert!(matches!(
+            engine.upsert("absent", "key", dense(&[1.0, 2.0]), Metadata::new()),
+            Err(VectorEngineError::CollectionNotFound(_))
         ));
         assert_eq!(store.scan_prefix("").expect("snapshot"), before);
     }
