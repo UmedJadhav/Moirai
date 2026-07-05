@@ -1,9 +1,10 @@
 //! Deterministic exact search for dense and sparse embeddings.
 
-use std::collections::BTreeMap;
+use std::{cmp::Ordering, collections::BTreeMap, collections::BinaryHeap};
 
 use moirai_core_types::{
-    DenseVector, ScalarValue, SparseVector, TensorData, TensorValue, VectorError,
+    DenseVector, FiniteF64, ScalarValue, SparseVector, TensorData, TensorValue, VectorError,
+    VectorRef, cosine_similarity, dot_product, euclidean_distance,
 };
 use moirai_tensor_store::{KeyValueStore, StoreError, StoreMutation};
 use serde::{Deserialize, Serialize};
@@ -72,6 +73,15 @@ impl Embedding {
     }
 }
 
+impl Embedding {
+    fn as_ref(&self) -> VectorRef<'_> {
+        match self {
+            Self::Dense(vector) => vector.into(),
+            Self::Sparse(vector) => vector.into(),
+        }
+    }
+}
+
 /// Maximum number of vector collections stored in one database.
 pub const MAX_VECTOR_COLLECTIONS: usize = 64;
 
@@ -88,6 +98,12 @@ pub enum DistanceMetric {
     DotProduct,
     /// Euclidean distance, ranked from low to high.
     Euclidean,
+}
+
+impl DistanceMetric {
+    const fn ascending(self) -> bool {
+        matches!(self, Self::Euclidean)
+    }
 }
 
 /// Store-resident collection configuration.
@@ -436,6 +452,220 @@ fn decode_item_checked(data: &TensorData) -> Result<VectorItem, VectorEngineErro
 
 const COLLECTION_PREFIX: &str = "_meta:vector:";
 
+/// A metric score whose variant states its ordering semantics.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RankedScore {
+    /// Similarity where larger values rank first.
+    Similarity(FiniteF64),
+    /// Distance where smaller values rank first.
+    Distance(FiniteF64),
+}
+
+impl RankedScore {
+    /// Returns the raw exact metric value.
+    #[must_use]
+    pub const fn value(self) -> f64 {
+        match self {
+            Self::Similarity(value) | Self::Distance(value) => value.get(),
+        }
+    }
+
+    /// Reports whether smaller values rank first.
+    #[must_use]
+    pub const fn is_distance(self) -> bool {
+        matches!(self, Self::Distance(_))
+    }
+}
+
+/// One ranked exact-search result.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchResult {
+    key: String,
+    score: RankedScore,
+    metadata: Metadata,
+}
+
+impl SearchResult {
+    /// Returns the item key.
+    #[must_use]
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    /// Returns the exact metric score and its direction.
+    #[must_use]
+    pub const fn score(&self) -> RankedScore {
+        self.score
+    }
+
+    /// Returns item metadata.
+    #[must_use]
+    pub const fn metadata(&self) -> &Metadata {
+        &self.metadata
+    }
+}
+
+/// An exact metadata predicate applied before ranking.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MetadataFilter {
+    /// Always matches.
+    True,
+    /// Matches one exact scalar value.
+    Equal {
+        /// Metadata field name.
+        field: String,
+        /// Required value.
+        value: ScalarValue,
+    },
+    /// Requires every nested filter to match.
+    And(Vec<Self>),
+    /// Requires at least one nested filter to match.
+    Or(Vec<Self>),
+}
+
+impl MetadataFilter {
+    fn matches(&self, metadata: &Metadata) -> bool {
+        match self {
+            Self::True => true,
+            Self::Equal { field, value } => metadata.get(field) == Some(value),
+            Self::And(filters) => filters.iter().all(|filter| filter.matches(metadata)),
+            Self::Or(filters) => filters.iter().any(|filter| filter.matches(metadata)),
+        }
+    }
+}
+
+impl<S: KeyValueStore> VectorEngine<S> {
+    /// Searches the exact top `k` with deterministic key-based tie-breaking.
+    ///
+    /// Metadata is filtered before scoring. Cosine and dot-product results use
+    /// [`RankedScore::Similarity`] in descending order; Euclidean results use
+    /// [`RankedScore::Distance`] in ascending order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a mismatched or oversized query dimension,
+    /// malformed stored data, invalid metric output, a missing collection, or
+    /// a storage failure.
+    pub fn search(
+        &self,
+        collection: &str,
+        query: &Embedding,
+        k: usize,
+        filter: Option<&MetadataFilter>,
+    ) -> Result<Vec<SearchResult>, VectorEngineError> {
+        let info = self.collection(collection)?;
+        ensure_dimension(info.dimension, query)?;
+        if k == 0 {
+            return Ok(Vec::new());
+        }
+        let mut heap = BinaryHeap::with_capacity(k.saturating_add(1));
+        for (_, data) in self.store.scan_prefix(&item_prefix(collection))? {
+            let item = decode_item_checked(&data)?;
+            if filter.is_some_and(|predicate| !predicate.matches(&item.metadata)) {
+                continue;
+            }
+            let candidate = score_candidate(info.metric, query, item)?;
+            if heap.len() < k {
+                heap.push(candidate);
+            } else if heap
+                .peek()
+                .is_some_and(|worst| candidate.is_better_than(worst))
+            {
+                heap.pop();
+                heap.push(candidate);
+            }
+        }
+        let mut candidates = heap.into_vec();
+        candidates.sort_by(Candidate::best_order);
+        Ok(candidates.into_iter().map(Candidate::into_result).collect())
+    }
+}
+
+#[derive(Debug)]
+struct Candidate {
+    item: VectorItem,
+    score: f64,
+    ascending: bool,
+}
+
+impl Candidate {
+    fn is_better_than(&self, other: &Self) -> bool {
+        match self.best_order(other) {
+            Ordering::Less => true,
+            Ordering::Equal | Ordering::Greater => false,
+        }
+    }
+
+    fn best_order(&self, other: &Self) -> Ordering {
+        let score_order = if self.ascending {
+            self.score.total_cmp(&other.score)
+        } else {
+            other.score.total_cmp(&self.score)
+        };
+        score_order.then_with(|| self.item.key.cmp(&other.item.key))
+    }
+
+    fn into_result(self) -> SearchResult {
+        let value = FiniteF64::new(self.score).expect("validated metric output is finite");
+        SearchResult {
+            key: self.item.key,
+            score: if self.ascending {
+                RankedScore::Distance(value)
+            } else {
+                RankedScore::Similarity(value)
+            },
+            metadata: self.item.metadata,
+        }
+    }
+}
+
+impl PartialEq for Candidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.item.key == other.item.key
+            && self.score.to_bits() == other.score.to_bits()
+            && self.ascending == other.ascending
+    }
+}
+
+impl Eq for Candidate {}
+
+impl PartialOrd for Candidate {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Candidate {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let worst_order = if self.ascending {
+            self.score.total_cmp(&other.score)
+        } else {
+            other.score.total_cmp(&self.score)
+        };
+        worst_order.then_with(|| self.item.key.cmp(&other.item.key))
+    }
+}
+
+fn score_candidate(
+    metric: DistanceMetric,
+    query: &Embedding,
+    item: VectorItem,
+) -> Result<Candidate, VectorEngineError> {
+    let score = match metric {
+        DistanceMetric::Cosine => cosine_similarity(query.as_ref(), item.embedding.as_ref())?,
+        DistanceMetric::DotProduct => dot_product(query.as_ref(), item.embedding.as_ref())?,
+        DistanceMetric::Euclidean => euclidean_distance(query.as_ref(), item.embedding.as_ref())?,
+    };
+    if !score.is_finite() {
+        return Err(VectorEngineError::NonFiniteScore);
+    }
+    Ok(Candidate {
+        item,
+        score,
+        ascending: metric.ascending(),
+    })
+}
+
 impl<S: KeyValueStore> VectorEngine<S> {
     /// Deletes an embedding by stable key.
     ///
@@ -567,6 +797,12 @@ fn codec_error(error: &serde_json::Error) -> VectorEngineError {
 /// Errors raised by exact vector operations.
 #[derive(Debug, Error)]
 pub enum VectorEngineError {
+    /// A metric unexpectedly produced NaN or infinity.
+    #[error("exact metric produced a non-finite score")]
+    NonFiniteScore,
+    /// Vector validation or metric evaluation failed.
+    #[error(transparent)]
+    Vector(#[from] VectorError),
     /// Collection names use only ASCII letters, digits, and underscores.
     #[error("invalid collection name `{0}`")]
     InvalidCollectionName(String),
