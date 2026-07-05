@@ -570,6 +570,106 @@ impl<S: KeyValueStore> GraphEngine<S> {
             .transpose()
     }
 
+    /// Deletes a node and every incident edge without leaving adjacency behind.
+    ///
+    /// Returns `false` when the node does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed graph state or storage failure.
+    pub fn delete_node(&self, id: NodeId) -> Result<bool, GraphError> {
+        if self.node(id)?.is_none() {
+            return Ok(false);
+        }
+        let incident = self
+            .all_edges()?
+            .into_iter()
+            .filter(|edge| edge.from == id || edge.to == id)
+            .collect::<Vec<_>>();
+        let mut adjacency = BTreeMap::new();
+        let mut mutations = Vec::with_capacity(incident.len() + 4);
+        for edge in &incident {
+            self.load_edge_adjacency(edge, &mut adjacency)?;
+            let key = edge_key(edge.id);
+            for pointers in adjacency.values_mut() {
+                remove_sorted(pointers, &key);
+            }
+            mutations.push(StoreMutation::Delete { key });
+        }
+        for (key, pointers) in adjacency {
+            if key != outgoing_key(id) && key != incoming_key(id) {
+                mutations.push(StoreMutation::Put {
+                    key,
+                    value: encode_adjacency(&pointers),
+                });
+            }
+        }
+        mutations.extend([
+            StoreMutation::Delete { key: node_key(id) },
+            StoreMutation::Delete {
+                key: outgoing_key(id),
+            },
+            StoreMutation::Delete {
+                key: incoming_key(id),
+            },
+        ]);
+        self.store.apply_batch(&mutations)?;
+        Ok(true)
+    }
+
+    /// Deletes an edge and removes it from every associated adjacency list.
+    ///
+    /// Returns `false` when the edge does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed graph state or storage failure.
+    pub fn delete_edge(&self, id: EdgeId) -> Result<bool, GraphError> {
+        let Some(edge) = self.edge(id)? else {
+            return Ok(false);
+        };
+        let edge_key = edge_key(id);
+        let mut mutations = vec![StoreMutation::Delete {
+            key: edge_key.clone(),
+        }];
+        for key in adjacency_keys(&edge) {
+            let mut pointers = self.adjacency_by_key(&key)?;
+            remove_sorted(&mut pointers, &edge_key);
+            mutations.push(StoreMutation::Put {
+                key,
+                value: encode_adjacency(&pointers),
+            });
+        }
+        self.store.apply_batch(&mutations)?;
+        Ok(true)
+    }
+
+    /// Returns every edge in ascending identifier order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed stored data or storage failure.
+    pub fn all_edges(&self) -> Result<Vec<Edge>, GraphError> {
+        self.store
+            .scan_prefix(EDGE_PREFIX)?
+            .into_iter()
+            .map(|(_, data)| decode_edge(&data))
+            .collect()
+    }
+
+    fn load_edge_adjacency(
+        &self,
+        edge: &Edge,
+        adjacency: &mut BTreeMap<String, Vec<String>>,
+    ) -> Result<(), GraphError> {
+        for key in adjacency_keys(edge) {
+            if !adjacency.contains_key(&key) {
+                adjacency.insert(key.clone(), self.adjacency_by_key(&key)?);
+            }
+        }
+        Ok(())
+    }
+
     /// Returns unique neighboring nodes in ascending identifier order.
     ///
     /// # Errors
@@ -945,6 +1045,12 @@ fn incoming_key(id: NodeId) -> String {
     format!("graph:in:{:020}", id.get())
 }
 
+fn remove_sorted(values: &mut Vec<String>, value: &str) {
+    if let Ok(position) = values.binary_search_by(|probe| probe.as_str().cmp(value)) {
+        values.remove(position);
+    }
+}
+
 fn codec_error(error: &serde_json::Error) -> GraphError {
     GraphError::Codec(error.to_string())
 }
@@ -1311,6 +1417,173 @@ mod invariant_tests {
                 NodeId::new(1)
             );
         }
+    }
+
+    #[test]
+    fn deletions_remove_only_incident_records_and_survive_reopening() {
+        let store = MemoryStore::new();
+        let engine = GraphEngine::new(store.clone());
+        let a = engine.create_node("node", Properties::new()).unwrap().id();
+        let b = engine.create_node("node", Properties::new()).unwrap().id();
+        let c = engine.create_node("node", Properties::new()).unwrap().id();
+        let directed = engine
+            .create_edge(a, b, "edge", true, Properties::new())
+            .unwrap();
+        let parallel = engine
+            .create_edge(a, b, "edge", false, Properties::new())
+            .unwrap();
+        let self_loop = engine
+            .create_edge(a, a, "edge", false, Properties::new())
+            .unwrap();
+        let survivor = engine
+            .create_edge(b, c, "edge", true, Properties::new())
+            .unwrap();
+        assert_eq!(
+            engine.all_edges().unwrap(),
+            vec![
+                directed.clone(),
+                parallel.clone(),
+                self_loop,
+                survivor.clone()
+            ]
+        );
+        assert!(engine.delete_edge(directed.id()).unwrap());
+        assert_eq!(
+            engine.adjacency_by_key(&incoming_key(b)).unwrap(),
+            vec![edge_key(parallel.id())]
+        );
+        assert_eq!(
+            engine
+                .neighbors(a, Direction::Outgoing)
+                .unwrap()
+                .iter()
+                .map(Node::id)
+                .collect::<Vec<_>>(),
+            vec![a, b]
+        );
+        assert!(engine.delete_node(a).unwrap());
+        let reopened = GraphEngine::new(store.clone());
+        assert!(reopened.node(a).unwrap().is_none());
+        assert_eq!(reopened.all_edges().unwrap(), vec![survivor.clone()]);
+        assert_eq!(
+            reopened.adjacency_by_key(&outgoing_key(b)).unwrap(),
+            vec![edge_key(survivor.id())]
+        );
+        assert!(
+            reopened
+                .adjacency_by_key(&incoming_key(b))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            reopened.adjacency_by_key(&incoming_key(c)).unwrap(),
+            vec![edge_key(survivor.id())]
+        );
+        assert!(store.get(&outgoing_key(a)).unwrap().is_none());
+        assert!(store.get(&incoming_key(a)).unwrap().is_none());
+        let before = store.scan_prefix("").unwrap();
+        assert!(!reopened.delete_node(a).unwrap());
+        assert!(!reopened.delete_edge(directed.id()).unwrap());
+        assert!(!reopened.delete_edge(EdgeId::new(99)).unwrap());
+        assert_eq!(store.scan_prefix("").unwrap(), before);
+    }
+
+    #[test]
+    fn edge_deletion_rolls_back_every_distinct_adjacency_update() {
+        for (directed, self_loop, steps) in [(true, false, 3), (false, false, 5), (false, true, 3)]
+        {
+            for fail_at in 1..=steps {
+                let store = InjectedStore::new(MemoryStore::new());
+                let engine = GraphEngine::new(store.clone());
+                let a = engine.create_node("node", Properties::new()).unwrap().id();
+                let b = if self_loop {
+                    a
+                } else {
+                    engine.create_node("node", Properties::new()).unwrap().id()
+                };
+                let edge = engine
+                    .create_edge(a, b, "edge", directed, Properties::new())
+                    .unwrap();
+                let before = store.scan_prefix("").unwrap();
+                store.arm(fail_at);
+                assert!(matches!(
+                    engine.delete_edge(edge.id()),
+                    Err(GraphError::Store(StoreError::LockPoisoned))
+                ));
+                store.disarm();
+                assert_eq!(store.scan_prefix("").unwrap(), before);
+                let reopened = GraphEngine::new(store.clone());
+                assert_eq!(reopened.edge(edge.id()).unwrap(), Some(edge.clone()));
+                assert!(reopened.delete_edge(edge.id()).unwrap());
+                for id in [a, b] {
+                    for key in [outgoing_key(id), incoming_key(id)] {
+                        assert!(reopened.adjacency_by_key(&key).unwrap().is_empty());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn node_deletion_rolls_back_edges_surviving_adjacency_and_node_keys() {
+        // Four incident edges, two surviving lists, and three node keys.
+        for fail_at in 1..=9 {
+            let store = InjectedStore::new(MemoryStore::new());
+            let engine = GraphEngine::new(store.clone());
+            let a = engine.create_node("node", Properties::new()).unwrap().id();
+            let b = engine.create_node("node", Properties::new()).unwrap().id();
+            for (from, to, directed) in [(a, b, true), (b, a, true), (a, b, false), (a, a, false)] {
+                engine
+                    .create_edge(from, to, "edge", directed, Properties::new())
+                    .unwrap();
+            }
+            let before = store.scan_prefix("").unwrap();
+            store.arm(fail_at);
+            assert!(matches!(
+                engine.delete_node(a),
+                Err(GraphError::Store(StoreError::LockPoisoned))
+            ));
+            store.disarm();
+            assert_eq!(store.scan_prefix("").unwrap(), before);
+            let reopened = GraphEngine::new(store.clone());
+            assert_eq!(reopened.all_edges().unwrap().len(), 4);
+            assert!(reopened.delete_node(a).unwrap());
+            assert!(reopened.all_edges().unwrap().is_empty());
+            assert_eq!(
+                reopened
+                    .all_nodes()
+                    .unwrap()
+                    .iter()
+                    .map(Node::id)
+                    .collect::<Vec<_>>(),
+                vec![b]
+            );
+            assert!(reopened.neighbors(b, Direction::Both).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn deletion_rejects_malformed_adjacency_before_any_mutation() {
+        let store = MemoryStore::new();
+        let engine = GraphEngine::new(store.clone());
+        let a = engine.create_node("node", Properties::new()).unwrap().id();
+        let edge = engine
+            .create_edge(a, a, "edge", false, Properties::new())
+            .unwrap();
+        store
+            .put(outgoing_key(a), encode_adjacency(&["z".into(), "a".into()]))
+            .unwrap();
+        let before = store.scan_prefix("").unwrap();
+        assert!(matches!(
+            engine.delete_edge(edge.id()),
+            Err(GraphError::InvariantViolation(_))
+        ));
+        assert_eq!(store.scan_prefix("").unwrap(), before);
+        assert!(matches!(
+            engine.delete_node(a),
+            Err(GraphError::InvariantViolation(_))
+        ));
+        assert_eq!(store.scan_prefix("").unwrap(), before);
     }
 
     #[derive(Clone)]
