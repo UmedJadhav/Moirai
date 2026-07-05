@@ -670,6 +670,269 @@ mod ranking_tests {
     use super::*;
     use moirai_tensor_store::MemoryStore;
 
+    fn violation_code(error: VectorEngineError) -> VectorInvariantCode {
+        match error {
+            VectorEngineError::InvariantViolation(violation) => violation.code(),
+            other => panic!("expected invariant violation, got {other}"),
+        }
+    }
+
+    #[test]
+    fn deserialized_embedding_cannot_bypass_dimension_limit() {
+        let store = MemoryStore::new();
+        let engine = VectorEngine::new(store.clone());
+        engine
+            .create_collection("items", MAX_VECTOR_DIMENSION, DistanceMetric::Cosine)
+            .expect("create collection");
+        let item = VectorItem {
+            key: "oversized".to_owned(),
+            embedding: Embedding::Dense(
+                DenseVector::new(vec![0.0; MAX_VECTOR_DIMENSION + 1]).expect("oversized vector"),
+            ),
+            metadata: Metadata::new(),
+        };
+        store
+            .put(
+                item_key("items", "oversized"),
+                encode_item(&item).expect("encode item"),
+            )
+            .expect("inject item");
+
+        assert!(matches!(
+            engine.get("items", "oversized"),
+            Err(VectorEngineError::DimensionTooLarge {
+                maximum: MAX_VECTOR_DIMENSION,
+                actual,
+            }) if actual == MAX_VECTOR_DIMENSION + 1
+        ));
+        assert_eq!(
+            violation_code(
+                engine
+                    .check_invariants()
+                    .expect_err("audit must reject item")
+            ),
+            VectorInvariantCode::EmbeddingDimension
+        );
+    }
+
+    #[test]
+    fn invariant_audit_aggregates_independent_violations_in_stable_order() {
+        let store = MemoryStore::new();
+        let engine = VectorEngine::new(store.clone());
+        let invalid_collection = CollectionInfo {
+            name: "other".to_owned(),
+            dimension: 0,
+            metric: DistanceMetric::Cosine,
+        };
+        store
+            .put(
+                collection_key("bad-name"),
+                encode_collection(&invalid_collection).expect("encode collection"),
+            )
+            .expect("inject collection");
+        store
+            .put(collection_key("broken"), TensorData::new())
+            .expect("inject malformed collection");
+        store
+            .put("vector:bad-name:item:00".to_owned(), TensorData::new())
+            .expect("inject malformed item");
+
+        let mut metadata = Metadata::new();
+        metadata.insert(String::new(), ScalarValue::Bool(true));
+        let invalid_item = VectorItem {
+            key: String::new(),
+            embedding: dense(&[1.0, 2.0]),
+            metadata,
+        };
+        store
+            .put(
+                "vector:bad-name:item:01".to_owned(),
+                encode_item(&invalid_item).expect("encode item"),
+            )
+            .expect("inject invalid item");
+        store
+            .put("vector:ghost:item:00".to_owned(), TensorData::new())
+            .expect("inject orphan item");
+
+        let first = engine.audit_invariants().expect("audit invalid state");
+        let second = engine.audit_invariants().expect("repeat audit");
+        assert_eq!(first, second);
+        assert_eq!(first.collections(), 2);
+        assert_eq!(first.items(), 2);
+        assert!(!first.is_valid());
+        assert_eq!(
+            first
+                .violations()
+                .iter()
+                .map(VectorInvariantViolation::code)
+                .collect::<Vec<_>>(),
+            [
+                VectorInvariantCode::CollectionIdentifier,
+                VectorInvariantCode::CollectionIdentifier,
+                VectorInvariantCode::CollectionMetadata,
+                VectorInvariantCode::CollectionMetadata,
+                VectorInvariantCode::ItemMetadata,
+                VectorInvariantCode::ItemIdentifier,
+                VectorInvariantCode::ItemIdentifier,
+                VectorInvariantCode::ItemMetadata,
+                VectorInvariantCode::EmbeddingDimension,
+                VectorInvariantCode::UnexpectedRecord,
+            ]
+        );
+        assert_eq!(
+            first
+                .violations()
+                .iter()
+                .map(VectorInvariantViolation::identifier)
+                .collect::<Vec<_>>(),
+            [
+                "_meta:vector:bad-name",
+                "_meta:vector:bad-name",
+                "_meta:vector:bad-name",
+                "_meta:vector:broken",
+                "vector:bad-name:item:00",
+                "vector:bad-name:item:01",
+                "vector:bad-name:item:01",
+                "vector:bad-name:item:01",
+                "vector:bad-name:item:01",
+                "vector:ghost:item:00",
+            ]
+        );
+        assert_eq!(
+            violation_code(engine.check_invariants().expect_err("state must fail")),
+            VectorInvariantCode::CollectionIdentifier
+        );
+    }
+
+    #[test]
+    fn invariant_checker_classifies_collection_and_item_identifiers() {
+        let store = MemoryStore::new();
+        let engine = VectorEngine::new(store.clone());
+        engine
+            .create_collection("items", 2, DistanceMetric::Cosine)
+            .expect("create collection");
+        let mismatched = CollectionInfo {
+            name: "other".to_owned(),
+            dimension: 2,
+            metric: DistanceMetric::Cosine,
+        };
+        store
+            .put(
+                collection_key("items"),
+                encode_collection(&mismatched).expect("encode collection"),
+            )
+            .expect("inject collection name");
+        assert_eq!(
+            violation_code(engine.check_invariants().expect_err("name must fail")),
+            VectorInvariantCode::CollectionIdentifier
+        );
+
+        let valid = CollectionInfo {
+            name: "items".to_owned(),
+            dimension: 2,
+            metric: DistanceMetric::Cosine,
+        };
+        store
+            .put(
+                collection_key("items"),
+                encode_collection(&valid).expect("encode collection"),
+            )
+            .expect("restore collection");
+        let item = VectorItem {
+            key: "embedded".to_owned(),
+            embedding: dense(&[1.0, 0.0]),
+            metadata: Metadata::new(),
+        };
+        store
+            .put(
+                item_key("items", "storage"),
+                encode_item(&item).expect("encode item"),
+            )
+            .expect("inject item name");
+        assert_eq!(
+            violation_code(engine.check_invariants().expect_err("item key must fail")),
+            VectorInvariantCode::ItemIdentifier
+        );
+    }
+
+    #[test]
+    fn invariant_checker_classifies_metadata_dimension_and_orphan_records() {
+        let store = MemoryStore::new();
+        let engine = VectorEngine::new(store.clone());
+        let zero_dimension = CollectionInfo {
+            name: "items".to_owned(),
+            dimension: 0,
+            metric: DistanceMetric::Euclidean,
+        };
+        store
+            .put(
+                collection_key("items"),
+                encode_collection(&zero_dimension).expect("encode collection"),
+            )
+            .expect("inject metadata");
+        assert_eq!(
+            violation_code(engine.check_invariants().expect_err("dimension must fail")),
+            VectorInvariantCode::CollectionMetadata
+        );
+
+        engine.drop_collection("items").expect("drop collection");
+        engine
+            .create_collection("items", 3, DistanceMetric::Euclidean)
+            .expect("create collection");
+        let item = VectorItem {
+            key: "point".to_owned(),
+            embedding: dense(&[1.0, 2.0]),
+            metadata: Metadata::new(),
+        };
+        store
+            .put(
+                item_key("items", "point"),
+                encode_item(&item).expect("encode item"),
+            )
+            .expect("inject item");
+        assert_eq!(
+            violation_code(engine.check_invariants().expect_err("dimension must fail")),
+            VectorInvariantCode::EmbeddingDimension
+        );
+
+        store
+            .delete(&item_key("items", "point"))
+            .expect("remove item");
+        let mut malformed_item = TensorData::new();
+        malformed_item
+            .insert(
+                "key".to_owned(),
+                TensorValue::Scalar(ScalarValue::String("point".to_owned())),
+            )
+            .expect("valid key field");
+        malformed_item
+            .insert(
+                "embedding".to_owned(),
+                TensorValue::DenseVector(
+                    DenseVector::new(vec![1.0, 2.0, 3.0]).expect("valid vector"),
+                ),
+            )
+            .expect("valid embedding field");
+        store
+            .put(item_key("items", "point"), malformed_item)
+            .expect("inject malformed item");
+        assert_eq!(
+            violation_code(engine.check_invariants().expect_err("metadata must fail")),
+            VectorInvariantCode::ItemMetadata
+        );
+
+        store
+            .delete(&item_key("items", "point"))
+            .expect("remove malformed item");
+        store
+            .put("vector:ghost:item:00".to_owned(), TensorData::new())
+            .expect("inject orphan");
+        assert_eq!(
+            violation_code(engine.check_invariants().expect_err("orphan must fail")),
+            VectorInvariantCode::UnexpectedRecord
+        );
+    }
+
     fn dense(values: &[f32]) -> Embedding {
         Embedding::Dense(DenseVector::new(values.to_vec()).expect("valid dense vector"))
     }
