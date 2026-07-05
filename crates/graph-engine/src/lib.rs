@@ -1468,6 +1468,92 @@ mod invariant_tests {
     }
 
     #[test]
+    fn graph_resource_capacity_boundaries_are_exact() {
+        assert!(
+            ensure_graph_capacity(
+                MAX_GRAPH_ENTITIES - 1,
+                MAX_GRAPH_ENTITIES,
+                GraphResource::Entities,
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            ensure_graph_capacity(
+                MAX_GRAPH_ENTITIES,
+                MAX_GRAPH_ENTITIES,
+                GraphResource::Entities,
+            ),
+            Err(GraphError::ResourceLimitExceeded {
+                resource: GraphResource::Entities,
+                maximum: MAX_GRAPH_ENTITIES,
+            })
+        ));
+        assert!(
+            ensure_graph_capacity(MAX_GRAPH_EDGES - 1, MAX_GRAPH_EDGES, GraphResource::Edges,)
+                .is_ok()
+        );
+        assert!(matches!(
+            ensure_graph_capacity(MAX_GRAPH_EDGES, MAX_GRAPH_EDGES, GraphResource::Edges,),
+            Err(GraphError::ResourceLimitExceeded {
+                resource: GraphResource::Edges,
+                maximum: MAX_GRAPH_EDGES,
+            })
+        ));
+    }
+
+    #[test]
+    fn audit_codes_missing_edge_endpoint() {
+        let (store, engine, _, right, _) = populated_graph();
+        store
+            .delete(&node_key(right.id()))
+            .expect("remove endpoint");
+        assert!(
+            codes(&engine.audit_invariants().expect("audit"))
+                .contains(&GraphInvariantCode::MissingEndpoint)
+        );
+    }
+
+    #[test]
+    fn audit_codes_missing_adjacency_record() {
+        let (store, engine, left, _, _) = populated_graph();
+        store
+            .delete(&outgoing_key(left.id()))
+            .expect("remove adjacency");
+        assert!(
+            codes(&engine.audit_invariants().expect("audit"))
+                .contains(&GraphInvariantCode::AdjacencyContents)
+        );
+    }
+
+    #[test]
+    fn audit_codes_allocator_regression() {
+        let (store, engine, _, _, _) = populated_graph();
+        store
+            .put(
+                METADATA_KEY.to_owned(),
+                encode_metadata(&GraphMetadata::default()).expect("metadata"),
+            )
+            .expect("regress allocator");
+        assert!(
+            codes(&engine.audit_invariants().expect("audit"))
+                .contains(&GraphInvariantCode::IdentifierAllocator)
+        );
+    }
+
+    #[test]
+    fn audit_codes_unknown_graph_record() {
+        let store = MemoryStore::new();
+        let engine = GraphEngine::new(store.clone());
+        store
+            .put("graph:mystery".to_owned(), TensorData::new())
+            .expect("inject unknown record");
+        assert!(
+            codes(&engine.audit_invariants().expect("audit"))
+                .contains(&GraphInvariantCode::UnexpectedRecord)
+        );
+    }
+
+    #[test]
     fn traversal_depth_boundary_is_exact() {
         let engine = GraphEngine::new(MemoryStore::new());
         let mut nodes = Vec::with_capacity(MAX_GRAPH_TRAVERSAL_DEPTH + 2);

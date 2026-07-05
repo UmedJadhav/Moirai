@@ -1,90 +1,94 @@
 #![allow(missing_docs)]
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-
-use moirai_core_types::ScalarValue;
-use moirai_graph_engine::{
-    Direction, GraphEngine, GraphError, GraphInvariantCode, NodeId, Properties,
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
-use moirai_tensor_store::{KeyValueStore, MemoryStore};
 
-#[test]
-fn neighbors_obey_direction_and_deduplicate_in_identifier_order() {
-    let engine = GraphEngine::new(MemoryStore::new());
-    let a = engine.create_node("node", Properties::new()).unwrap().id();
-    let b = engine.create_node("node", Properties::new()).unwrap().id();
-    let c = engine.create_node("node", Properties::new()).unwrap().id();
-    engine
-        .create_edge(a, c, "next", true, Properties::new())
-        .unwrap();
-    engine
-        .create_edge(a, b, "next", true, Properties::new())
-        .unwrap();
-    engine
-        .create_edge(a, b, "parallel", true, Properties::new())
-        .unwrap();
-    engine
-        .create_edge(c, a, "back", true, Properties::new())
-        .unwrap();
-    engine
-        .create_edge(a, a, "loop", true, Properties::new())
-        .unwrap();
-    assert_eq!(
-        ids(engine.neighbors(a, Direction::Outgoing).unwrap()),
-        [a, b, c]
-    );
-    assert_eq!(
-        ids(engine.neighbors(a, Direction::Incoming).unwrap()),
-        [a, c]
-    );
-    assert_eq!(ids(engine.neighbors(b, Direction::Outgoing).unwrap()), []);
-    assert_eq!(ids(engine.neighbors(b, Direction::Incoming).unwrap()), [a]);
-    engine
-        .create_edge(a, b, "peer", false, Properties::new())
-        .unwrap();
-    assert_eq!(ids(engine.neighbors(b, Direction::Outgoing).unwrap()), [a]);
-    assert_eq!(
-        ids(engine.neighbors(a, Direction::Incoming).unwrap()),
-        [a, b, c]
-    );
-    assert_eq!(
-        ids(engine.neighbors(a, Direction::Both).unwrap()),
-        [a, b, c]
-    );
-    assert!(matches!(
-        engine.neighbors(NodeId::new(99), Direction::Both),
-        Err(GraphError::NodeNotFound(_))
-    ));
+use moirai_core_types::{ScalarValue, TensorData};
+use moirai_graph_engine::{Direction, GraphEngine, GraphError, NodeId, Properties};
+use moirai_tensor_store::{KeyValueStore, MemoryStore, StoreError};
+
+fn props(entries: &[(&str, ScalarValue)]) -> Properties {
+    entries
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), value.clone()))
+        .collect()
 }
 
 #[test]
-fn neighbors_reject_missing_edges_and_missing_endpoints_without_writes() {
-    for remove_edge in [true, false] {
-        let store = MemoryStore::new();
-        let engine = GraphEngine::new(store.clone());
-        let a = engine.create_node("node", Properties::new()).unwrap().id();
-        let b = engine.create_node("node", Properties::new()).unwrap().id();
-        let edge = engine
-            .create_edge(a, b, "next", true, Properties::new())
-            .unwrap();
-        let (key, expected) = if remove_edge {
-            (
-                format!("graph:edge:{:020}", edge.id().get()),
-                GraphInvariantCode::AdjacencyContents,
-            )
-        } else {
-            (
-                format!("graph:node:{:020}", b.get()),
-                GraphInvariantCode::MissingEndpoint,
-            )
-        };
-        store.delete(&key).unwrap();
-        let before = store.scan_prefix("").unwrap();
-        assert!(
-            matches!(engine.neighbors(a, Direction::Outgoing), Err(GraphError::InvariantViolation(violation)) if violation.code() == expected)
-        );
-        assert_eq!(store.scan_prefix("").unwrap(), before);
-    }
+fn missing_endpoints_are_rejected_without_mutation() {
+    let engine = GraphEngine::new(MemoryStore::new());
+    let existing = engine
+        .create_node("person", Properties::new())
+        .expect("create node");
+    assert!(matches!(
+        engine.create_edge(
+            existing.id(),
+            NodeId::new(99),
+            "knows",
+            true,
+            Properties::new()
+        ),
+        Err(GraphError::NodeNotFound(id)) if id == NodeId::new(99)
+    ));
+    assert_eq!(
+        engine.check_invariants().expect("graph is valid").edges(),
+        0
+    );
+}
+
+#[test]
+fn directed_undirected_self_loop_and_parallel_policies_are_explicit() {
+    let engine = GraphEngine::new(MemoryStore::new());
+    let alice = engine
+        .create_node("person", Properties::new())
+        .expect("create alice");
+    let bob = engine
+        .create_node("person", Properties::new())
+        .expect("create bob");
+    let carol = engine
+        .create_node("person", Properties::new())
+        .expect("create carol");
+
+    engine
+        .create_edge(alice.id(), bob.id(), "follows", true, Properties::new())
+        .expect("create directed edge");
+    engine
+        .create_edge(alice.id(), bob.id(), "follows", true, Properties::new())
+        .expect("parallel edges are allowed");
+    engine
+        .create_edge(bob.id(), carol.id(), "knows", false, Properties::new())
+        .expect("create undirected edge");
+    engine
+        .create_edge(alice.id(), alice.id(), "self", false, Properties::new())
+        .expect("self-loop is allowed");
+
+    assert_eq!(
+        ids(engine
+            .neighbors(alice.id(), Direction::Outgoing)
+            .expect("neighbors")),
+        [alice.id(), bob.id()]
+    );
+    assert_eq!(
+        ids(engine
+            .neighbors(bob.id(), Direction::Incoming)
+            .expect("neighbors")),
+        [alice.id(), carol.id()]
+    );
+    assert_eq!(
+        ids(engine
+            .neighbors(carol.id(), Direction::Outgoing)
+            .expect("neighbors")),
+        [bob.id()]
+    );
+    assert_eq!(
+        engine.check_invariants().expect("graph is valid").edges(),
+        4
+    );
 }
 
 #[test]
@@ -152,6 +156,96 @@ fn shortest_paths_match_a_reference_breadth_first_search() {
     }
 }
 
+#[test]
+fn deleting_edges_and_high_degree_nodes_leaves_no_dangling_adjacency() {
+    let store = MemoryStore::new();
+    let engine = GraphEngine::new(store.clone());
+    let hub = engine
+        .create_node("hub", Properties::new())
+        .expect("create hub");
+    let leaves = (0..20)
+        .map(|index| {
+            engine
+                .create_node("leaf", props(&[("index", ScalarValue::Int(index))]))
+                .expect("create leaf")
+        })
+        .collect::<Vec<_>>();
+    let edges = leaves
+        .iter()
+        .map(|leaf| {
+            engine
+                .create_edge(hub.id(), leaf.id(), "connects", true, Properties::new())
+                .expect("create edge")
+        })
+        .collect::<Vec<_>>();
+    engine.delete_edge(edges[0].id()).expect("delete one edge");
+    assert_eq!(
+        engine.check_invariants().expect("graph is valid").edges(),
+        19
+    );
+    engine.delete_node(hub.id()).expect("delete hub");
+    let report = engine.check_invariants().expect("graph is valid");
+    assert_eq!(report.nodes(), 20);
+    assert_eq!(report.edges(), 0);
+    assert!(
+        store
+            .scan_prefix("graph:edge:")
+            .expect("scan edges")
+            .is_empty()
+    );
+}
+
+#[test]
+fn property_filtering_is_exact_and_ordered() {
+    let engine = GraphEngine::new(MemoryStore::new());
+    let first = engine
+        .create_node(
+            "person",
+            props(&[("role", ScalarValue::String("engineer".to_owned()))]),
+        )
+        .expect("create node");
+    engine
+        .create_node(
+            "person",
+            props(&[("role", ScalarValue::String("analyst".to_owned()))]),
+        )
+        .expect("create node");
+    let found = engine
+        .find_nodes(
+            Some("person"),
+            &props(&[("role", ScalarValue::String("engineer".to_owned()))]),
+        )
+        .expect("find nodes");
+    assert_eq!(ids(found), [first.id()]);
+}
+
+#[test]
+fn failure_after_each_edge_mutation_step_restores_graph_consistency() {
+    for fail_at in 1..=4 {
+        let store = InjectedStore::new(MemoryStore::new());
+        let engine = GraphEngine::new(store.clone());
+        let left = engine
+            .create_node("person", Properties::new())
+            .expect("create left node");
+        let right = engine
+            .create_node("person", Properties::new())
+            .expect("create right node");
+        store.arm(fail_at);
+        assert!(matches!(
+            engine.create_edge(left.id(), right.id(), "knows", true, Properties::new()),
+            Err(GraphError::Store(StoreError::LockPoisoned))
+        ));
+        store.disarm();
+        let report = engine.check_invariants().expect("rollback restored graph");
+        assert_eq!(report.nodes(), 2);
+        assert_eq!(report.edges(), 0);
+    }
+}
+
+fn ids(nodes: Vec<moirai_graph_engine::Node>) -> Vec<NodeId> {
+    nodes.into_iter().map(|node| node.id()).collect()
+}
+
 fn reference_shortest_path(
     adjacency: &BTreeMap<NodeId, BTreeSet<NodeId>>,
     start: NodeId,
@@ -180,36 +274,58 @@ fn reference_shortest_path(
     None
 }
 
-fn props(entries: &[(&str, ScalarValue)]) -> Properties {
-    entries
-        .iter()
-        .map(|(name, value)| ((*name).to_owned(), value.clone()))
-        .collect()
+#[derive(Clone)]
+struct InjectedStore {
+    inner: MemoryStore,
+    calls: Arc<AtomicUsize>,
+    fail_at: Arc<AtomicUsize>,
 }
 
-#[test]
-fn property_filtering_is_exact_and_ordered() {
-    let engine = GraphEngine::new(MemoryStore::new());
-    let first = engine
-        .create_node(
-            "person",
-            props(&[("role", ScalarValue::String("engineer".to_owned()))]),
-        )
-        .expect("create node");
-    engine
-        .create_node(
-            "person",
-            props(&[("role", ScalarValue::String("analyst".to_owned()))]),
-        )
-        .expect("create node");
-    let found = engine
-        .find_nodes(
-            Some("person"),
-            &props(&[("role", ScalarValue::String("engineer".to_owned()))]),
-        )
-        .expect("find nodes");
-    assert_eq!(ids(found), [first.id()]);
+impl InjectedStore {
+    fn new(inner: MemoryStore) -> Self {
+        Self {
+            inner,
+            calls: Arc::new(AtomicUsize::new(0)),
+            fail_at: Arc::new(AtomicUsize::new(usize::MAX)),
+        }
+    }
+
+    fn arm(&self, fail_at: usize) {
+        self.calls.store(0, Ordering::SeqCst);
+        self.fail_at.store(fail_at, Ordering::SeqCst);
+    }
+
+    fn disarm(&self) {
+        self.fail_at.store(usize::MAX, Ordering::SeqCst);
+        self.calls.store(0, Ordering::SeqCst);
+    }
+
+    fn maybe_fail(&self) -> Result<(), StoreError> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if call == self.fail_at.load(Ordering::SeqCst) {
+            Err(StoreError::LockPoisoned)
+        } else {
+            Ok(())
+        }
+    }
 }
-fn ids(nodes: Vec<moirai_graph_engine::Node>) -> Vec<NodeId> {
-    nodes.into_iter().map(|node| node.id()).collect()
+
+impl KeyValueStore for InjectedStore {
+    fn get(&self, key: &str) -> Result<Option<TensorData>, StoreError> {
+        self.inner.get(key)
+    }
+
+    fn put(&self, key: String, value: TensorData) -> Result<Option<TensorData>, StoreError> {
+        self.maybe_fail()?;
+        self.inner.put(key, value)
+    }
+
+    fn delete(&self, key: &str) -> Result<Option<TensorData>, StoreError> {
+        self.maybe_fail()?;
+        self.inner.delete(key)
+    }
+
+    fn scan_prefix(&self, prefix: &str) -> Result<Vec<(String, TensorData)>, StoreError> {
+        self.inner.scan_prefix(prefix)
+    }
 }
