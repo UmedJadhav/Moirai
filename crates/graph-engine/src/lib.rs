@@ -101,6 +101,17 @@ impl Edge {
     }
 }
 
+/// Direction used by neighbor queries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    /// Follow edges away from the node.
+    Outgoing,
+    /// Follow edges toward the node.
+    Incoming,
+    /// Follow edges in either direction.
+    Both,
+}
+
 macro_rules! define_invariant_codes {
     (
         $(
@@ -533,6 +544,76 @@ impl<S: KeyValueStore> GraphEngine<S> {
             .get(&edge_key(id))?
             .map(|data| decode_edge(&data))
             .transpose()
+    }
+
+    /// Returns unique neighboring nodes in ascending identifier order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the node is missing, adjacency is malformed, or
+    /// storage fails.
+    pub fn neighbors(&self, id: NodeId, direction: Direction) -> Result<Vec<Node>, GraphError> {
+        if self.node(id)?.is_none() {
+            return Err(GraphError::NodeNotFound(id));
+        }
+        let mut edge_keys = BTreeSet::new();
+        if matches!(direction, Direction::Outgoing | Direction::Both) {
+            edge_keys.extend(self.adjacency_by_key(&outgoing_key(id))?);
+        }
+        if matches!(direction, Direction::Incoming | Direction::Both) {
+            edge_keys.extend(self.adjacency_by_key(&incoming_key(id))?);
+        }
+        let mut neighbor_ids = BTreeSet::new();
+        for key in edge_keys {
+            let edge = self.edge_by_key(&key)?;
+            match direction {
+                Direction::Outgoing if edge.directed && edge.from == id => {
+                    neighbor_ids.insert(edge.to);
+                }
+                Direction::Incoming if edge.directed && edge.to == id => {
+                    neighbor_ids.insert(edge.from);
+                }
+                Direction::Both if edge.directed => {
+                    if edge.from == id {
+                        neighbor_ids.insert(edge.to);
+                    }
+                    if edge.to == id {
+                        neighbor_ids.insert(edge.from);
+                    }
+                }
+                _ if !edge.directed => {
+                    neighbor_ids.insert(if edge.from == id { edge.to } else { edge.from });
+                }
+                _ => {}
+            }
+        }
+        neighbor_ids
+            .into_iter()
+            .map(|neighbor| {
+                self.node(neighbor)?.ok_or_else(|| {
+                    GraphInvariantViolation::new(
+                        GraphInvariantCode::MissingEndpoint,
+                        neighbor.get().to_string(),
+                        "adjacency names a missing node",
+                    )
+                    .into()
+                })
+            })
+            .collect()
+    }
+
+    fn edge_by_key(&self, key: &str) -> Result<Edge, GraphError> {
+        self.store
+            .get(key)?
+            .ok_or_else(|| {
+                GraphInvariantViolation::new(
+                    GraphInvariantCode::AdjacencyContents,
+                    key,
+                    "adjacency names a missing edge",
+                )
+                .into()
+            })
+            .and_then(|data| decode_edge(&data))
     }
 
     fn adjacency_by_key(&self, key: &str) -> Result<Vec<String>, GraphError> {
