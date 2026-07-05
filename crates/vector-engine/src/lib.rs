@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use moirai_core_types::{
     DenseVector, ScalarValue, SparseVector, TensorData, TensorValue, VectorError,
 };
-use moirai_tensor_store::{KeyValueStore, StoreError};
+use moirai_tensor_store::{KeyValueStore, StoreError, StoreMutation};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -435,6 +435,50 @@ fn decode_item_checked(data: &TensorData) -> Result<VectorItem, VectorEngineErro
 }
 
 const COLLECTION_PREFIX: &str = "_meta:vector:";
+
+impl<S: KeyValueStore> VectorEngine<S> {
+    /// Deletes an embedding by stable key.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the collection is missing, the key is invalid, or
+    /// stored data is malformed.
+    pub fn delete(
+        &self,
+        collection: &str,
+        key: &str,
+    ) -> Result<Option<VectorItem>, VectorEngineError> {
+        self.collection(collection)?;
+        validate_item_key(key)?;
+        self.store
+            .delete(&item_key(collection, key))?
+            .map(|data| decode_item_checked(&data))
+            .transpose()
+    }
+
+    /// Drops a collection and every embedding it contains.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the collection is missing or storage fails.
+    pub fn drop_collection(&self, name: &str) -> Result<(), VectorEngineError> {
+        validate_collection_name(name)?;
+        if self.store.get(&collection_key(name))?.is_none() {
+            return Err(VectorEngineError::CollectionNotFound(name.to_owned()));
+        }
+        let mut mutations = self
+            .store
+            .scan_prefix(&item_prefix(name))?
+            .into_iter()
+            .map(|(key, _)| StoreMutation::Delete { key })
+            .collect::<Vec<_>>();
+        mutations.push(StoreMutation::Delete {
+            key: collection_key(name),
+        });
+        self.store.apply_batch(&mutations)?;
+        Ok(())
+    }
+}
 
 fn collection_key(name: &str) -> String {
     format!("{COLLECTION_PREFIX}{name}")
