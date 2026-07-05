@@ -488,6 +488,37 @@ mod ranking_tests {
     use moirai_tensor_store::MemoryStore;
 
     #[test]
+    fn invariant_code_catalog_has_exact_order_and_labels() {
+        assert_eq!(VectorInvariantCode::COUNT, 8);
+        assert_eq!(
+            VectorInvariantCode::ALL,
+            [
+                VectorInvariantCode::CollectionIdentifier,
+                VectorInvariantCode::CollectionMetadata,
+                VectorInvariantCode::ItemIdentifier,
+                VectorInvariantCode::ItemMetadata,
+                VectorInvariantCode::EmbeddingDimension,
+                VectorInvariantCode::NonFiniteEmbedding,
+                VectorInvariantCode::UnexpectedRecord,
+                VectorInvariantCode::ResourceLimit,
+            ]
+        );
+        assert_eq!(
+            VectorInvariantCode::ALL.map(VectorInvariantCode::machine_label),
+            [
+                "collection_identifier",
+                "collection_metadata",
+                "item_identifier",
+                "item_metadata",
+                "embedding_dimension",
+                "non_finite_embedding",
+                "unexpected_record",
+                "resource_limit",
+            ]
+        );
+    }
+
+    #[test]
     fn bounded_heap_matches_full_sort_for_all_metrics_and_k_values() {
         for metric in [
             DistanceMetric::Cosine,
@@ -525,6 +556,144 @@ mod ranking_tests {
                 );
             }
         }
+    }
+}
+
+macro_rules! define_vector_invariant_codes {
+    ($($(#[$attribute:meta])* $variant:ident = $discriminant:literal => $label:literal),+ $(,)?) => {
+        /// Stable categories reported by the vector invariant checker.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        #[non_exhaustive]
+        #[repr(u8)]
+        pub enum VectorInvariantCode {
+            $(
+                $(#[$attribute])*
+                $variant = $discriminant,
+            )+
+        }
+
+        impl VectorInvariantCode {
+            /// Number of vector invariant categories.
+            pub const COUNT: usize = [$(stringify!($variant)),+].len();
+
+            /// Every vector invariant category in deterministic audit order.
+            pub const ALL: [Self; Self::COUNT] = [$(Self::$variant),+];
+
+            /// Returns the stable machine-readable label for this category.
+            #[must_use]
+            pub const fn machine_label(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $label,)+
+                }
+            }
+        }
+
+        const _: () = {
+            let mut seen = [false; VectorInvariantCode::COUNT];
+            let mut index = 0;
+            while index < VectorInvariantCode::COUNT {
+                let discriminant = VectorInvariantCode::ALL[index] as usize;
+                assert!(discriminant < VectorInvariantCode::COUNT);
+                assert!(!seen[discriminant]);
+                seen[discriminant] = true;
+                index += 1;
+            }
+            index = 0;
+            while index < VectorInvariantCode::COUNT {
+                assert!(seen[index]);
+                index += 1;
+            }
+        };
+    };
+}
+
+define_vector_invariant_codes! {
+    /// A collection storage key or embedded name is invalid.
+    CollectionIdentifier = 0 => "collection_identifier",
+    /// Stored collection metadata is malformed or declares an invalid dimension.
+    CollectionMetadata = 1 => "collection_metadata",
+    /// An item storage key does not match its embedded stable key.
+    ItemIdentifier = 2 => "item_identifier",
+    /// An item record or its metadata is malformed.
+    ItemMetadata = 3 => "item_metadata",
+    /// An embedding does not have the collection's declared dimension.
+    EmbeddingDimension = 4 => "embedding_dimension",
+    /// An embedding contains a non-finite numeric value.
+    NonFiniteEmbedding = 5 => "non_finite_embedding",
+    /// A vector storage key is not owned by a declared collection.
+    UnexpectedRecord = 6 => "unexpected_record",
+    /// Stored vector resources exceed the supported database envelope.
+    ResourceLimit = 7 => "resource_limit",
+}
+
+/// Structured context for one vector invariant violation.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("{engine} invariant {code:?} at `{identifier}`: {message}")]
+pub struct VectorInvariantViolation {
+    engine: &'static str,
+    code: VectorInvariantCode,
+    identifier: String,
+    message: String,
+}
+
+impl VectorInvariantViolation {
+    /// Returns the engine that detected the violation.
+    #[must_use]
+    pub const fn engine(&self) -> &'static str {
+        self.engine
+    }
+
+    /// Returns the stable machine-readable invariant code.
+    #[must_use]
+    pub const fn code(&self) -> VectorInvariantCode {
+        self.code
+    }
+
+    /// Returns a safe storage key or logical identifier for the failing record.
+    #[must_use]
+    pub fn identifier(&self) -> &str {
+        &self.identifier
+    }
+
+    /// Returns the diagnostic message.
+    #[must_use]
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+/// Deterministic results from a complete vector invariant audit.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VectorInvariantReport {
+    collections: usize,
+    items: usize,
+    violations: Vec<VectorInvariantViolation>,
+}
+
+impl VectorInvariantReport {
+    /// Returns the number of checked collections.
+    #[must_use]
+    pub const fn collections(&self) -> usize {
+        self.collections
+    }
+
+    /// Returns the number of checked items.
+    #[must_use]
+    pub const fn items(&self) -> usize {
+        self.items
+    }
+
+    /// Returns violations in collection, item, and unexpected-record order.
+    /// Storage keys are lexical within each group.
+    #[must_use]
+    pub fn violations(&self) -> &[VectorInvariantViolation] {
+        &self.violations
+    }
+
+    /// Reports whether the audited vector state satisfies every checked invariant.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.violations.is_empty()
     }
 }
 
@@ -876,6 +1045,9 @@ pub enum VectorEngineError {
     /// A metric unexpectedly produced NaN or infinity.
     #[error("exact metric produced a non-finite score")]
     NonFiniteScore,
+    /// A complete vector audit found inconsistent stored state.
+    #[error(transparent)]
+    InvariantViolation(#[from] VectorInvariantViolation),
     /// Vector validation or metric evaluation failed.
     #[error(transparent)]
     Vector(#[from] VectorError),
