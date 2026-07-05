@@ -1,6 +1,6 @@
 //! A labeled property graph over the shared tensor store.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use moirai_core_types::{ScalarValue, TensorData, TensorValue};
 use moirai_tensor_store::{KeyValueStore, StoreError, StoreMutation};
@@ -15,6 +15,9 @@ pub const MAX_GRAPH_ENTITIES: usize = 250_000;
 
 /// Maximum number of graph edges stored in one database.
 pub const MAX_GRAPH_EDGES: usize = 1_000_000;
+
+/// Maximum supported graph traversal depth in edges.
+pub const MAX_GRAPH_TRAVERSAL_DEPTH: usize = 32;
 
 /// A stable graph node identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -110,6 +113,27 @@ pub enum Direction {
     Incoming,
     /// Follow edges in either direction.
     Both,
+}
+
+/// A node discovered during breadth-first traversal.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Visit {
+    node: Node,
+    depth: usize,
+}
+
+impl Visit {
+    /// Returns the visited node.
+    #[must_use]
+    pub const fn node(&self) -> &Node {
+        &self.node
+    }
+
+    /// Returns the shortest discovered depth from the start node.
+    #[must_use]
+    pub const fn depth(&self) -> usize {
+        self.depth
+    }
 }
 
 macro_rules! define_invariant_codes {
@@ -602,6 +626,99 @@ impl<S: KeyValueStore> GraphEngine<S> {
             .collect()
     }
 
+    /// Traverses outgoing edges breadth-first through `max_depth` hops.
+    ///
+    /// The start node is returned at depth zero, and each node appears once.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when graph state is missing or malformed, or when
+    /// `max_depth` exceeds [`MAX_GRAPH_TRAVERSAL_DEPTH`].
+    pub fn breadth_first(&self, start: NodeId, max_depth: usize) -> Result<Vec<Visit>, GraphError> {
+        if max_depth > MAX_GRAPH_TRAVERSAL_DEPTH {
+            return Err(GraphError::TraversalDepthExceeded {
+                maximum: MAX_GRAPH_TRAVERSAL_DEPTH,
+                requested: max_depth,
+            });
+        }
+        let start_node = self.node(start)?.ok_or(GraphError::NodeNotFound(start))?;
+        let mut visited = BTreeSet::from([start]);
+        let mut queue = VecDeque::from([(start_node, 0)]);
+        let mut result = Vec::new();
+        while let Some((node, depth)) = queue.pop_front() {
+            result.push(Visit {
+                node: node.clone(),
+                depth,
+            });
+            if depth == max_depth {
+                continue;
+            }
+            for neighbor in self.neighbors(node.id, Direction::Outgoing)? {
+                if visited.insert(neighbor.id) {
+                    queue.push_back((neighbor, depth + 1));
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    /// Finds an unweighted shortest path by following outgoing edges.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when either endpoint is missing, graph state is
+    /// malformed, or determining the result would cross the supported depth.
+    pub fn shortest_path(
+        &self,
+        start: NodeId,
+        goal: NodeId,
+    ) -> Result<Option<Vec<NodeId>>, GraphError> {
+        if self.node(start)?.is_none() {
+            return Err(GraphError::NodeNotFound(start));
+        }
+        if self.node(goal)?.is_none() {
+            return Err(GraphError::NodeNotFound(goal));
+        }
+        let mut queue = VecDeque::from([(start, 0_usize)]);
+        let mut parents = BTreeMap::from([(start, None)]);
+        let mut depth_exceeded = false;
+        while let Some((node, depth)) = queue.pop_front() {
+            if node == goal {
+                let mut path = Vec::new();
+                let mut cursor = Some(goal);
+                while let Some(id) = cursor {
+                    path.push(id);
+                    cursor = parents.get(&id).copied().flatten();
+                }
+                path.reverse();
+                return Ok(Some(path));
+            }
+            let neighbors = self.neighbors(node, Direction::Outgoing)?;
+            if depth == MAX_GRAPH_TRAVERSAL_DEPTH {
+                depth_exceeded |= neighbors
+                    .iter()
+                    .any(|neighbor| !parents.contains_key(&neighbor.id));
+                continue;
+            }
+            for neighbor in neighbors {
+                if let std::collections::btree_map::Entry::Vacant(entry) =
+                    parents.entry(neighbor.id)
+                {
+                    entry.insert(Some(node));
+                    queue.push_back((neighbor.id, depth.saturating_add(1)));
+                }
+            }
+        }
+        if depth_exceeded {
+            Err(GraphError::TraversalDepthExceeded {
+                maximum: MAX_GRAPH_TRAVERSAL_DEPTH,
+                requested: MAX_GRAPH_TRAVERSAL_DEPTH.saturating_add(1),
+            })
+        } else {
+            Ok(None)
+        }
+    }
+
     fn edge_by_key(&self, key: &str) -> Result<Edge, GraphError> {
         self.store
             .get(key)?
@@ -855,6 +972,14 @@ pub enum GraphError {
         /// Supported maximum count.
         maximum: usize,
     },
+    /// A traversal requested or required more edges than supported.
+    #[error("graph traversal depth {requested} exceeds maximum {maximum}")]
+    TraversalDepthExceeded {
+        /// Supported maximum depth.
+        maximum: usize,
+        /// Requested or required depth.
+        requested: usize,
+    },
     /// Stored graph state violates an invariant.
     #[error(transparent)]
     InvariantViolation(#[from] GraphInvariantViolation),
@@ -891,6 +1016,48 @@ impl std::fmt::Display for GraphResource {
 #[cfg(test)]
 mod invariant_tests {
     use super::*;
+    #[test]
+    fn traversal_depth_boundary_is_exact() {
+        let engine = GraphEngine::new(MemoryStore::new());
+        let mut nodes = Vec::with_capacity(MAX_GRAPH_TRAVERSAL_DEPTH + 2);
+        for _ in 0..MAX_GRAPH_TRAVERSAL_DEPTH + 2 {
+            nodes.push(
+                engine
+                    .create_node("node", Properties::new())
+                    .expect("create chain node"),
+            );
+        }
+        for pair in nodes.windows(2) {
+            engine
+                .create_edge(pair[0].id(), pair[1].id(), "next", true, Properties::new())
+                .expect("create chain edge");
+        }
+
+        let visits = engine
+            .breadth_first(nodes[0].id(), MAX_GRAPH_TRAVERSAL_DEPTH)
+            .expect("boundary traversal");
+        assert_eq!(visits.len(), MAX_GRAPH_TRAVERSAL_DEPTH + 1);
+        assert!(matches!(
+            engine.breadth_first(nodes[0].id(), MAX_GRAPH_TRAVERSAL_DEPTH + 1),
+            Err(GraphError::TraversalDepthExceeded {
+                maximum: MAX_GRAPH_TRAVERSAL_DEPTH,
+                requested,
+            }) if requested == MAX_GRAPH_TRAVERSAL_DEPTH + 1
+        ));
+        assert!(
+            engine
+                .shortest_path(nodes[0].id(), nodes[MAX_GRAPH_TRAVERSAL_DEPTH].id())
+                .expect("boundary shortest path")
+                .is_some()
+        );
+        assert!(matches!(
+            engine.shortest_path(nodes[0].id(), nodes[MAX_GRAPH_TRAVERSAL_DEPTH + 1].id()),
+            Err(GraphError::TraversalDepthExceeded {
+                maximum: MAX_GRAPH_TRAVERSAL_DEPTH,
+                requested,
+            }) if requested == MAX_GRAPH_TRAVERSAL_DEPTH + 1
+        ));
+    }
 
     #[test]
     fn edge_creation_persists_direction_parallel_edges_and_self_loops() {

@@ -1,5 +1,7 @@
 #![allow(missing_docs)]
 
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
 use moirai_core_types::ScalarValue;
 use moirai_graph_engine::{
     Direction, GraphEngine, GraphError, GraphInvariantCode, NodeId, Properties,
@@ -83,6 +85,99 @@ fn neighbors_reject_missing_edges_and_missing_endpoints_without_writes() {
         );
         assert_eq!(store.scan_prefix("").unwrap(), before);
     }
+}
+
+#[test]
+fn breadth_first_respects_depth_and_cycles_terminate() {
+    let engine = GraphEngine::new(MemoryStore::new());
+    let nodes = (0..5)
+        .map(|_| {
+            engine
+                .create_node("item", Properties::new())
+                .expect("create node")
+                .id()
+        })
+        .collect::<Vec<_>>();
+    for (from, to) in [(0, 1), (1, 2), (2, 0), (2, 3), (3, 4)] {
+        engine
+            .create_edge(nodes[from], nodes[to], "next", true, Properties::new())
+            .expect("create edge");
+    }
+
+    let shallow = engine.breadth_first(nodes[0], 2).expect("traversal");
+    assert_eq!(
+        shallow
+            .iter()
+            .map(|visit| (visit.node().id(), visit.depth()))
+            .collect::<Vec<_>>(),
+        [(nodes[0], 0), (nodes[1], 1), (nodes[2], 2)]
+    );
+    assert_eq!(
+        engine.breadth_first(nodes[0], 10).expect("traversal").len(),
+        5
+    );
+}
+
+#[test]
+fn shortest_paths_match_a_reference_breadth_first_search() {
+    let engine = GraphEngine::new(MemoryStore::new());
+    let nodes = (0..32)
+        .map(|_| {
+            engine
+                .create_node("item", Properties::new())
+                .expect("create node")
+                .id()
+        })
+        .collect::<Vec<_>>();
+    let mut reference = BTreeMap::<NodeId, BTreeSet<NodeId>>::new();
+    for index in 0..nodes.len() {
+        for offset in [1, 3, 7] {
+            let target = index + offset;
+            if target < nodes.len() {
+                engine
+                    .create_edge(nodes[index], nodes[target], "link", true, Properties::new())
+                    .expect("create edge");
+                reference
+                    .entry(nodes[index])
+                    .or_default()
+                    .insert(nodes[target]);
+            }
+        }
+    }
+    for goal in &nodes {
+        assert_eq!(
+            engine.shortest_path(nodes[0], *goal).expect("engine path"),
+            reference_shortest_path(&reference, nodes[0], *goal)
+        );
+    }
+}
+
+fn reference_shortest_path(
+    adjacency: &BTreeMap<NodeId, BTreeSet<NodeId>>,
+    start: NodeId,
+    goal: NodeId,
+) -> Option<Vec<NodeId>> {
+    let mut queue = VecDeque::from([start]);
+    let mut parents = BTreeMap::from([(start, None)]);
+    while let Some(node) = queue.pop_front() {
+        if node == goal {
+            let mut path = Vec::new();
+            let mut cursor = Some(goal);
+            while let Some(id) = cursor {
+                path.push(id);
+                cursor = parents.get(&id).copied().flatten();
+            }
+            path.reverse();
+            return Some(path);
+        }
+        for neighbor in adjacency.get(&node).into_iter().flatten() {
+            if let std::collections::btree_map::Entry::Vacant(entry) = parents.entry(*neighbor) {
+                entry.insert(Some(node));
+                queue.push_back(*neighbor);
+            }
+        }
+    }
+    None
 }
 
 fn props(entries: &[(&str, ScalarValue)]) -> Properties {
