@@ -453,6 +453,189 @@ fn decode_item_checked(data: &TensorData) -> Result<VectorItem, VectorEngineErro
 const COLLECTION_PREFIX: &str = "_meta:vector:";
 
 impl<S: KeyValueStore> VectorEngine<S> {
+    /// Audits every collection and item identifier, metadata record, dimension,
+    /// and embedding value.
+    ///
+    /// The audit continues after independent record failures and returns
+    /// violations in deterministic collection, item, and unexpected-record
+    /// order. Storage keys are lexical within each group. Callers must prevent
+    /// concurrent writes or provide a store backed by one stable snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error only when storage cannot be inspected.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one ordered routine makes audit continuation and violation ordering explicit"
+    )]
+    pub fn audit_invariants(&self) -> Result<VectorInvariantReport, VectorEngineError> {
+        let collection_records = self.store.scan_prefix(COLLECTION_PREFIX)?;
+        let mut report = VectorInvariantReport {
+            collections: collection_records.len(),
+            items: 0,
+            violations: Vec::new(),
+        };
+        if report.collections > MAX_VECTOR_COLLECTIONS {
+            report.violations.push(VectorInvariantViolation::new(
+                VectorInvariantCode::ResourceLimit,
+                "collections",
+                format!(
+                    "stored collection count {} exceeds maximum {MAX_VECTOR_COLLECTIONS}",
+                    report.collections
+                ),
+            ));
+        }
+        let stored_embeddings = count_stored_embeddings(&self.store)?;
+        if stored_embeddings > MAX_STORED_EMBEDDINGS {
+            report.violations.push(VectorInvariantViolation::new(
+                VectorInvariantCode::ResourceLimit,
+                "embeddings",
+                format!(
+                    "stored embedding count {stored_embeddings} exceeds maximum {MAX_STORED_EMBEDDINGS}"
+                ),
+            ));
+        }
+        let mut owned_keys = std::collections::BTreeSet::new();
+        let mut collections = Vec::with_capacity(collection_records.len());
+        for (metadata_key, data) in collection_records {
+            owned_keys.insert(metadata_key.clone());
+            let collection = metadata_key
+                .strip_prefix(COLLECTION_PREFIX)
+                .unwrap_or_default()
+                .to_owned();
+            if let Err(error) = validate_collection_name(&collection) {
+                report.violations.push(VectorInvariantViolation::new(
+                    VectorInvariantCode::CollectionIdentifier,
+                    &metadata_key,
+                    error.to_string(),
+                ));
+            }
+            let info = match decode_collection(&data) {
+                Ok(info) => Some(info),
+                Err(error) => {
+                    report.violations.push(VectorInvariantViolation::new(
+                        VectorInvariantCode::CollectionMetadata,
+                        &metadata_key,
+                        error.to_string(),
+                    ));
+                    None
+                }
+            };
+            if let Some(info) = &info {
+                if info.name != collection {
+                    report.violations.push(VectorInvariantViolation::new(
+                        VectorInvariantCode::CollectionIdentifier,
+                        &metadata_key,
+                        "embedded collection name does not match its storage key",
+                    ));
+                }
+                if info.dimension == 0 || info.dimension > MAX_VECTOR_DIMENSION {
+                    report.violations.push(VectorInvariantViolation::new(
+                        VectorInvariantCode::CollectionMetadata,
+                        &metadata_key,
+                        format!(
+                            "collection dimension must be between 1 and {MAX_VECTOR_DIMENSION}"
+                        ),
+                    ));
+                }
+            }
+            collections.push((collection, info));
+        }
+
+        for (collection, info) in collections {
+            let item_records = self.store.scan_prefix(&item_prefix(&collection))?;
+            report.items = report.items.saturating_add(item_records.len());
+            for (key, item_data) in item_records {
+                owned_keys.insert(key.clone());
+                let item = match decode_item(&item_data) {
+                    Ok(item) => item,
+                    Err(error) => {
+                        report.violations.push(VectorInvariantViolation::new(
+                            VectorInvariantCode::ItemMetadata,
+                            &key,
+                            error.to_string(),
+                        ));
+                        continue;
+                    }
+                };
+                if let Err(error) = validate_item_key(&item.key) {
+                    report.violations.push(VectorInvariantViolation::new(
+                        VectorInvariantCode::ItemIdentifier,
+                        &key,
+                        error.to_string(),
+                    ));
+                }
+                if item_key(&collection, &item.key) != key {
+                    report.violations.push(VectorInvariantViolation::new(
+                        VectorInvariantCode::ItemIdentifier,
+                        &key,
+                        "embedded item key does not match its storage key",
+                    ));
+                }
+                if let Err(error) = validate_metadata(&item.metadata) {
+                    report.violations.push(VectorInvariantViolation::new(
+                        VectorInvariantCode::ItemMetadata,
+                        &key,
+                        error.to_string(),
+                    ));
+                }
+                if info
+                    .as_ref()
+                    .is_some_and(|info| item.embedding.dimension() != info.dimension)
+                {
+                    let expected = info
+                        .as_ref()
+                        .map_or(0, |collection_info| collection_info.dimension);
+                    report.violations.push(VectorInvariantViolation::new(
+                        VectorInvariantCode::EmbeddingDimension,
+                        &key,
+                        format!(
+                            "embedding dimension is {}, expected {}",
+                            item.embedding.dimension(),
+                            expected
+                        ),
+                    ));
+                }
+                if !embedding_is_finite(&item.embedding) {
+                    report.violations.push(VectorInvariantViolation::new(
+                        VectorInvariantCode::NonFiniteEmbedding,
+                        &key,
+                        "embedding contains a non-finite value",
+                    ));
+                }
+            }
+        }
+
+        for (key, _) in self.store.scan_prefix("vector:")? {
+            if !owned_keys.contains(&key) {
+                report.violations.push(VectorInvariantViolation::new(
+                    VectorInvariantCode::UnexpectedRecord,
+                    key,
+                    "record is not owned by a declared collection",
+                ));
+            }
+        }
+        Ok(report)
+    }
+
+    /// Checks every collection and item identifier, metadata record, dimension,
+    /// and embedding value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VectorEngineError::InvariantViolation`] for the first
+    /// deterministic violation, or a storage error when the store cannot be
+    /// inspected. Use [`Self::audit_invariants`] to collect every
+    /// safe-to-continue violation.
+    pub fn check_invariants(&self) -> Result<VectorInvariantReport, VectorEngineError> {
+        let report = self.audit_invariants()?;
+        if let Some(violation) = report.violations.first() {
+            Err(VectorEngineError::InvariantViolation(violation.clone()))
+        } else {
+            Ok(report)
+        }
+    }
+
     #[cfg(test)]
     fn search_full_sort(
         &self,
@@ -486,6 +669,44 @@ impl<S: KeyValueStore> VectorEngine<S> {
 mod ranking_tests {
     use super::*;
     use moirai_tensor_store::MemoryStore;
+
+    fn dense(values: &[f32]) -> Embedding {
+        Embedding::Dense(DenseVector::new(values.to_vec()).expect("valid dense vector"))
+    }
+
+    #[test]
+    fn invariant_report_is_deterministic_for_valid_state() {
+        let engine = VectorEngine::new(MemoryStore::new());
+        let empty = engine.audit_invariants().expect("audit empty state");
+        assert_eq!(empty, VectorInvariantReport::default());
+        assert!(empty.is_valid());
+        assert!(empty.violations().is_empty());
+
+        engine
+            .create_collection("items", 2, DistanceMetric::Cosine)
+            .expect("create collection");
+        let minimal = engine.audit_invariants().expect("audit minimal state");
+        assert_eq!(minimal.collections(), 1);
+        assert_eq!(minimal.items(), 0);
+        assert!(minimal.is_valid());
+
+        engine
+            .upsert("items", "a", dense(&[1.0, 0.0]), Metadata::new())
+            .expect("insert item");
+        engine
+            .upsert("items", "b", dense(&[0.0, 1.0]), Metadata::new())
+            .expect("insert item");
+
+        let report = engine.audit_invariants().expect("audit populated state");
+        assert_eq!(report.collections(), 1);
+        assert_eq!(report.items(), 2);
+        assert!(report.is_valid());
+        assert_eq!(engine.audit_invariants().expect("repeat audit"), report);
+        assert_eq!(
+            engine.check_invariants().expect("compatibility check"),
+            report
+        );
+    }
 
     #[test]
     fn invariant_code_catalog_has_exact_order_and_labels() {
@@ -637,6 +858,19 @@ pub struct VectorInvariantViolation {
 }
 
 impl VectorInvariantViolation {
+    fn new(
+        code: VectorInvariantCode,
+        identifier: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            engine: "vector",
+            code,
+            identifier: identifier.into(),
+            message: message.into(),
+        }
+    }
+
     /// Returns the engine that detected the violation.
     #[must_use]
     pub const fn engine(&self) -> &'static str {
