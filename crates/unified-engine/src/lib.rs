@@ -98,6 +98,128 @@ impl Entity {
     }
 }
 
+macro_rules! define_invariant_codes {
+    (
+        $(
+            $(#[$attribute:meta])*
+            $variant:ident = $discriminant:literal => $label:literal
+        ),+ $(,)?
+    ) => {
+        /// Stable categories reported by the unified invariant auditor.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        #[non_exhaustive]
+        #[repr(u8)]
+        pub enum UnifiedInvariantCode {
+            $(
+                $(#[$attribute])*
+                $variant = $discriminant,
+            )+
+        }
+
+        impl UnifiedInvariantCode {
+            /// Number of unified invariant categories.
+            pub const COUNT: usize = [$(stringify!($variant)),+].len();
+
+            /// Every unified invariant category in deterministic audit order.
+            pub const ALL: [Self; Self::COUNT] = [$(Self::$variant),+];
+
+            /// Returns the stable machine-readable label for this category.
+            #[must_use]
+            pub const fn machine_label(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $label,)+
+                }
+            }
+        }
+
+        const _: () = {
+            let mut seen = [false; UnifiedInvariantCode::COUNT];
+            let mut index = 0;
+            while index < UnifiedInvariantCode::COUNT {
+                let discriminant = UnifiedInvariantCode::ALL[index] as usize;
+                assert!(discriminant < UnifiedInvariantCode::COUNT);
+                assert!(!seen[discriminant]);
+                seen[discriminant] = true;
+                index += 1;
+            }
+        };
+    };
+}
+
+define_invariant_codes! {
+    /// An entity storage key does not match its embedded canonical key.
+    EntityIdentifier = 0 => "entity_identifier",
+    /// A stored entity is malformed or contains invalid logical data.
+    EntityRecord = 1 => "entity_record",
+    /// An edge storage key does not match its embedded identifier.
+    EdgeIdentifier = 2 => "edge_identifier",
+    /// A stored edge is malformed or contains invalid logical data.
+    EdgeRecord = 3 => "edge_record",
+    /// A stored entity contains an unknown reserved field.
+    ReservedField = 4 => "reserved_field",
+    /// An edge refers to an entity that is not present.
+    MissingEndpoint = 5 => "missing_endpoint",
+    /// An entity adjacency list is not sorted and unique.
+    AdjacencyOrdering = 6 => "adjacency_ordering",
+    /// Entity adjacency does not exactly match authoritative edges.
+    AdjacencyContents = 7 => "adjacency_contents",
+    /// The next edge identifier could reuse an existing identifier.
+    IdentifierAllocator = 8 => "identifier_allocator",
+    /// A unified storage key is not owned by a known unified structure.
+    UnexpectedRecord = 9 => "unexpected_record",
+    /// Stored resources exceed the supported database envelope.
+    ResourceLimit = 10 => "resource_limit",
+}
+
+/// Structured context for one unified invariant violation.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("{engine} invariant {code:?} at `{identifier}`: {message}")]
+pub struct UnifiedInvariantViolation {
+    engine: &'static str,
+    code: UnifiedInvariantCode,
+    identifier: String,
+    message: String,
+}
+
+impl UnifiedInvariantViolation {
+    fn new(
+        code: UnifiedInvariantCode,
+        identifier: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            engine: "unified",
+            code,
+            identifier: identifier.into(),
+            message: message.into(),
+        }
+    }
+
+    /// Returns the engine that detected the violation.
+    #[must_use]
+    pub const fn engine(&self) -> &'static str {
+        self.engine
+    }
+
+    /// Returns the stable machine-readable invariant code.
+    #[must_use]
+    pub const fn code(&self) -> UnifiedInvariantCode {
+        self.code
+    }
+
+    /// Returns a safe storage key or logical identifier for the failing record.
+    #[must_use]
+    pub fn identifier(&self) -> &str {
+        &self.identifier
+    }
+
+    /// Returns the diagnostic message.
+    #[must_use]
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
 /// One authoritative entity service over a key-value store.
 #[derive(Debug, Clone)]
 pub struct UnifiedEngine<S> {
@@ -182,6 +304,73 @@ impl<S: KeyValueStore> UnifiedEngine<S> {
         self.store.put(storage_key, encoded)?;
         Ok(entity)
     }
+
+    /// Retrieves an entity by canonical key.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed stored data or storage failure.
+    pub fn entity(&self, key: &EntityKey) -> Result<Option<Entity>, UnifiedError> {
+        self.store
+            .get(&entity_storage_key(key))?
+            .map(|data| decode_entity(&data))
+            .transpose()
+    }
+
+    /// Lists entities in canonical-key order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed stored data or storage failure.
+    pub fn entities(&self) -> Result<Vec<Entity>, UnifiedError> {
+        self.entities_with_cancellation(|| false)
+    }
+
+    /// Lists entities while cooperatively observing cancellation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UnifiedError::ExecutionInterrupted`] on cancellation, or the
+    /// same errors as [`Self::entities`].
+    pub fn entities_with_cancellation(
+        &self,
+        mut should_cancel: impl FnMut() -> bool,
+    ) -> Result<Vec<Entity>, UnifiedError> {
+        let records = self
+            .store
+            .scan_prefix_with_cancellation(ENTITY_PREFIX, &mut should_cancel)?
+            .ok_or(UnifiedError::ExecutionInterrupted)?;
+        let mut entities = Vec::with_capacity(records.len());
+        for (_, data) in records {
+            check_cancellation(&mut should_cancel)?;
+            entities.push(decode_entity(&data)?);
+        }
+        Ok(entities)
+    }
+
+    /// Replaces structured properties without changing graph or vector state.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the entity is missing, properties are invalid, or
+    /// storage fails.
+    pub fn update_properties(
+        &self,
+        key: &EntityKey,
+        properties: Properties,
+    ) -> Result<Entity, UnifiedError> {
+        validate_properties(&properties)?;
+        let mut entity = self.required_entity(key)?;
+        entity.properties = properties;
+        self.store
+            .put(entity_storage_key(key), encode_entity(&entity)?)?;
+        Ok(entity)
+    }
+
+    fn required_entity(&self, key: &EntityKey) -> Result<Entity, UnifiedError> {
+        self.entity(key)?
+            .ok_or_else(|| UnifiedError::EntityNotFound(key.clone()))
+    }
 }
 
 fn validate_label(label: &str) -> Result<(), UnifiedError> {
@@ -236,6 +425,19 @@ fn entity_storage_key(key: &EntityKey) -> String {
     format!("{ENTITY_PREFIX}{encoded}")
 }
 
+fn ensure_sorted_unique(values: &[String]) -> Result<(), UnifiedError> {
+    if values.windows(2).any(|window| window[0] >= window[1]) {
+        Err(UnifiedInvariantViolation::new(
+            UnifiedInvariantCode::AdjacencyOrdering,
+            "adjacency",
+            "adjacency must be sorted and unique",
+        )
+        .into())
+    } else {
+        Ok(())
+    }
+}
+
 fn encode_entity(entity: &Entity) -> Result<TensorData, UnifiedError> {
     let mut data = TensorData::new();
     data.insert(KEY_FIELD, TensorValue::Pointer(entity.key.0.clone()))?;
@@ -263,6 +465,75 @@ fn encode_entity(entity: &Entity) -> Result<TensorData, UnifiedError> {
         )?;
     }
     Ok(data)
+}
+
+fn decode_entity(data: &TensorData) -> Result<Entity, UnifiedError> {
+    decode_entity_record(data, true)
+}
+
+fn decode_entity_record(
+    data: &TensorData,
+    validate_adjacency_order: bool,
+) -> Result<Entity, UnifiedError> {
+    let key = match data.get(KEY_FIELD) {
+        Some(TensorValue::Pointer(value)) => EntityKey::new(value.clone())?,
+        _ => return Err(UnifiedError::CorruptData("entity key is missing".into())),
+    };
+    let label = match data.get(LABEL_FIELD) {
+        Some(TensorValue::Scalar(ScalarValue::String(value))) => value.clone(),
+        _ => return Err(UnifiedError::CorruptData("entity label is missing".into())),
+    };
+    let properties = match data.get(PROPERTIES_FIELD) {
+        Some(TensorValue::Scalar(ScalarValue::Bytes(value))) => serde_json::from_slice(value)?,
+        _ => {
+            return Err(UnifiedError::CorruptData(
+                "entity properties are missing".into(),
+            ));
+        }
+    };
+    let embedding = match data.get(EMBEDDING_FIELD) {
+        Some(TensorValue::DenseVector(value)) => Some(Embedding::Dense(value.clone())),
+        Some(TensorValue::SparseVector(value)) => Some(Embedding::Sparse(value.clone())),
+        None => None,
+        _ => return Err(UnifiedError::CorruptData("invalid entity embedding".into())),
+    };
+    if let Some(embedding) = &embedding {
+        validate_embedding_dimension(embedding)?;
+    }
+    let outgoing = match data.get(OUT_FIELD) {
+        Some(TensorValue::Pointers(value)) => value.clone(),
+        _ => {
+            return Err(UnifiedError::CorruptData(
+                "outgoing adjacency is missing".into(),
+            ));
+        }
+    };
+    let incoming = match data.get(IN_FIELD) {
+        Some(TensorValue::Pointers(value)) => value.clone(),
+        _ => {
+            return Err(UnifiedError::CorruptData(
+                "incoming adjacency is missing".into(),
+            ));
+        }
+    };
+    if validate_adjacency_order {
+        ensure_sorted_unique(&outgoing)?;
+        ensure_sorted_unique(&incoming)?;
+    }
+    let table = match data.get(TABLE_FIELD) {
+        Some(TensorValue::Scalar(ScalarValue::String(value))) => Some(value.clone()),
+        None => None,
+        _ => return Err(UnifiedError::CorruptData("invalid table membership".into())),
+    };
+    Ok(Entity {
+        key,
+        label,
+        properties,
+        embedding,
+        table,
+        outgoing,
+        incoming,
+    })
 }
 
 fn check_cancellation(should_cancel: &mut impl FnMut() -> bool) -> Result<(), UnifiedError> {
@@ -324,6 +595,9 @@ pub enum UnifiedError {
     /// An entity already exists.
     #[error("entity already exists: {0:?}")]
     EntityExists(EntityKey),
+    /// An entity does not exist.
+    #[error("entity not found: {0:?}")]
+    EntityNotFound(EntityKey),
     /// An embedding dimension exceeds the supported maximum.
     #[error("vector dimension {actual} exceeds maximum {maximum}")]
     DimensionTooLarge {
@@ -349,6 +623,12 @@ pub enum UnifiedError {
         /// Supported maximum count.
         maximum: usize,
     },
+    /// Stored data is malformed.
+    #[error("corrupt unified data: {0}")]
+    CorruptData(String),
+    /// A cross-record invariant is violated.
+    #[error(transparent)]
+    InvariantViolation(#[from] UnifiedInvariantViolation),
     /// Storage failed.
     #[error(transparent)]
     Store(#[from] StoreError),
@@ -379,5 +659,40 @@ impl std::fmt::Display for UnifiedResource {
             Self::GraphEdges => "graph edge",
             Self::Embeddings => "stored embedding",
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use moirai_tensor_store::MemoryStore;
+    use std::cell::Cell;
+
+    #[test]
+    fn cancellation_interrupts_entity_materialization() {
+        let engine = UnifiedEngine::new(MemoryStore::new());
+        for name in ["one", "two", "three"] {
+            engine
+                .create(
+                    EntityKey::new(format!("item:{name}")).expect("key"),
+                    "item",
+                    Properties::new(),
+                    None,
+                    None,
+                )
+                .expect("entity");
+        }
+        let checks = Cell::new(0_usize);
+
+        let error = engine
+            .entities_with_cancellation(|| {
+                let next = checks.get() + 1;
+                checks.set(next);
+                next >= 3
+            })
+            .expect_err("materialization must be interrupted");
+
+        assert!(matches!(error, UnifiedError::ExecutionInterrupted));
+        assert!(checks.get() >= 3);
     }
 }
