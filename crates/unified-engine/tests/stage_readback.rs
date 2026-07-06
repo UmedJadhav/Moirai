@@ -5,7 +5,81 @@ use moirai_tensor_store::{KeyValueStore, MemoryStore};
 use moirai_unified_engine::{
     EntityKey, Properties, UnifiedEngine, UnifiedError, UnifiedInvariantCode,
 };
-use moirai_vector_engine::Embedding;
+use moirai_vector_engine::{Embedding, MAX_VECTOR_DIMENSION};
+
+#[test]
+fn embedding_replacement_and_removal_preserve_other_views() {
+    let engine = UnifiedEngine::new(MemoryStore::new());
+    let properties = Properties::from([("active".into(), ScalarValue::Bool(true))]);
+    engine
+        .create(
+            key(),
+            "person",
+            properties.clone(),
+            None,
+            Some("people".into()),
+        )
+        .expect("create");
+    for values in [vec![1.0, 0.0], vec![0.0, 1.0, 0.0]] {
+        let embedding = Embedding::Dense(DenseVector::new(values).expect("vector"));
+        let updated = engine
+            .set_embedding(&key(), embedding.clone())
+            .expect("set");
+        assert_eq!(updated.embedding(), Some(&embedding));
+        assert_eq!(updated.properties(), &properties);
+        assert_eq!(updated.table(), Some("people"));
+        assert_eq!(updated.label(), "person");
+        assert_eq!(engine.entity(&key()).expect("read"), Some(updated));
+    }
+    for _ in 0..2 {
+        let cleared = engine.clear_embedding(&key()).expect("clear");
+        assert_eq!(cleared.embedding(), None);
+        assert_eq!(cleared.properties(), &properties);
+        assert_eq!(cleared.table(), Some("people"));
+        assert_eq!(engine.entity(&key()).expect("read"), Some(cleared));
+    }
+}
+
+#[test]
+fn embedding_rejection_and_prepublication_cancellation_leave_records_unchanged() {
+    let store = MemoryStore::new();
+    let engine = UnifiedEngine::new(store.clone());
+    let embedding = Embedding::Dense(DenseVector::new(vec![1.0, 0.0]).expect("vector"));
+    engine
+        .create(
+            key(),
+            "person",
+            Properties::new(),
+            Some(embedding.clone()),
+            None,
+        )
+        .expect("create");
+    let before = store.scan_prefix("").expect("before");
+    let oversized =
+        Embedding::Dense(DenseVector::new(vec![1.0; MAX_VECTOR_DIMENSION + 1]).expect("vector"));
+    assert!(
+        matches!(engine.set_embedding(&key(), oversized), Err(UnifiedError::DimensionTooLarge { maximum: MAX_VECTOR_DIMENSION, actual }) if actual == MAX_VECTOR_DIMENSION + 1)
+    );
+    let mut checks = 0;
+    assert!(matches!(
+        engine.set_embedding_with_cancellation(&key(), embedding.clone(), || {
+            checks += 1;
+            checks == 2
+        }),
+        Err(UnifiedError::ExecutionInterrupted)
+    ));
+    assert_eq!(checks, 2, "replacement reaches the final publication check");
+    let missing = EntityKey::new("user:missing").expect("key");
+    assert!(matches!(
+        engine.set_embedding(&missing, embedding),
+        Err(UnifiedError::EntityNotFound(_))
+    ));
+    assert!(matches!(
+        engine.clear_embedding(&missing),
+        Err(UnifiedError::EntityNotFound(_))
+    ));
+    assert_eq!(store.scan_prefix("").expect("after"), before);
+}
 
 const STORAGE_KEY: &str = "unified/entity/757365723a616461";
 

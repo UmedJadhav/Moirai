@@ -367,6 +367,62 @@ impl<S: KeyValueStore> UnifiedEngine<S> {
         Ok(entity)
     }
 
+    /// Attaches or replaces an embedding on the authoritative record.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the entity is missing, the embedding is oversized,
+    /// embedding capacity is exhausted, or storage fails.
+    pub fn set_embedding(
+        &self,
+        key: &EntityKey,
+        embedding: Embedding,
+    ) -> Result<Entity, UnifiedError> {
+        self.set_embedding_with_cancellation(key, embedding, || false)
+    }
+
+    /// Sets an embedding while cooperatively observing cancellation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UnifiedError::ExecutionInterrupted`] on cancellation, or the
+    /// same errors as [`Self::set_embedding`].
+    pub fn set_embedding_with_cancellation(
+        &self,
+        key: &EntityKey,
+        embedding: Embedding,
+        mut should_cancel: impl FnMut() -> bool,
+    ) -> Result<Entity, UnifiedError> {
+        check_cancellation(&mut should_cancel)?;
+        validate_embedding_dimension(&embedding)?;
+        let mut entity = self.required_entity(key)?;
+        if entity.embedding.is_none() {
+            ensure_resource_capacity(
+                count_stored_embeddings_with_cancellation(&self.store, &mut should_cancel)?,
+                MAX_STORED_EMBEDDINGS,
+                UnifiedResource::Embeddings,
+            )?;
+        }
+        entity.embedding = Some(embedding);
+        let encoded = encode_entity(&entity)?;
+        check_cancellation(&mut should_cancel)?;
+        self.store.put(entity_storage_key(key), encoded)?;
+        Ok(entity)
+    }
+
+    /// Removes an attached embedding.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the entity is missing or storage fails.
+    pub fn clear_embedding(&self, key: &EntityKey) -> Result<Entity, UnifiedError> {
+        let mut entity = self.required_entity(key)?;
+        entity.embedding = None;
+        self.store
+            .put(entity_storage_key(key), encode_entity(&entity)?)?;
+        Ok(entity)
+    }
+
     fn required_entity(&self, key: &EntityKey) -> Result<Entity, UnifiedError> {
         self.entity(key)?
             .ok_or_else(|| UnifiedError::EntityNotFound(key.clone()))
