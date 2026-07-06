@@ -1,0 +1,16 @@
+[package]
+name = "moirai-unified-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Authoritative entities with structured, graph, and vector views"
+
+[dependencies]
+moirai-core-types.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

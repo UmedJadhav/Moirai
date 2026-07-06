@@ -361,6 +361,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "moirai-unified-engine"
+version = "0.1.0"
+dependencies = [
+ "moirai-core-types",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
 name = "moirai-vector-engine"
 version = "0.1.0"
 dependencies = [
