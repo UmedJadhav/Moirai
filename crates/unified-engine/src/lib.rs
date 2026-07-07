@@ -3,12 +3,14 @@
 use std::collections::BTreeMap;
 
 use moirai_core_types::{ScalarValue, TensorData, TensorValue};
-use moirai_tensor_store::{KeyValueStore, StoreError};
+use moirai_tensor_store::{KeyValueStore, StoreError, StoreMutation};
 use moirai_vector_engine::{Embedding, MAX_STORED_EMBEDDINGS, MAX_VECTOR_DIMENSION};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 const ENTITY_PREFIX: &str = "unified/entity/";
+const EDGE_PREFIX: &str = "unified/edge/";
+const METADATA_KEY: &str = "unified/meta";
 const KEY_FIELD: &str = "_key";
 const LABEL_FIELD: &str = "_label";
 const PROPERTIES_FIELD: &str = "_properties";
@@ -16,9 +18,14 @@ const EMBEDDING_FIELD: &str = "_embedding";
 const OUT_FIELD: &str = "_out";
 const IN_FIELD: &str = "_in";
 const TABLE_FIELD: &str = "_table";
+const EDGE_FIELD: &str = "_edge";
+const METADATA_FIELD: &str = "_metadata";
 
 /// Maximum number of graph entities stored in one database.
 pub const MAX_GRAPH_ENTITIES: usize = 250_000;
+
+/// Maximum number of graph edges stored in one database.
+pub const MAX_GRAPH_EDGES: usize = 1_000_000;
 
 /// Ordered scalar properties belonging to an entity.
 pub type Properties = BTreeMap<String, ScalarValue>;
@@ -95,6 +102,67 @@ impl Entity {
     #[must_use]
     pub fn table(&self) -> Option<&str> {
         self.table.as_deref()
+    }
+}
+
+/// A stable edge identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct UnifiedEdgeId(u64);
+
+impl UnifiedEdgeId {
+    /// Creates an identifier from its integer representation.
+    #[must_use]
+    pub const fn new(value: u64) -> Self {
+        Self(value)
+    }
+
+    /// Returns the integer representation.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// An edge between canonical entities.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnifiedEdge {
+    id: UnifiedEdgeId,
+    from: EntityKey,
+    to: EntityKey,
+    label: String,
+    directed: bool,
+}
+
+impl UnifiedEdge {
+    /// Returns the edge identifier.
+    #[must_use]
+    pub const fn id(&self) -> UnifiedEdgeId {
+        self.id
+    }
+
+    /// Returns the source endpoint.
+    #[must_use]
+    pub const fn from(&self) -> &EntityKey {
+        &self.from
+    }
+
+    /// Returns the destination endpoint.
+    #[must_use]
+    pub const fn to(&self) -> &EntityKey {
+        &self.to
+    }
+
+    /// Returns the edge label.
+    #[must_use]
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    /// Reports whether traversal is directional.
+    #[must_use]
+    pub const fn is_directed(&self) -> bool {
+        self.directed
     }
 }
 
@@ -423,10 +491,134 @@ impl<S: KeyValueStore> UnifiedEngine<S> {
         Ok(entity)
     }
 
+    /// Atomically connects two existing entities.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for missing endpoints, invalid labels, exhausted edge
+    /// capacity or identifiers, malformed data, or storage failure.
+    pub fn connect(
+        &self,
+        from: &EntityKey,
+        to: &EntityKey,
+        label: impl Into<String>,
+        directed: bool,
+    ) -> Result<UnifiedEdge, UnifiedError> {
+        self.connect_with_cancellation(from, to, label, directed, || false)
+    }
+
+    /// Connects two entities atomically while cooperatively observing cancellation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UnifiedError::ExecutionInterrupted`] on cancellation, or the
+    /// same errors as [`Self::connect`].
+    pub fn connect_with_cancellation(
+        &self,
+        from: &EntityKey,
+        to: &EntityKey,
+        label: impl Into<String>,
+        directed: bool,
+        mut should_cancel: impl FnMut() -> bool,
+    ) -> Result<UnifiedEdge, UnifiedError> {
+        check_cancellation(&mut should_cancel)?;
+        let label = label.into();
+        validate_label(&label)?;
+        let mut source = self.required_entity(from)?;
+        let mut target = if from == to {
+            source.clone()
+        } else {
+            self.required_entity(to)?
+        };
+        ensure_resource_capacity(
+            count_graph_edges_with_cancellation(&self.store, &mut should_cancel)?,
+            MAX_GRAPH_EDGES,
+            UnifiedResource::GraphEdges,
+        )?;
+        let mut metadata = self.metadata()?;
+        let id = UnifiedEdgeId(metadata.next_edge_id);
+        metadata.next_edge_id = metadata
+            .next_edge_id
+            .checked_add(1)
+            .ok_or(UnifiedError::IdentifierExhausted)?;
+        let edge = UnifiedEdge {
+            id,
+            from: from.clone(),
+            to: to.clone(),
+            label,
+            directed,
+        };
+        let edge_key = edge_storage_key(id);
+        insert_sorted_unique(&mut source.outgoing, edge_key.clone());
+        insert_sorted_unique(&mut target.incoming, edge_key.clone());
+        if !directed {
+            insert_sorted_unique(&mut source.incoming, edge_key.clone());
+            insert_sorted_unique(&mut target.outgoing, edge_key.clone());
+        }
+        if from == to {
+            for value in &target.incoming {
+                check_cancellation(&mut should_cancel)?;
+                insert_sorted_unique(&mut source.incoming, value.clone());
+            }
+            for value in &target.outgoing {
+                check_cancellation(&mut should_cancel)?;
+                insert_sorted_unique(&mut source.outgoing, value.clone());
+            }
+        }
+        let mut mutations = vec![
+            StoreMutation::Put {
+                key: edge_key,
+                value: encode_edge(&edge)?,
+            },
+            StoreMutation::Put {
+                key: entity_storage_key(from),
+                value: encode_entity(&source)?,
+            },
+        ];
+        if from != to {
+            mutations.push(StoreMutation::Put {
+                key: entity_storage_key(to),
+                value: encode_entity(&target)?,
+            });
+        }
+        mutations.push(StoreMutation::Put {
+            key: METADATA_KEY.to_owned(),
+            value: encode_metadata(metadata)?,
+        });
+        check_cancellation(&mut should_cancel)?;
+        self.store.apply_batch(&mutations)?;
+        Ok(edge)
+    }
+
+    /// Retrieves an edge by identifier.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed stored data or storage failure.
+    pub fn edge(&self, id: UnifiedEdgeId) -> Result<Option<UnifiedEdge>, UnifiedError> {
+        self.store
+            .get(&edge_storage_key(id))?
+            .map(|data| decode_edge(&data))
+            .transpose()
+    }
+
     fn required_entity(&self, key: &EntityKey) -> Result<Entity, UnifiedError> {
         self.entity(key)?
             .ok_or_else(|| UnifiedError::EntityNotFound(key.clone()))
     }
+
+    fn metadata(&self) -> Result<Metadata, UnifiedError> {
+        self.store
+            .get(METADATA_KEY)?
+            .map(|data| decode_metadata(&data))
+            .transpose()
+            .map(Option::unwrap_or_default)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+struct Metadata {
+    next_edge_id: u64,
 }
 
 fn validate_label(label: &str) -> Result<(), UnifiedError> {
@@ -479,6 +671,16 @@ fn entity_storage_key(key: &EntityKey) -> String {
         let _ = write!(encoded, "{byte:02x}");
     }
     format!("{ENTITY_PREFIX}{encoded}")
+}
+
+fn edge_storage_key(id: UnifiedEdgeId) -> String {
+    format!("{EDGE_PREFIX}{:020}", id.0)
+}
+
+fn insert_sorted_unique(values: &mut Vec<String>, value: String) {
+    if let Err(index) = values.binary_search(&value) {
+        values.insert(index, value);
+    }
 }
 
 fn ensure_sorted_unique(values: &[String]) -> Result<(), UnifiedError> {
@@ -592,6 +794,40 @@ fn decode_entity_record(
     })
 }
 
+fn encode_edge(edge: &UnifiedEdge) -> Result<TensorData, UnifiedError> {
+    let mut data = TensorData::new();
+    data.insert(
+        EDGE_FIELD,
+        TensorValue::Scalar(ScalarValue::Bytes(serde_json::to_vec(edge)?)),
+    )?;
+    Ok(data)
+}
+
+fn decode_edge(data: &TensorData) -> Result<UnifiedEdge, UnifiedError> {
+    match data.get(EDGE_FIELD) {
+        Some(TensorValue::Scalar(ScalarValue::Bytes(value))) => Ok(serde_json::from_slice(value)?),
+        _ => Err(UnifiedError::CorruptData("edge payload is missing".into())),
+    }
+}
+
+fn encode_metadata(metadata: Metadata) -> Result<TensorData, UnifiedError> {
+    let mut data = TensorData::new();
+    data.insert(
+        METADATA_FIELD,
+        TensorValue::Scalar(ScalarValue::Bytes(serde_json::to_vec(&metadata)?)),
+    )?;
+    Ok(data)
+}
+
+fn decode_metadata(data: &TensorData) -> Result<Metadata, UnifiedError> {
+    match data.get(METADATA_FIELD) {
+        Some(TensorValue::Scalar(ScalarValue::Bytes(value))) => Ok(serde_json::from_slice(value)?),
+        _ => Err(UnifiedError::CorruptData(
+            "metadata payload is missing".into(),
+        )),
+    }
+}
+
 fn check_cancellation(should_cancel: &mut impl FnMut() -> bool) -> Result<(), UnifiedError> {
     if should_cancel() {
         Err(UnifiedError::ExecutionInterrupted)
@@ -617,6 +853,15 @@ fn count_graph_entities_with_cancellation<S: KeyValueStore>(
 ) -> Result<usize, UnifiedError> {
     let graph = cancellable_scan_count(store, "graph:node:", should_cancel)?;
     let unified = cancellable_scan_count(store, ENTITY_PREFIX, should_cancel)?;
+    Ok(graph.saturating_add(unified))
+}
+
+fn count_graph_edges_with_cancellation<S: KeyValueStore>(
+    store: &S,
+    should_cancel: &mut impl FnMut() -> bool,
+) -> Result<usize, UnifiedError> {
+    let graph = cancellable_scan_count(store, "graph:edge:", should_cancel)?;
+    let unified = cancellable_scan_count(store, EDGE_PREFIX, should_cancel)?;
     Ok(graph.saturating_add(unified))
 }
 
@@ -671,6 +916,9 @@ pub enum UnifiedError {
     /// Property names beginning with an underscore are reserved.
     #[error("property name is empty or reserved: {0}")]
     ReservedProperty(String),
+    /// The edge identifier space is exhausted.
+    #[error("edge identifier space is exhausted")]
+    IdentifierExhausted,
     /// A database-level resource has reached its supported maximum.
     #[error("{resource} limit of {maximum} has been reached")]
     ResourceLimitExceeded {

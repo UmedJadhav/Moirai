@@ -1,0 +1,206 @@
+//! Temporary course exercises for atomic edge publication.
+
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
+use moirai_core_types::{ScalarValue, TensorData, TensorValue};
+use moirai_tensor_store::{KeyValueStore, MemoryStore, StoreError};
+use moirai_unified_engine::{EntityKey, Properties, UnifiedEdgeId, UnifiedEngine, UnifiedError};
+
+fn key(name: &str) -> EntityKey {
+    EntityKey::new(format!("person:{name}")).expect("key")
+}
+
+fn setup<S: KeyValueStore>(store: S) -> UnifiedEngine<S> {
+    let engine = UnifiedEngine::new(store);
+    for name in ["a", "b"] {
+        engine
+            .create(key(name), "person", Properties::new(), None, None)
+            .expect("create");
+    }
+    engine
+}
+
+fn adjacency(store: &MemoryStore, name: &str, field: &str) -> Vec<String> {
+    let storage = match name {
+        "a" => "unified/entity/706572736f6e3a61",
+        "b" => "unified/entity/706572736f6e3a62",
+        _ => unreachable!(),
+    };
+    match store.get(storage).expect("get").expect("record").get(field) {
+        Some(TensorValue::Pointers(values)) => values.clone(),
+        _ => panic!("missing adjacency"),
+    }
+}
+
+#[test]
+fn directed_parallel_and_undirected_edges_preserve_sorted_endpoint_views() {
+    let store = MemoryStore::new();
+    let engine = setup(store.clone());
+    assert_eq!(engine.edge(UnifiedEdgeId::new(0)).expect("missing"), None);
+    for (id, directed) in [(0, true), (1, true), (2, false)] {
+        let edge = engine
+            .connect(&key("a"), &key("b"), "knows", directed)
+            .expect("connect");
+        assert_eq!(edge.id().get(), id);
+        assert_eq!(edge.from(), &key("a"));
+        assert_eq!(edge.to(), &key("b"));
+        assert_eq!(edge.label(), "knows");
+        assert_eq!(edge.is_directed(), directed);
+        assert_eq!(engine.edge(edge.id()).expect("read"), Some(edge));
+    }
+    let all = vec![
+        "unified/edge/00000000000000000000".to_string(),
+        "unified/edge/00000000000000000001".to_string(),
+        "unified/edge/00000000000000000002".to_string(),
+    ];
+    assert_eq!(adjacency(&store, "a", "_out"), all);
+    assert_eq!(adjacency(&store, "b", "_in"), all);
+    assert_eq!(adjacency(&store, "a", "_in"), [all[2].clone()]);
+    assert_eq!(adjacency(&store, "b", "_out"), [all[2].clone()]);
+    let reopened = UnifiedEngine::new(store);
+    assert_eq!(
+        reopened
+            .connect(&key("b"), &key("a"), "next", true)
+            .expect("reopen")
+            .id()
+            .get(),
+        3
+    );
+}
+
+#[test]
+fn self_loops_merge_both_views_without_duplicate_pointers() {
+    let store = MemoryStore::new();
+    let engine = setup(store.clone());
+    for directed in [true, false] {
+        engine
+            .connect(&key("a"), &key("a"), "self", directed)
+            .expect("loop");
+    }
+    let expected = [
+        "unified/edge/00000000000000000000",
+        "unified/edge/00000000000000000001",
+    ];
+    assert_eq!(adjacency(&store, "a", "_in"), expected);
+    assert_eq!(adjacency(&store, "a", "_out"), expected);
+    assert!(adjacency(&store, "b", "_in").is_empty());
+    assert!(adjacency(&store, "b", "_out").is_empty());
+}
+
+#[test]
+fn rejection_and_every_cancellation_checkpoint_leave_allocator_and_entities_unchanged() {
+    for target in ["a", "b"] {
+        let store = MemoryStore::new();
+        let engine = setup(store.clone());
+        let before = store.scan_prefix("").expect("before");
+        assert!(matches!(
+            engine.connect(&key("a"), &key("b"), "", true),
+            Err(UnifiedError::EmptyLabel)
+        ));
+        assert!(matches!(
+            engine.connect(&key("a"), &key("missing"), "x", true),
+            Err(UnifiedError::EntityNotFound(_))
+        ));
+        let mut completed = false;
+        for stop in 1..100 {
+            let mut checks = 0;
+            let result =
+                engine.connect_with_cancellation(&key("a"), &key(target), "x", false, || {
+                    checks += 1;
+                    checks == stop
+                });
+            if let Ok(edge) = result {
+                assert_eq!(edge.id().get(), 0);
+                assert!(checks < stop);
+                completed = true;
+                break;
+            }
+            assert!(matches!(result, Err(UnifiedError::ExecutionInterrupted)));
+            assert_eq!(checks, stop);
+            assert_eq!(store.scan_prefix("").expect("after"), before);
+        }
+        assert!(completed, "trace must reach publication");
+    }
+}
+
+#[derive(Clone)]
+struct FailingStore {
+    inner: MemoryStore,
+    fail_at: Arc<AtomicUsize>,
+    puts: Arc<AtomicUsize>,
+}
+
+impl KeyValueStore for FailingStore {
+    fn get(&self, key: &str) -> Result<Option<TensorData>, StoreError> {
+        self.inner.get(key)
+    }
+    fn put(&self, key: String, value: TensorData) -> Result<Option<TensorData>, StoreError> {
+        if self.puts.fetch_add(1, Ordering::SeqCst) + 1 == self.fail_at.load(Ordering::SeqCst) {
+            return Err(StoreError::LockPoisoned);
+        }
+        self.inner.put(key, value)
+    }
+    fn delete(&self, key: &str) -> Result<Option<TensorData>, StoreError> {
+        self.inner.delete(key)
+    }
+    fn scan_prefix(&self, prefix: &str) -> Result<Vec<(String, TensorData)>, StoreError> {
+        self.inner.scan_prefix(prefix)
+    }
+}
+
+#[test]
+fn each_batch_write_failure_rolls_back_and_does_not_consume_identifier() {
+    for (target, writes) in [("a", 3), ("b", 4)] {
+        for fail_at in 1..=writes {
+            let store = FailingStore {
+                inner: MemoryStore::new(),
+                fail_at: Arc::new(AtomicUsize::new(0)),
+                puts: Arc::new(AtomicUsize::new(0)),
+            };
+            let engine = setup(store.clone());
+            let before = store.scan_prefix("").expect("before");
+            store.puts.store(0, Ordering::SeqCst);
+            store.fail_at.store(fail_at, Ordering::SeqCst);
+            assert!(matches!(
+                engine.connect(&key("a"), &key(target), "x", false),
+                Err(UnifiedError::Store(StoreError::LockPoisoned))
+            ));
+            assert_eq!(store.scan_prefix("").expect("rollback"), before);
+            store.fail_at.store(0, Ordering::SeqCst);
+            let reopened = UnifiedEngine::new(store);
+            assert_eq!(
+                reopened
+                    .connect(&key("a"), &key(target), "x", false)
+                    .expect("retry after confirmed rollback")
+                    .id()
+                    .get(),
+                0
+            );
+        }
+    }
+}
+
+#[test]
+fn exhausted_identifier_rejects_without_wrapping_or_mutation() {
+    let store = MemoryStore::new();
+    let engine = setup(store.clone());
+    let mut metadata = TensorData::new();
+    metadata
+        .insert(
+            "_metadata",
+            TensorValue::Scalar(ScalarValue::Bytes(
+                format!("{{\"next_edge_id\":{}}}", u64::MAX).into_bytes(),
+            )),
+        )
+        .expect("metadata");
+    store.put("unified/meta".into(), metadata).expect("fixture");
+    let before = store.scan_prefix("").expect("before");
+    assert!(matches!(
+        engine.connect(&key("a"), &key("b"), "x", true),
+        Err(UnifiedError::IdentifierExhausted)
+    ));
+    assert_eq!(store.scan_prefix("").expect("after"), before);
+}
