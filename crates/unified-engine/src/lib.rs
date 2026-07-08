@@ -1,8 +1,10 @@
 //! Authoritative entities exposed through structured, graph, and vector views.
 
-use std::collections::BTreeMap;
+use std::{cmp::Ordering, collections::BTreeMap};
 
-use moirai_core_types::{ScalarValue, TensorData, TensorValue};
+use moirai_core_types::{
+    FiniteF64, ScalarValue, TensorData, TensorValue, VectorRef, cosine_similarity,
+};
 use moirai_tensor_store::{KeyValueStore, StoreError, StoreMutation};
 use moirai_vector_engine::{Embedding, MAX_STORED_EMBEDDINGS, MAX_VECTOR_DIMENSION, RankedScore};
 use serde::{Deserialize, Serialize};
@@ -869,6 +871,95 @@ impl<S: KeyValueStore> UnifiedEngine<S> {
             .collect())
     }
 
+    /// Ranks entities adjacent to `key` by similarity to `query`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing entity, dimension mismatch, invalid
+    /// metric result, malformed state, or storage failure.
+    pub fn find_neighbors_by_similarity(
+        &self,
+        key: &EntityKey,
+        query: &Embedding,
+        limit: usize,
+    ) -> Result<Vec<UnifiedResult>, UnifiedError> {
+        validate_embedding_dimension(query)?;
+        let mut ranked = self
+            .neighbors(key)?
+            .into_iter()
+            .filter_map(|entity| {
+                entity
+                    .embedding
+                    .clone()
+                    .map(|embedding| (entity, embedding))
+            })
+            .map(|(entity, embedding)| {
+                similarity(query, &embedding).map(|score| UnifiedResult {
+                    entity,
+                    score: Some(score),
+                    provenance: Provenance::Combined,
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        sort_ranked(&mut ranked);
+        ranked.truncate(limit);
+        Ok(ranked)
+    }
+
+    /// Ranks every embedded entity by similarity to a reference entity.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing reference, absent embedding, incompatible
+    /// dimensions, malformed state, or storage failure.
+    pub fn find_similar(
+        &self,
+        reference: &EntityKey,
+        limit: usize,
+    ) -> Result<Vec<UnifiedResult>, UnifiedError> {
+        self.find_similar_with_cancellation(reference, limit, || false)
+    }
+
+    /// Ranks entities while cooperatively observing cancellation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UnifiedError::ExecutionInterrupted`] on cancellation, or the
+    /// same errors as [`Self::find_similar`].
+    pub fn find_similar_with_cancellation(
+        &self,
+        reference: &EntityKey,
+        limit: usize,
+        mut should_cancel: impl FnMut() -> bool,
+    ) -> Result<Vec<UnifiedResult>, UnifiedError> {
+        check_cancellation(&mut should_cancel)?;
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let source = self.required_entity(reference)?;
+        let query = source
+            .embedding
+            .as_ref()
+            .ok_or_else(|| UnifiedError::MissingEmbedding(reference.clone()))?;
+        let mut ranked = Vec::new();
+        for entity in self.entities_with_cancellation(&mut should_cancel)? {
+            check_cancellation(&mut should_cancel)?;
+            if entity.key != *reference {
+                if let Some(embedding) = entity.embedding.clone() {
+                    let score = similarity(query, &embedding)?;
+                    ranked.push(UnifiedResult {
+                        entity,
+                        score: Some(score),
+                        provenance: Provenance::Vector,
+                    });
+                }
+            }
+        }
+        sort_ranked_with_cancellation(&mut ranked, &mut should_cancel)?;
+        ranked.truncate(limit);
+        Ok(ranked)
+    }
+
     fn edge_from_storage_key(&self, key: &str) -> Result<UnifiedEdge, UnifiedError> {
         self.store
             .get(key)?
@@ -1109,6 +1200,75 @@ fn decode_metadata(data: &TensorData) -> Result<Metadata, UnifiedError> {
     }
 }
 
+fn similarity(left: &Embedding, right: &Embedding) -> Result<RankedScore, UnifiedError> {
+    validate_embedding_dimension(left)?;
+    validate_embedding_dimension(right)?;
+    let left_ref: VectorRef<'_> = match left {
+        Embedding::Dense(value) => value.into(),
+        Embedding::Sparse(value) => value.into(),
+    };
+    let right_ref: VectorRef<'_> = match right {
+        Embedding::Dense(value) => value.into(),
+        Embedding::Sparse(value) => value.into(),
+    };
+    let score = cosine_similarity(left_ref, right_ref)?;
+    Ok(RankedScore::Similarity(FiniteF64::new(score)?))
+}
+
+fn sort_ranked(results: &mut [UnifiedResult]) {
+    results.sort_by(ranked_order);
+}
+
+fn ranked_order(left: &UnifiedResult, right: &UnifiedResult) -> Ordering {
+    let left_score = left.score.map_or(f64::NEG_INFINITY, RankedScore::value);
+    let right_score = right.score.map_or(f64::NEG_INFINITY, RankedScore::value);
+    right_score
+        .total_cmp(&left_score)
+        .then_with(|| left.entity.key.cmp(&right.entity.key))
+        .then(Ordering::Equal)
+}
+
+fn sort_ranked_with_cancellation(
+    results: &mut Vec<UnifiedResult>,
+    should_cancel: &mut impl FnMut() -> bool,
+) -> Result<(), UnifiedError> {
+    let length = results.len();
+    if length < 2 {
+        return check_cancellation(should_cancel);
+    }
+    let mut source = results.clone();
+    let mut destination = Vec::with_capacity(length);
+    let mut width = 1_usize;
+    while width < length {
+        destination.clear();
+        let span = width.checked_mul(2).unwrap_or(length);
+        let mut start = 0_usize;
+        while start < length {
+            let middle = start.saturating_add(width).min(length);
+            let end = start.saturating_add(span).min(length);
+            let (mut left, mut right) = (start, middle);
+            while left < middle || right < end {
+                check_cancellation(should_cancel)?;
+                if right == end
+                    || (left < middle
+                        && ranked_order(&source[left], &source[right]) != Ordering::Greater)
+                {
+                    destination.push(source[left].clone());
+                    left = left.saturating_add(1);
+                } else {
+                    destination.push(source[right].clone());
+                    right = right.saturating_add(1);
+                }
+            }
+            start = start.saturating_add(span);
+        }
+        std::mem::swap(&mut source, &mut destination);
+        width = width.checked_mul(2).unwrap_or(length);
+    }
+    *results = source;
+    Ok(())
+}
+
 fn check_cancellation(should_cancel: &mut impl FnMut() -> bool) -> Result<(), UnifiedError> {
     if should_cancel() {
         Err(UnifiedError::ExecutionInterrupted)
@@ -1180,6 +1340,9 @@ pub enum UnifiedError {
     /// An entity does not exist.
     #[error("entity not found: {0:?}")]
     EntityNotFound(EntityKey),
+    /// An entity has no embedding.
+    #[error("entity has no embedding: {0:?}")]
+    MissingEmbedding(EntityKey),
     /// An embedding dimension exceeds the supported maximum.
     #[error("vector dimension {actual} exceeds maximum {maximum}")]
     DimensionTooLarge {
@@ -1223,6 +1386,9 @@ pub enum UnifiedError {
     /// Serialization failed.
     #[error(transparent)]
     Codec(#[from] serde_json::Error),
+    /// Vector mathematics failed.
+    #[error(transparent)]
+    Vector(#[from] moirai_core_types::VectorError),
 }
 
 /// Database-level resources managed through unified records.
