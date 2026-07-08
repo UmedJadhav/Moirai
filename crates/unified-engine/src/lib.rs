@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use moirai_core_types::{ScalarValue, TensorData, TensorValue};
 use moirai_tensor_store::{KeyValueStore, StoreError, StoreMutation};
-use moirai_vector_engine::{Embedding, MAX_STORED_EMBEDDINGS, MAX_VECTOR_DIMENSION};
+use moirai_vector_engine::{Embedding, MAX_STORED_EMBEDDINGS, MAX_VECTOR_DIMENSION, RankedScore};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -163,6 +163,79 @@ impl UnifiedEdge {
     #[must_use]
     pub const fn is_directed(&self) -> bool {
         self.directed
+    }
+}
+
+/// Origin of the evidence used to produce a result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Provenance {
+    /// Structured properties selected the result.
+    Relational,
+    /// Graph connectivity selected the result.
+    Graph,
+    /// Vector ranking selected the result.
+    Vector,
+    /// More than one view selected and ranked the result.
+    Combined,
+}
+
+/// A deterministic result from a unified query.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnifiedResult {
+    entity: Entity,
+    score: Option<RankedScore>,
+    provenance: Provenance,
+}
+
+impl UnifiedResult {
+    /// Returns the matching entity.
+    #[must_use]
+    pub const fn entity(&self) -> &Entity {
+        &self.entity
+    }
+
+    /// Returns the optional vector score.
+    #[must_use]
+    pub const fn score(&self) -> Option<RankedScore> {
+        self.score
+    }
+
+    /// Returns the stable result provenance.
+    #[must_use]
+    pub const fn provenance(&self) -> Provenance {
+        self.provenance
+    }
+}
+
+/// A structured predicate used by combined queries.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PropertyFilter {
+    /// Accepts every entity.
+    True,
+    /// Matches one property exactly.
+    Equal {
+        /// Property name.
+        field: String,
+        /// Required value.
+        value: ScalarValue,
+    },
+    /// Requires every nested predicate to match.
+    And(Vec<Self>),
+    /// Requires at least one nested predicate to match.
+    Or(Vec<Self>),
+    /// Negates a nested predicate.
+    Not(Box<Self>),
+}
+
+impl PropertyFilter {
+    fn matches(&self, properties: &Properties) -> bool {
+        match self {
+            Self::True => true,
+            Self::Equal { field, value } => properties.get(field) == Some(value),
+            Self::And(filters) => filters.iter().all(|filter| filter.matches(properties)),
+            Self::Or(filters) => filters.iter().any(|filter| filter.matches(properties)),
+            Self::Not(filter) => !filter.matches(properties),
+        }
     }
 }
 
@@ -746,6 +819,54 @@ impl<S: KeyValueStore> UnifiedEngine<S> {
         });
         self.store.apply_batch(&mutations)?;
         Ok(true)
+    }
+
+    /// Filters entities through the structured view in canonical-key order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed state or storage failure.
+    pub fn find_by_properties(
+        &self,
+        label: &str,
+        filter: &PropertyFilter,
+        limit: usize,
+    ) -> Result<Vec<UnifiedResult>, UnifiedError> {
+        Ok(self
+            .entities()?
+            .into_iter()
+            .filter(|entity| entity.label == label)
+            .filter(|entity| filter.matches(&entity.properties))
+            .take(limit)
+            .map(|entity| UnifiedResult {
+                entity,
+                score: None,
+                provenance: Provenance::Relational,
+            })
+            .collect())
+    }
+
+    /// Returns adjacent entities with graph provenance.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing entity, malformed state, or storage
+    /// failure.
+    pub fn find_connected(
+        &self,
+        key: &EntityKey,
+        limit: usize,
+    ) -> Result<Vec<UnifiedResult>, UnifiedError> {
+        Ok(self
+            .neighbors(key)?
+            .into_iter()
+            .take(limit)
+            .map(|entity| UnifiedResult {
+                entity,
+                score: None,
+                provenance: Provenance::Graph,
+            })
+            .collect())
     }
 
     fn edge_from_storage_key(&self, key: &str) -> Result<UnifiedEdge, UnifiedError> {
