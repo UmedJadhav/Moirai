@@ -688,6 +688,66 @@ impl<S: KeyValueStore> UnifiedEngine<S> {
         Ok(neighbors.into_values().collect())
     }
 
+    /// Deletes an entity and all incident edges atomically.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed graph state or storage failure.
+    pub fn delete(&self, key: &EntityKey) -> Result<bool, UnifiedError> {
+        let Some(entity) = self.entity(key)? else {
+            return Ok(false);
+        };
+        let mut changed = BTreeMap::<EntityKey, Entity>::new();
+        let mut mutations = Vec::new();
+        for edge_key in entity.outgoing.iter().chain(&entity.incoming) {
+            let edge = self.edge_from_storage_key(edge_key)?;
+            let other_key = if edge.from == *key {
+                &edge.to
+            } else {
+                &edge.from
+            };
+            if other_key != key {
+                let other = if let Some(current) = changed.get_mut(other_key) {
+                    current
+                } else {
+                    changed.insert(other_key.clone(), self.required_entity(other_key)?);
+                    changed.get_mut(other_key).ok_or_else(|| {
+                        UnifiedError::InvariantViolation(UnifiedInvariantViolation::new(
+                            UnifiedInvariantCode::AdjacencyContents,
+                            other_key.as_str(),
+                            "failed to stage adjacent entity",
+                        ))
+                    })?
+                };
+                other.outgoing.retain(|value| value != edge_key);
+                other.incoming.retain(|value| value != edge_key);
+            }
+            if !mutations.iter().any(|mutation: &StoreMutation| {
+                matches!(mutation, StoreMutation::Delete { key } if key == edge_key)
+            }) {
+                mutations.push(StoreMutation::Delete {
+                    key: edge_key.clone(),
+                });
+            }
+        }
+        mutations.extend(
+            changed
+                .into_iter()
+                .map(|(key, value)| -> Result<StoreMutation, UnifiedError> {
+                    Ok(StoreMutation::Put {
+                        key: entity_storage_key(&key),
+                        value: encode_entity(&value)?,
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+        );
+        mutations.push(StoreMutation::Delete {
+            key: entity_storage_key(key),
+        });
+        self.store.apply_batch(&mutations)?;
+        Ok(true)
+    }
+
     fn edge_from_storage_key(&self, key: &str) -> Result<UnifiedEdge, UnifiedError> {
         self.store
             .get(key)?

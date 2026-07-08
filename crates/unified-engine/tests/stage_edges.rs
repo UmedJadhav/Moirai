@@ -154,6 +154,121 @@ fn key(name: &str) -> EntityKey {
     EntityKey::new(format!("person:{name}")).expect("key")
 }
 
+#[test]
+fn deleting_entity_removes_incident_edges_and_preserves_unrelated_state() {
+    let store = MemoryStore::new();
+    let engine = setup(store.clone());
+    engine
+        .create(key("c"), "person", Properties::new(), None, None)
+        .expect("c");
+    let mut incident = Vec::new();
+    for (from, to, directed) in [
+        ("a", "b", true),
+        ("b", "a", true),
+        ("a", "b", false),
+        ("c", "a", false),
+        ("a", "a", true),
+        ("a", "a", false),
+    ] {
+        incident.push(
+            engine
+                .connect(&key(from), &key(to), "x", directed)
+                .expect("edge"),
+        );
+    }
+    let unrelated = engine
+        .connect(&key("b"), &key("c"), "other", false)
+        .expect("other");
+    let metadata = store.get("unified/meta").expect("metadata");
+    assert!(engine.delete(&key("a")).expect("delete"));
+    assert_eq!(engine.entity(&key("a")).expect("read"), None);
+    for edge in incident {
+        assert_eq!(engine.edge(edge.id()).expect("removed"), None);
+    }
+    assert_eq!(
+        engine.edge(unrelated.id()).expect("unrelated"),
+        Some(unrelated)
+    );
+    assert_eq!(engine.neighbors(&key("b")).expect("b")[0].key(), &key("c"));
+    assert_eq!(engine.neighbors(&key("c")).expect("c")[0].key(), &key("b"));
+    assert_eq!(store.get("unified/meta").expect("metadata"), metadata);
+    let before = store.scan_prefix("").expect("before");
+    assert!(!engine.delete(&key("a")).expect("absent"));
+    assert_eq!(store.scan_prefix("").expect("after"), before);
+    let reopened = UnifiedEngine::new(store);
+    reopened
+        .create(key("a"), "person", Properties::new(), None, None)
+        .expect("recreate");
+    assert_eq!(
+        reopened
+            .connect(&key("a"), &key("b"), "new", true)
+            .expect("new")
+            .id()
+            .get(),
+        7
+    );
+}
+
+#[test]
+fn deleting_entity_rolls_back_all_incident_edges_on_each_survivor_write_failure() {
+    for fail_at in 1..=2 {
+        let store = FailingStore {
+            inner: MemoryStore::new(),
+            fail_at: Arc::new(AtomicUsize::new(0)),
+            puts: Arc::new(AtomicUsize::new(0)),
+        };
+        let engine = setup(store.clone());
+        engine
+            .create(key("c"), "person", Properties::new(), None, None)
+            .expect("c");
+        for (from, to) in [("a", "b"), ("a", "b"), ("c", "a"), ("a", "a")] {
+            engine
+                .connect(&key(from), &key(to), "x", false)
+                .expect("edge");
+        }
+        let before = store.scan_prefix("").expect("before");
+        store.puts.store(0, Ordering::SeqCst);
+        store.fail_at.store(fail_at, Ordering::SeqCst);
+        assert!(matches!(
+            engine.delete(&key("a")),
+            Err(UnifiedError::Store(StoreError::LockPoisoned))
+        ));
+        assert_eq!(store.scan_prefix("").expect("rollback"), before);
+        store.fail_at.store(0, Ordering::SeqCst);
+        let reopened = UnifiedEngine::new(store);
+        assert!(reopened.delete(&key("a")).expect("confirmed rollback"));
+        assert!(reopened.neighbors(&key("b")).expect("b").is_empty());
+        assert!(reopened.neighbors(&key("c")).expect("c").is_empty());
+    }
+}
+
+#[test]
+fn deleting_entity_rejects_missing_incident_records_before_mutation() {
+    for missing in [
+        "unified/edge/00000000000000000000",
+        "unified/entity/706572736f6e3a62",
+    ] {
+        let store = MemoryStore::new();
+        let engine = setup(store.clone());
+        engine
+            .connect(&key("a"), &key("b"), "x", true)
+            .expect("edge");
+        store.delete(missing).expect("corruption fixture");
+        let before = store.scan_prefix("").expect("before");
+        if missing.starts_with("unified/edge/") {
+            assert!(
+                matches!(engine.delete(&key("a")), Err(UnifiedError::InvariantViolation(v))
+                if v.code() == UnifiedInvariantCode::AdjacencyContents)
+            );
+        } else {
+            assert!(
+                matches!(engine.delete(&key("a")), Err(UnifiedError::EntityNotFound(found)) if found == key("b"))
+            );
+        }
+        assert_eq!(store.scan_prefix("").expect("after"), before);
+    }
+}
+
 fn setup<S: KeyValueStore>(store: S) -> UnifiedEngine<S> {
     let engine = UnifiedEngine::new(store);
     for name in ["a", "b"] {
