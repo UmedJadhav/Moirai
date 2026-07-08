@@ -7,7 +7,148 @@ use std::sync::{
 
 use moirai_core_types::{ScalarValue, TensorData, TensorValue};
 use moirai_tensor_store::{KeyValueStore, MemoryStore, StoreError};
-use moirai_unified_engine::{EntityKey, Properties, UnifiedEdgeId, UnifiedEngine, UnifiedError};
+use moirai_unified_engine::{
+    EntityKey, Properties, UnifiedEdgeId, UnifiedEngine, UnifiedError, UnifiedInvariantCode,
+};
+
+#[test]
+fn neighbors_merge_both_directions_sort_deduplicate_and_exclude_self() {
+    let store = MemoryStore::new();
+    let engine = setup(store.clone());
+    for name in ["z", "c", "isolated"] {
+        engine
+            .create(key(name), "person", Properties::new(), None, None)
+            .expect("create");
+    }
+    for (from, to, directed) in [
+        ("a", "z", true),
+        ("c", "a", true),
+        ("a", "b", false),
+        ("a", "b", true),
+        ("a", "a", false),
+    ] {
+        engine
+            .connect(&key(from), &key(to), "x", directed)
+            .expect("edge");
+    }
+    let before = store.scan_prefix("").expect("before");
+    for reopened in [false, true] {
+        let reader = if reopened {
+            UnifiedEngine::new(store.clone())
+        } else {
+            engine.clone()
+        };
+        let neighbors = reader.neighbors(&key("a")).expect("neighbors");
+        assert_eq!(
+            neighbors
+                .iter()
+                .map(|entity| entity.key().clone())
+                .collect::<Vec<_>>(),
+            [key("b"), key("c"), key("z")]
+        );
+        assert_eq!(
+            reader.neighbors(&key("z")).expect("incoming")[0].key(),
+            &key("a")
+        );
+        assert!(
+            reader
+                .neighbors(&key("isolated"))
+                .expect("isolated")
+                .is_empty()
+        );
+    }
+    assert_eq!(store.scan_prefix("").expect("after"), before);
+}
+
+#[test]
+fn neighbor_cancellation_returns_no_partial_result_at_every_checkpoint() {
+    let store = MemoryStore::new();
+    let engine = setup(store.clone());
+    engine
+        .connect(&key("a"), &key("b"), "x", false)
+        .expect("edge");
+    let before = store.scan_prefix("").expect("before");
+    for stop in 1..=4 {
+        let mut checks = 0;
+        let result = engine.neighbors_with_cancellation(&key("a"), || {
+            checks += 1;
+            checks == stop
+        });
+        if stop <= 3 {
+            assert!(matches!(result, Err(UnifiedError::ExecutionInterrupted)));
+            assert_eq!(checks, stop);
+        } else {
+            assert_eq!(result.expect("completed")[0].key(), &key("b"));
+            assert_eq!(checks, 3);
+        }
+        assert_eq!(store.scan_prefix("").expect("after"), before);
+    }
+    assert!(matches!(
+        engine.neighbors_with_cancellation(&key("missing"), || true),
+        Err(UnifiedError::ExecutionInterrupted)
+    ));
+    assert!(matches!(engine.neighbors(&key("missing")),
+        Err(UnifiedError::EntityNotFound(found)) if found == key("missing")));
+}
+
+#[test]
+fn neighbors_reject_missing_edges_unrelated_edges_and_missing_opposite_entities() {
+    for corruption in ["missing edge", "unrelated edge", "missing endpoint"] {
+        let store = MemoryStore::new();
+        let engine = setup(store.clone());
+        let edge = engine
+            .connect(&key("a"), &key("b"), "x", true)
+            .expect("edge");
+        let edge_key = "unified/edge/00000000000000000000";
+        match corruption {
+            "missing edge" => {
+                store.delete(edge_key).expect("fixture");
+            }
+            "unrelated edge" => {
+                engine.disconnect(edge.id()).expect("disconnect");
+                engine
+                    .connect(&key("b"), &key("b"), "self", true)
+                    .expect("loop");
+                let storage = "unified/entity/706572736f6e3a61";
+                let mut entity = store.get(storage).expect("get").expect("entity");
+                entity
+                    .insert(
+                        "_out",
+                        TensorValue::Pointers(vec!["unified/edge/00000000000000000001".into()]),
+                    )
+                    .expect("pointer");
+                store.put(storage.into(), entity).expect("fixture");
+            }
+            "missing endpoint" => {
+                store
+                    .delete("unified/entity/706572736f6e3a62")
+                    .expect("fixture");
+            }
+            _ => unreachable!(),
+        }
+        let before = store.scan_prefix("").expect("before");
+        match engine.neighbors(&key("a")).expect_err("reject corruption") {
+            UnifiedError::InvariantViolation(violation) => {
+                assert_ne!(corruption, "missing endpoint");
+                assert_eq!(violation.code(), UnifiedInvariantCode::AdjacencyContents);
+                assert_eq!(
+                    violation.message(),
+                    if corruption == "missing edge" {
+                        "adjacent edge is missing"
+                    } else {
+                        "adjacency points to an unrelated edge"
+                    }
+                );
+            }
+            UnifiedError::EntityNotFound(found) => {
+                assert_eq!(corruption, "missing endpoint");
+                assert_eq!(found, key("b"));
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        assert_eq!(store.scan_prefix("").expect("after"), before);
+    }
+}
 
 fn key(name: &str) -> EntityKey {
     EntityKey::new(format!("person:{name}")).expect("key")

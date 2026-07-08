@@ -642,6 +642,66 @@ impl<S: KeyValueStore> UnifiedEngine<S> {
             .transpose()
     }
 
+    /// Returns adjacent entities in canonical-key order without duplicates.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for missing entities, malformed graph state, or storage
+    /// failure.
+    pub fn neighbors(&self, key: &EntityKey) -> Result<Vec<Entity>, UnifiedError> {
+        self.neighbors_with_cancellation(key, || false)
+    }
+
+    /// Returns adjacent entities while cooperatively observing cancellation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UnifiedError::ExecutionInterrupted`] on cancellation, or the
+    /// same errors as [`Self::neighbors`].
+    pub fn neighbors_with_cancellation(
+        &self,
+        key: &EntityKey,
+        mut should_cancel: impl FnMut() -> bool,
+    ) -> Result<Vec<Entity>, UnifiedError> {
+        check_cancellation(&mut should_cancel)?;
+        let entity = self.required_entity(key)?;
+        let mut neighbors = BTreeMap::new();
+        for edge_key in entity.outgoing.iter().chain(&entity.incoming) {
+            check_cancellation(&mut should_cancel)?;
+            let edge = self.edge_from_storage_key(edge_key)?;
+            let other = if edge.from == *key {
+                &edge.to
+            } else if edge.to == *key {
+                &edge.from
+            } else {
+                return Err(UnifiedInvariantViolation::new(
+                    UnifiedInvariantCode::AdjacencyContents,
+                    edge_key,
+                    "adjacency points to an unrelated edge",
+                )
+                .into());
+            };
+            if other != key {
+                neighbors.insert(other.clone(), self.required_entity(other)?);
+            }
+        }
+        Ok(neighbors.into_values().collect())
+    }
+
+    fn edge_from_storage_key(&self, key: &str) -> Result<UnifiedEdge, UnifiedError> {
+        self.store
+            .get(key)?
+            .ok_or_else(|| {
+                UnifiedInvariantViolation::new(
+                    UnifiedInvariantCode::AdjacencyContents,
+                    key,
+                    "adjacent edge is missing",
+                )
+                .into()
+            })
+            .and_then(|data| decode_edge(&data))
+    }
+
     fn required_entity(&self, key: &EntityKey) -> Result<Entity, UnifiedError> {
         self.entity(key)?
             .ok_or_else(|| UnifiedError::EntityNotFound(key.clone()))
