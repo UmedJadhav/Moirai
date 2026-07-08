@@ -3,7 +3,8 @@
 use moirai_core_types::{DenseVector, ScalarValue, SparseVector, TensorData, VectorError};
 use moirai_tensor_store::{KeyValueStore, MemoryStore};
 use moirai_unified_engine::{
-    EntityKey, Properties, PropertyFilter, Provenance, UnifiedEngine, UnifiedError,
+    CombinedOrder, CombinedQuery, EntityKey, Properties, PropertyFilter, Provenance, UnifiedEngine,
+    UnifiedError,
 };
 use moirai_vector_engine::{Embedding, RankedScore};
 
@@ -178,6 +179,207 @@ fn similarity_cancellation_at_every_checkpoint_returns_no_partial_result() {
 
 fn key(name: &str) -> EntityKey {
     EntityKey::new(format!("person:{name}")).expect("key")
+}
+
+fn combined_setup() -> (MemoryStore, UnifiedEngine<MemoryStore>) {
+    let (store, engine) = ranked_setup();
+    for name in ["reference", "a", "b", "z", "absent"] {
+        engine
+            .update_properties(
+                &key(name),
+                Properties::from([("role".into(), ScalarValue::String("engineer".into()))]),
+            )
+            .expect("properties");
+    }
+    for name in ["z", "b", "absent", "a"] {
+        engine
+            .connect(&key("reference"), &key(name), "knows", true)
+            .expect("edge");
+    }
+    engine
+        .create(key("team"), "team", Properties::new(), None, None)
+        .expect("other label");
+    (store, engine)
+}
+
+#[test]
+fn combined_orders_match_hand_calculated_results_and_five_stage_counts() {
+    let (store, _) = combined_setup();
+    let before = store.scan_prefix("").expect("before");
+    let reference = key("reference");
+    let filter = equal("engineer");
+    for limit in [0, 1, 2, 100] {
+        let query = CombinedQuery {
+            label: "person",
+            filter: &filter,
+            similar_to: &reference,
+            connected_to: &reference,
+            limit,
+        };
+        let expected = [(key("a"), 1.0), (key("b"), 1.0), (key("z"), -1.0)]
+            .into_iter()
+            .take(limit)
+            .collect::<Vec<_>>();
+        let reader = UnifiedEngine::new(store.clone());
+        for (order, stage_counts) in [
+            (CombinedOrder::VectorThenGraph, [6, 5, 4, 3, limit.min(3)]),
+            (CombinedOrder::GraphThenVector, [6, 5, 4, 3, limit.min(3)]),
+        ] {
+            let execution = reader.execute_combined(&query, order).expect("query");
+            assert_eq!(execution.cardinalities(), stage_counts);
+            assert_eq!(
+                execution
+                    .results()
+                    .iter()
+                    .map(|result| {
+                        assert_eq!(result.provenance(), Provenance::Combined);
+                        (
+                            result.entity().key().clone(),
+                            result.score().expect("score").value(),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(execution.clone().into_results(), execution.results());
+            assert_eq!(
+                reader
+                    .find_similar_connected(&query)
+                    .expect("default order"),
+                execution.results()
+            );
+        }
+    }
+    assert_eq!(store.scan_prefix("").expect("after"), before);
+}
+
+#[test]
+fn combined_cancellation_at_every_checkpoint_never_returns_partial_execution() {
+    let (store, engine) = combined_setup();
+    let before = store.scan_prefix("").expect("before");
+    let reference = key("reference");
+    let query = CombinedQuery {
+        label: "person",
+        filter: &PropertyFilter::True,
+        similar_to: &reference,
+        connected_to: &reference,
+        limit: 100,
+    };
+    for (order, expected_counts) in [
+        (CombinedOrder::VectorThenGraph, [6, 6, 5, 3, 3]),
+        (CombinedOrder::GraphThenVector, [6, 6, 4, 3, 3]),
+    ] {
+        let mut total = 0;
+        let complete = engine
+            .execute_combined_with_cancellation(&query, order, || {
+                total += 1;
+                false
+            })
+            .expect("complete");
+        assert_eq!(complete.cardinalities(), expected_counts);
+        assert!(total > 20, "scanning, filtering, scoring and sorting");
+        for stop in 1..=total {
+            let mut checks = 0;
+            assert!(
+                matches!(
+                    engine.execute_combined_with_cancellation(&query, order, || {
+                        checks += 1;
+                        checks == stop
+                    }),
+                    Err(UnifiedError::ExecutionInterrupted)
+                ),
+                "{order:?}, checkpoint {stop}"
+            );
+            assert_eq!(checks, stop);
+            assert_eq!(store.scan_prefix("").expect("after"), before);
+        }
+    }
+}
+
+#[test]
+fn combined_zero_limit_still_requires_both_references_and_an_embedding() {
+    let (store, engine) = combined_setup();
+    let before = store.scan_prefix("").expect("before");
+    for order in [
+        CombinedOrder::VectorThenGraph,
+        CombinedOrder::GraphThenVector,
+    ] {
+        for (similar, connected, missing_embedding) in [
+            ("missing", "reference", false),
+            ("absent", "reference", true),
+            ("reference", "missing", false),
+        ] {
+            let query = CombinedQuery {
+                label: "person",
+                filter: &PropertyFilter::True,
+                similar_to: &key(similar),
+                connected_to: &key(connected),
+                limit: 0,
+            };
+            let error = engine.execute_combined(&query, order).expect_err("reject");
+            if missing_embedding {
+                assert!(matches!(error, UnifiedError::MissingEmbedding(_)));
+            } else {
+                assert!(matches!(error, UnifiedError::EntityNotFound(_)));
+            }
+            assert!(matches!(
+                engine.execute_combined_with_cancellation(&query, order, || true),
+                Err(UnifiedError::ExecutionInterrupted)
+            ));
+        }
+    }
+    assert_eq!(store.scan_prefix("").expect("after"), before);
+}
+
+#[test]
+fn combined_stage_order_preserves_non_neighbor_dimension_error_behavior() {
+    let (store, engine) = combined_setup();
+    engine
+        .set_embedding(&key("c"), dense(vec![1.0, 0.0, 0.0]))
+        .expect("incompatible non-neighbor");
+    let before = store.scan_prefix("").expect("before");
+    let query = CombinedQuery {
+        label: "person",
+        filter: &PropertyFilter::True,
+        similar_to: &key("reference"),
+        connected_to: &key("reference"),
+        limit: 100,
+    };
+    assert!(matches!(
+        engine.execute_combined(&query, CombinedOrder::VectorThenGraph),
+        Err(UnifiedError::Vector(VectorError::DimensionMismatch { .. }))
+    ));
+    let execution = engine
+        .execute_combined(&query, CombinedOrder::GraphThenVector)
+        .expect("filter before scoring");
+    assert_eq!(execution.cardinalities(), [6, 6, 4, 3, 3]);
+    assert_eq!(store.scan_prefix("").expect("after"), before);
+}
+
+#[test]
+fn combined_can_return_similarity_reference_when_it_is_a_graph_neighbor() {
+    let (store, engine) = ranked_setup();
+    engine
+        .connect(&key("c"), &key("reference"), "knows", true)
+        .expect("edge");
+    let before = store.scan_prefix("").expect("before");
+    let query = CombinedQuery {
+        label: "person",
+        filter: &PropertyFilter::True,
+        similar_to: &key("reference"),
+        connected_to: &key("c"),
+        limit: 100,
+    };
+    for (order, counts) in [
+        (CombinedOrder::VectorThenGraph, [6, 6, 5, 1, 1]),
+        (CombinedOrder::GraphThenVector, [6, 6, 1, 1, 1]),
+    ] {
+        let execution = engine.execute_combined(&query, order).expect("query");
+        assert_eq!(execution.cardinalities(), counts);
+        assert_eq!(execution.results()[0].entity().key(), &key("reference"));
+        assert!((execution.results()[0].score().expect("score").value() - 1.0).abs() < 1e-12);
+    }
+    assert_eq!(store.scan_prefix("").expect("after"), before);
 }
 
 fn setup() -> (MemoryStore, UnifiedEngine<MemoryStore>) {

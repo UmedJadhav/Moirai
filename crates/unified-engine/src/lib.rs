@@ -241,6 +241,57 @@ impl PropertyFilter {
     }
 }
 
+/// Parameters for a combined structured, vector, and graph query.
+#[derive(Debug, Clone)]
+pub struct CombinedQuery<'a> {
+    /// Required entity label.
+    pub label: &'a str,
+    /// Structured property predicate.
+    pub filter: &'a PropertyFilter,
+    /// Entity whose embedding is the ranking reference.
+    pub similar_to: &'a EntityKey,
+    /// Entity to which every result must be adjacent.
+    pub connected_to: &'a EntityKey,
+    /// Maximum number of returned entities.
+    pub limit: usize,
+}
+
+/// Execution order for the two selective combined-query stages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CombinedOrder {
+    /// Rank structured candidates before applying graph connectivity.
+    VectorThenGraph,
+    /// Apply graph connectivity before vector ranking.
+    GraphThenVector,
+}
+
+/// Combined results plus observed cardinality after every stage.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CombinedExecution {
+    results: Vec<UnifiedResult>,
+    cardinalities: Vec<usize>,
+}
+
+impl CombinedExecution {
+    /// Returns ranked results.
+    #[must_use]
+    pub fn results(&self) -> &[UnifiedResult] {
+        &self.results
+    }
+
+    /// Returns observed stage cardinalities in execution order.
+    #[must_use]
+    pub fn cardinalities(&self) -> &[usize] {
+        &self.cardinalities
+    }
+
+    /// Consumes the trace and returns its ranked results.
+    #[must_use]
+    pub fn into_results(self) -> Vec<UnifiedResult> {
+        self.results
+    }
+}
+
 macro_rules! define_invariant_codes {
     (
         $(
@@ -960,6 +1011,126 @@ impl<S: KeyValueStore> UnifiedEngine<S> {
         Ok(ranked)
     }
 
+    /// Executes a structured filter followed by vector ranking and a graph
+    /// connectivity filter.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for missing reference entities, absent embeddings,
+    /// incompatible dimensions, malformed state, or storage failure.
+    pub fn find_similar_connected(
+        &self,
+        query: &CombinedQuery<'_>,
+    ) -> Result<Vec<UnifiedResult>, UnifiedError> {
+        self.execute_combined(query, CombinedOrder::VectorThenGraph)
+            .map(CombinedExecution::into_results)
+    }
+
+    /// Executes a combined query in an explicit stage order and records the
+    /// observed cardinality after scan, filter, ranking/connectivity,
+    /// connectivity/ranking, and limit.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for missing reference entities, absent embeddings,
+    /// incompatible dimensions, malformed state, or storage failure.
+    pub fn execute_combined(
+        &self,
+        query: &CombinedQuery<'_>,
+        order: CombinedOrder,
+    ) -> Result<CombinedExecution, UnifiedError> {
+        self.execute_combined_with_cancellation(query, order, || false)
+    }
+
+    /// Executes a combined query while cooperatively observing cancellation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UnifiedError::ExecutionInterrupted`] on cancellation, or the
+    /// same errors as [`Self::execute_combined`].
+    pub fn execute_combined_with_cancellation(
+        &self,
+        query: &CombinedQuery<'_>,
+        order: CombinedOrder,
+        mut should_cancel: impl FnMut() -> bool,
+    ) -> Result<CombinedExecution, UnifiedError> {
+        check_cancellation(&mut should_cancel)?;
+        let reference = self.required_entity(query.similar_to)?;
+        let embedding = reference
+            .embedding
+            .as_ref()
+            .ok_or_else(|| UnifiedError::MissingEmbedding(query.similar_to.clone()))?;
+        let connected = self
+            .neighbors_with_cancellation(query.connected_to, &mut should_cancel)?
+            .into_iter()
+            .map(|entity| entity.key)
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut candidates = self
+            .entities_with_cancellation(&mut should_cancel)?
+            .into_iter()
+            .filter(|entity| entity.label == query.label)
+            .collect::<Vec<_>>();
+        let mut cardinalities = vec![candidates.len()];
+        check_cancellation(&mut should_cancel)?;
+        let mut filtered = Vec::with_capacity(candidates.len());
+        for entity in candidates {
+            check_cancellation(&mut should_cancel)?;
+            if query.filter.matches(&entity.properties) {
+                filtered.push(entity);
+            }
+        }
+        candidates = filtered;
+        cardinalities.push(candidates.len());
+        let mut ranked = match order {
+            CombinedOrder::VectorThenGraph => {
+                let mut ranked = score_entities_with_cancellation(
+                    candidates,
+                    embedding,
+                    Provenance::Combined,
+                    &mut should_cancel,
+                )?;
+                cardinalities.push(ranked.len());
+                let mut connected_ranked = Vec::with_capacity(ranked.len());
+                for result in ranked {
+                    check_cancellation(&mut should_cancel)?;
+                    if connected.contains(&result.entity.key) {
+                        connected_ranked.push(result);
+                    }
+                }
+                ranked = connected_ranked;
+                cardinalities.push(ranked.len());
+                ranked
+            }
+            CombinedOrder::GraphThenVector => {
+                check_cancellation(&mut should_cancel)?;
+                let mut connected_candidates = Vec::with_capacity(candidates.len());
+                for entity in candidates {
+                    check_cancellation(&mut should_cancel)?;
+                    if connected.contains(&entity.key) {
+                        connected_candidates.push(entity);
+                    }
+                }
+                candidates = connected_candidates;
+                cardinalities.push(candidates.len());
+                let ranked = score_entities_with_cancellation(
+                    candidates,
+                    embedding,
+                    Provenance::Combined,
+                    &mut should_cancel,
+                )?;
+                cardinalities.push(ranked.len());
+                ranked
+            }
+        };
+        sort_ranked_with_cancellation(&mut ranked, &mut should_cancel)?;
+        ranked.truncate(query.limit);
+        cardinalities.push(ranked.len());
+        Ok(CombinedExecution {
+            results: ranked,
+            cardinalities,
+        })
+    }
+
     fn edge_from_storage_key(&self, key: &str) -> Result<UnifiedEdge, UnifiedError> {
         self.store
             .get(key)?
@@ -1213,6 +1384,26 @@ fn similarity(left: &Embedding, right: &Embedding) -> Result<RankedScore, Unifie
     };
     let score = cosine_similarity(left_ref, right_ref)?;
     Ok(RankedScore::Similarity(FiniteF64::new(score)?))
+}
+
+fn score_entities_with_cancellation(
+    entities: Vec<Entity>,
+    query: &Embedding,
+    provenance: Provenance,
+    should_cancel: &mut impl FnMut() -> bool,
+) -> Result<Vec<UnifiedResult>, UnifiedError> {
+    let mut results = Vec::new();
+    for entity in entities {
+        check_cancellation(should_cancel)?;
+        if let Some(embedding) = entity.embedding.clone() {
+            results.push(UnifiedResult {
+                score: Some(similarity(query, &embedding)?),
+                entity,
+                provenance,
+            });
+        }
+    }
+    Ok(results)
 }
 
 fn sort_ranked(results: &mut [UnifiedResult]) {
