@@ -590,6 +590,46 @@ impl<S: KeyValueStore> UnifiedEngine<S> {
         Ok(edge)
     }
 
+    /// Disconnects an edge and repairs both endpoint adjacency lists.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed state or storage failure.
+    pub fn disconnect(&self, id: UnifiedEdgeId) -> Result<bool, UnifiedError> {
+        let Some(edge) = self.edge(id)? else {
+            return Ok(false);
+        };
+        let mut source = self.required_entity(&edge.from)?;
+        let mut target = if edge.from == edge.to {
+            source.clone()
+        } else {
+            self.required_entity(&edge.to)?
+        };
+        let key = edge_storage_key(id);
+        source.outgoing.retain(|value| value != &key);
+        source.incoming.retain(|value| value != &key);
+        target.outgoing.retain(|value| value != &key);
+        target.incoming.retain(|value| value != &key);
+        if edge.from == edge.to {
+            source = target.clone();
+        }
+        let mut mutations = vec![
+            StoreMutation::Delete { key },
+            StoreMutation::Put {
+                key: entity_storage_key(&edge.from),
+                value: encode_entity(&source)?,
+            },
+        ];
+        if edge.from != edge.to {
+            mutations.push(StoreMutation::Put {
+                key: entity_storage_key(&edge.to),
+                value: encode_entity(&target)?,
+            });
+        }
+        self.store.apply_batch(&mutations)?;
+        Ok(true)
+    }
+
     /// Retrieves an edge by identifier.
     ///
     /// # Errors

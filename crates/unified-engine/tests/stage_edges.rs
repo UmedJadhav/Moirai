@@ -204,3 +204,108 @@ fn exhausted_identifier_rejects_without_wrapping_or_mutation() {
     ));
     assert_eq!(store.scan_prefix("").expect("after"), before);
 }
+
+#[test]
+fn disconnect_removes_only_selected_edge_and_never_rewinds_allocator() {
+    for target in ["a", "b"] {
+        for directed in [true, false] {
+            let store = MemoryStore::new();
+            let engine = setup(store.clone());
+            let first = engine
+                .connect(&key("a"), &key(target), "first", directed)
+                .expect("first");
+            let second = engine
+                .connect(&key("a"), &key(target), "second", directed)
+                .expect("second");
+            let metadata = store.get("unified/meta").expect("metadata");
+            assert!(engine.disconnect(first.id()).expect("disconnect"));
+            assert_eq!(engine.edge(first.id()).expect("removed"), None);
+            assert_eq!(
+                engine.edge(second.id()).expect("retained"),
+                Some(second.clone())
+            );
+            for name in ["a", "b"] {
+                for field in ["_out", "_in"] {
+                    assert!(
+                        !adjacency(&store, name, field)
+                            .contains(&"unified/edge/00000000000000000000".into())
+                    );
+                }
+            }
+            assert_eq!(
+                adjacency(&store, "a", "_out"),
+                ["unified/edge/00000000000000000001"]
+            );
+            assert_eq!(
+                adjacency(&store, target, "_in"),
+                ["unified/edge/00000000000000000001"]
+            );
+            assert_eq!(store.get("unified/meta").expect("metadata"), metadata);
+            let before = store.scan_prefix("").expect("before");
+            assert!(!engine.disconnect(first.id()).expect("absent"));
+            assert_eq!(store.scan_prefix("").expect("after"), before);
+            let reopened = UnifiedEngine::new(store);
+            assert!(reopened.disconnect(second.id()).expect("second"));
+            assert_eq!(
+                reopened
+                    .connect(&key("a"), &key(target), "next", directed)
+                    .expect("next")
+                    .id()
+                    .get(),
+                2
+            );
+        }
+    }
+}
+
+#[test]
+fn disconnect_endpoint_write_failures_restore_edge_and_both_views() {
+    for (target, writes) in [("a", 1), ("b", 2)] {
+        for fail_at in 1..=writes {
+            let store = FailingStore {
+                inner: MemoryStore::new(),
+                fail_at: Arc::new(AtomicUsize::new(0)),
+                puts: Arc::new(AtomicUsize::new(0)),
+            };
+            let engine = setup(store.clone());
+            let edge = engine
+                .connect(&key("a"), &key(target), "x", false)
+                .expect("edge");
+            let before = store.scan_prefix("").expect("before");
+            store.puts.store(0, Ordering::SeqCst);
+            store.fail_at.store(fail_at, Ordering::SeqCst);
+            assert!(matches!(
+                engine.disconnect(edge.id()),
+                Err(UnifiedError::Store(StoreError::LockPoisoned))
+            ));
+            assert_eq!(store.scan_prefix("").expect("rollback"), before);
+            assert_eq!(
+                engine.edge(edge.id()).expect("edge restored"),
+                Some(edge.clone())
+            );
+            store.fail_at.store(0, Ordering::SeqCst);
+            assert!(
+                UnifiedEngine::new(store)
+                    .disconnect(edge.id())
+                    .expect("confirmed rollback")
+            );
+        }
+    }
+}
+
+#[test]
+fn disconnect_rejects_missing_endpoints_without_deleting_edge() {
+    let store = MemoryStore::new();
+    let engine = setup(store.clone());
+    let edge = engine
+        .connect(&key("a"), &key("b"), "x", true)
+        .expect("edge");
+    store
+        .delete("unified/entity/706572736f6e3a62")
+        .expect("corruption fixture");
+    let before = store.scan_prefix("").expect("before");
+    assert!(
+        matches!(engine.disconnect(edge.id()), Err(UnifiedError::EntityNotFound(found)) if found == key("b"))
+    );
+    assert_eq!(store.scan_prefix("").expect("after"), before);
+}
