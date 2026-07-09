@@ -925,54 +925,6 @@ impl<S: KeyValueStore> UnifiedEngine<S> {
         Ok(true)
     }
 
-    /// Filters entities through the structured view in canonical-key order.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for malformed state or storage failure.
-    pub fn find_by_properties(
-        &self,
-        label: &str,
-        filter: &PropertyFilter,
-        limit: usize,
-    ) -> Result<Vec<UnifiedResult>, UnifiedError> {
-        Ok(self
-            .entities()?
-            .into_iter()
-            .filter(|entity| entity.label == label)
-            .filter(|entity| filter.matches(&entity.properties))
-            .take(limit)
-            .map(|entity| UnifiedResult {
-                entity,
-                score: None,
-                provenance: Provenance::Relational,
-            })
-            .collect())
-    }
-
-    /// Returns adjacent entities with graph provenance.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for a missing entity, malformed state, or storage
-    /// failure.
-    pub fn find_connected(
-        &self,
-        key: &EntityKey,
-        limit: usize,
-    ) -> Result<Vec<UnifiedResult>, UnifiedError> {
-        Ok(self
-            .neighbors(key)?
-            .into_iter()
-            .take(limit)
-            .map(|entity| UnifiedResult {
-                entity,
-                score: None,
-                provenance: Provenance::Graph,
-            })
-            .collect())
-    }
-
     /// Ranks entities adjacent to `key` by similarity to `query`.
     ///
     /// # Errors
@@ -1060,6 +1012,54 @@ impl<S: KeyValueStore> UnifiedEngine<S> {
         sort_ranked_with_cancellation(&mut ranked, &mut should_cancel)?;
         ranked.truncate(limit);
         Ok(ranked)
+    }
+
+    /// Filters entities through the structured view in canonical-key order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed state or storage failure.
+    pub fn find_by_properties(
+        &self,
+        label: &str,
+        filter: &PropertyFilter,
+        limit: usize,
+    ) -> Result<Vec<UnifiedResult>, UnifiedError> {
+        Ok(self
+            .entities()?
+            .into_iter()
+            .filter(|entity| entity.label == label)
+            .filter(|entity| filter.matches(&entity.properties))
+            .take(limit)
+            .map(|entity| UnifiedResult {
+                entity,
+                score: None,
+                provenance: Provenance::Relational,
+            })
+            .collect())
+    }
+
+    /// Returns adjacent entities with graph provenance.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing entity, malformed state, or storage
+    /// failure.
+    pub fn find_connected(
+        &self,
+        key: &EntityKey,
+        limit: usize,
+    ) -> Result<Vec<UnifiedResult>, UnifiedError> {
+        Ok(self
+            .neighbors(key)?
+            .into_iter()
+            .take(limit)
+            .map(|entity| UnifiedResult {
+                entity,
+                score: None,
+                provenance: Provenance::Graph,
+            })
+            .collect())
     }
 
     /// Executes a structured filter followed by vector ranking and a graph
@@ -1448,6 +1448,11 @@ impl<S: KeyValueStore> UnifiedEngine<S> {
         }
     }
 
+    fn required_entity(&self, key: &EntityKey) -> Result<Entity, UnifiedError> {
+        self.entity(key)?
+            .ok_or_else(|| UnifiedError::EntityNotFound(key.clone()))
+    }
+
     fn edge_from_storage_key(&self, key: &str) -> Result<UnifiedEdge, UnifiedError> {
         self.store
             .get(key)?
@@ -1460,11 +1465,6 @@ impl<S: KeyValueStore> UnifiedEngine<S> {
                 .into()
             })
             .and_then(|data| decode_edge(&data))
-    }
-
-    fn required_entity(&self, key: &EntityKey) -> Result<Entity, UnifiedError> {
-        self.entity(key)?
-            .ok_or_else(|| UnifiedError::EntityNotFound(key.clone()))
     }
 
     fn metadata(&self) -> Result<Metadata, UnifiedError> {
@@ -1548,6 +1548,54 @@ fn count_stored_embeddings<S: KeyValueStore>(store: &S) -> Result<usize, StoreEr
         .filter(|(_, data)| data.get(EMBEDDING_FIELD).is_some())
         .count();
     Ok(vector.saturating_add(unified))
+}
+
+fn cancellable_scan_count<S: KeyValueStore>(
+    store: &S,
+    prefix: &str,
+    should_cancel: &mut impl FnMut() -> bool,
+) -> Result<usize, UnifiedError> {
+    store
+        .scan_prefix_with_cancellation(prefix, should_cancel)?
+        .map(|records| records.len())
+        .ok_or(UnifiedError::ExecutionInterrupted)
+}
+
+fn count_graph_entities_with_cancellation<S: KeyValueStore>(
+    store: &S,
+    should_cancel: &mut impl FnMut() -> bool,
+) -> Result<usize, UnifiedError> {
+    let graph = cancellable_scan_count(store, "graph:node:", should_cancel)?;
+    let unified = cancellable_scan_count(store, ENTITY_PREFIX, should_cancel)?;
+    Ok(graph.saturating_add(unified))
+}
+
+fn count_graph_edges_with_cancellation<S: KeyValueStore>(
+    store: &S,
+    should_cancel: &mut impl FnMut() -> bool,
+) -> Result<usize, UnifiedError> {
+    let graph = cancellable_scan_count(store, "graph:edge:", should_cancel)?;
+    let unified = cancellable_scan_count(store, EDGE_PREFIX, should_cancel)?;
+    Ok(graph.saturating_add(unified))
+}
+
+fn count_stored_embeddings_with_cancellation<S: KeyValueStore>(
+    store: &S,
+    should_cancel: &mut impl FnMut() -> bool,
+) -> Result<usize, UnifiedError> {
+    let mut count = 0_usize;
+    for (prefix, field) in [("vector:", "embedding"), (ENTITY_PREFIX, EMBEDDING_FIELD)] {
+        let records = store
+            .scan_prefix_with_cancellation(prefix, should_cancel)?
+            .ok_or(UnifiedError::ExecutionInterrupted)?;
+        for (_, data) in records {
+            check_cancellation(should_cancel)?;
+            if data.get(field).is_some() {
+                count = count.saturating_add(1);
+            }
+        }
+    }
+    Ok(count)
 }
 
 fn is_known_entity_field(name: &str) -> bool {
@@ -1770,6 +1818,14 @@ fn score_entities_with_cancellation(
     Ok(results)
 }
 
+fn check_cancellation(should_cancel: &mut impl FnMut() -> bool) -> Result<(), UnifiedError> {
+    if should_cancel() {
+        Err(UnifiedError::ExecutionInterrupted)
+    } else {
+        Ok(())
+    }
+}
+
 fn sort_ranked(results: &mut [UnifiedResult]) {
     results.sort_by(ranked_order);
 }
@@ -1822,62 +1878,6 @@ fn sort_ranked_with_cancellation(
     }
     *results = source;
     Ok(())
-}
-
-fn check_cancellation(should_cancel: &mut impl FnMut() -> bool) -> Result<(), UnifiedError> {
-    if should_cancel() {
-        Err(UnifiedError::ExecutionInterrupted)
-    } else {
-        Ok(())
-    }
-}
-
-fn cancellable_scan_count<S: KeyValueStore>(
-    store: &S,
-    prefix: &str,
-    should_cancel: &mut impl FnMut() -> bool,
-) -> Result<usize, UnifiedError> {
-    store
-        .scan_prefix_with_cancellation(prefix, should_cancel)?
-        .map(|records| records.len())
-        .ok_or(UnifiedError::ExecutionInterrupted)
-}
-
-fn count_graph_entities_with_cancellation<S: KeyValueStore>(
-    store: &S,
-    should_cancel: &mut impl FnMut() -> bool,
-) -> Result<usize, UnifiedError> {
-    let graph = cancellable_scan_count(store, "graph:node:", should_cancel)?;
-    let unified = cancellable_scan_count(store, ENTITY_PREFIX, should_cancel)?;
-    Ok(graph.saturating_add(unified))
-}
-
-fn count_graph_edges_with_cancellation<S: KeyValueStore>(
-    store: &S,
-    should_cancel: &mut impl FnMut() -> bool,
-) -> Result<usize, UnifiedError> {
-    let graph = cancellable_scan_count(store, "graph:edge:", should_cancel)?;
-    let unified = cancellable_scan_count(store, EDGE_PREFIX, should_cancel)?;
-    Ok(graph.saturating_add(unified))
-}
-
-fn count_stored_embeddings_with_cancellation<S: KeyValueStore>(
-    store: &S,
-    should_cancel: &mut impl FnMut() -> bool,
-) -> Result<usize, UnifiedError> {
-    let mut count = 0_usize;
-    for (prefix, field) in [("vector:", "embedding"), (ENTITY_PREFIX, EMBEDDING_FIELD)] {
-        let records = store
-            .scan_prefix_with_cancellation(prefix, should_cancel)?
-            .ok_or(UnifiedError::ExecutionInterrupted)?;
-        for (_, data) in records {
-            check_cancellation(should_cancel)?;
-            if data.get(field).is_some() {
-                count = count.saturating_add(1);
-            }
-        }
-    }
-    Ok(count)
 }
 
 /// Errors raised by authoritative entity operations.
@@ -1969,10 +1969,168 @@ impl std::fmt::Display for UnifiedResource {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use moirai_tensor_store::MemoryStore;
+mod invariant_tests {
     use std::cell::Cell;
+
+    use super::*;
+
+    #[test]
+    fn cancellation_interrupts_entity_materialization() {
+        let engine = UnifiedEngine::new(MemoryStore::new());
+        for name in ["one", "two", "three"] {
+            engine
+                .create(
+                    EntityKey::new(format!("item:{name}")).expect("key"),
+                    "item",
+                    Properties::new(),
+                    None,
+                    None,
+                )
+                .expect("entity");
+        }
+        let checks = Cell::new(0_usize);
+
+        let error = engine
+            .entities_with_cancellation(|| {
+                let next = checks.get() + 1;
+                checks.set(next);
+                next >= 3
+            })
+            .expect_err("materialization must be interrupted");
+
+        assert!(matches!(error, UnifiedError::ExecutionInterrupted));
+        assert!(checks.get() >= 3);
+    }
+    use moirai_tensor_store::MemoryStore;
+
+    #[test]
+    fn invariant_code_catalog_has_stable_inventory_and_labels() {
+        assert_eq!(
+            UnifiedInvariantCode::ALL,
+            [
+                UnifiedInvariantCode::EntityIdentifier,
+                UnifiedInvariantCode::EntityRecord,
+                UnifiedInvariantCode::EdgeIdentifier,
+                UnifiedInvariantCode::EdgeRecord,
+                UnifiedInvariantCode::ReservedField,
+                UnifiedInvariantCode::MissingEndpoint,
+                UnifiedInvariantCode::AdjacencyOrdering,
+                UnifiedInvariantCode::AdjacencyContents,
+                UnifiedInvariantCode::IdentifierAllocator,
+                UnifiedInvariantCode::UnexpectedRecord,
+                UnifiedInvariantCode::ResourceLimit,
+            ]
+        );
+        assert_eq!(
+            UnifiedInvariantCode::ALL.map(UnifiedInvariantCode::machine_label),
+            [
+                "entity_identifier",
+                "entity_record",
+                "edge_identifier",
+                "edge_record",
+                "reserved_field",
+                "missing_endpoint",
+                "adjacency_ordering",
+                "adjacency_contents",
+                "identifier_allocator",
+                "unexpected_record",
+                "resource_limit",
+            ]
+        );
+    }
+
+    #[test]
+    fn unified_resource_capacity_boundaries_are_exact() {
+        for (current, maximum, resource) in [
+            (
+                MAX_GRAPH_ENTITIES - 1,
+                MAX_GRAPH_ENTITIES,
+                UnifiedResource::GraphEntities,
+            ),
+            (
+                MAX_GRAPH_EDGES - 1,
+                MAX_GRAPH_EDGES,
+                UnifiedResource::GraphEdges,
+            ),
+            (
+                MAX_STORED_EMBEDDINGS - 1,
+                MAX_STORED_EMBEDDINGS,
+                UnifiedResource::Embeddings,
+            ),
+        ] {
+            assert!(ensure_resource_capacity(current, maximum, resource).is_ok());
+            assert!(matches!(
+                ensure_resource_capacity(maximum, maximum, resource),
+                Err(UnifiedError::ResourceLimitExceeded {
+                    resource: actual_resource,
+                    maximum: actual_maximum,
+                }) if actual_resource == resource && actual_maximum == maximum
+            ));
+        }
+    }
+
+    #[test]
+    fn embedding_dimension_limit_is_atomic_and_applies_to_recovered_records() {
+        let store = MemoryStore::new();
+        let engine = UnifiedEngine::new(store.clone());
+        let boundary_key = key("item:boundary");
+        let boundary = Embedding::Dense(
+            moirai_core_types::DenseVector::new(vec![0.0; MAX_VECTOR_DIMENSION])
+                .expect("boundary vector"),
+        );
+        engine
+            .create(
+                boundary_key,
+                "item",
+                Properties::new(),
+                Some(boundary),
+                None,
+            )
+            .expect("boundary embedding");
+
+        let oversized_key = key("item:oversized");
+        let oversized = Embedding::Dense(
+            moirai_core_types::DenseVector::new(vec![0.0; MAX_VECTOR_DIMENSION + 1])
+                .expect("oversized vector"),
+        );
+        assert!(matches!(
+            engine.create(
+                oversized_key.clone(),
+                "item",
+                Properties::new(),
+                Some(oversized.clone()),
+                None,
+            ),
+            Err(UnifiedError::DimensionTooLarge {
+                maximum: MAX_VECTOR_DIMENSION,
+                actual,
+            }) if actual == MAX_VECTOR_DIMENSION + 1
+        ));
+        assert_eq!(engine.entity(&oversized_key).expect("read entity"), None);
+
+        let injected = Entity {
+            key: oversized_key.clone(),
+            label: "item".to_owned(),
+            properties: Properties::new(),
+            embedding: Some(oversized),
+            table: None,
+            outgoing: Vec::new(),
+            incoming: Vec::new(),
+        };
+        store
+            .put(
+                entity_storage_key(&oversized_key),
+                encode_entity(&injected).expect("encode injected entity"),
+            )
+            .expect("inject entity");
+        assert!(matches!(
+            engine.entity(&oversized_key),
+            Err(UnifiedError::DimensionTooLarge {
+                maximum: MAX_VECTOR_DIMENSION,
+                actual,
+            }) if actual == MAX_VECTOR_DIMENSION + 1
+        ));
+    }
 
     fn key(value: &str) -> EntityKey {
         EntityKey::new(value).expect("valid entity key")
@@ -2029,6 +2187,162 @@ mod tests {
     }
 
     #[test]
+    fn audit_codes_noncanonical_entity_storage_key() {
+        let (store, engine, left, _, _) = populated_state();
+        let record = store
+            .get(&entity_storage_key(&left))
+            .expect("read entity")
+            .expect("stored entity");
+        store
+            .put(format!("{ENTITY_PREFIX}00"), record)
+            .expect("inject entity key mismatch");
+        assert!(
+            codes(&engine.audit_invariants().expect("audit"))
+                .contains(&UnifiedInvariantCode::EntityIdentifier)
+        );
+    }
+
+    #[test]
+    fn audit_codes_malformed_entity_record() {
+        let store = MemoryStore::new();
+        let engine = UnifiedEngine::new(store.clone());
+        store
+            .put(format!("{ENTITY_PREFIX}00"), TensorData::new())
+            .expect("inject malformed entity");
+        assert!(
+            codes(&engine.audit_invariants().expect("audit"))
+                .contains(&UnifiedInvariantCode::EntityRecord)
+        );
+    }
+
+    #[test]
+    fn audit_codes_noncanonical_edge_storage_key() {
+        let (store, engine, _, _, edge) = populated_state();
+        let record = store
+            .get(&edge_storage_key(edge.id()))
+            .expect("read edge")
+            .expect("stored edge");
+        store
+            .put(format!("{EDGE_PREFIX}{:020}", 99), record)
+            .expect("inject edge key mismatch");
+        assert!(
+            codes(&engine.audit_invariants().expect("audit"))
+                .contains(&UnifiedInvariantCode::EdgeIdentifier)
+        );
+    }
+
+    #[test]
+    fn audit_codes_malformed_edge_record() {
+        let store = MemoryStore::new();
+        let engine = UnifiedEngine::new(store.clone());
+        store
+            .put(format!("{EDGE_PREFIX}{:020}", 0), TensorData::new())
+            .expect("inject malformed edge");
+        assert!(
+            codes(&engine.audit_invariants().expect("audit"))
+                .contains(&UnifiedInvariantCode::EdgeRecord)
+        );
+    }
+
+    #[test]
+    fn audit_codes_unknown_reserved_entity_field() {
+        let (store, engine, left, _, _) = populated_state();
+        let storage_key = entity_storage_key(&left);
+        let mut record = store
+            .get(&storage_key)
+            .expect("read entity")
+            .expect("stored entity");
+        record
+            .insert("_future", TensorValue::Pointer("value".to_owned()))
+            .expect("insert reserved field");
+        store.put(storage_key, record).expect("inject field");
+        assert!(
+            codes(&engine.audit_invariants().expect("audit"))
+                .contains(&UnifiedInvariantCode::ReservedField)
+        );
+    }
+
+    #[test]
+    fn audit_codes_missing_edge_endpoint() {
+        let (store, engine, _, right, _) = populated_state();
+        store
+            .delete(&entity_storage_key(&right))
+            .expect("remove endpoint");
+        assert!(
+            codes(&engine.audit_invariants().expect("audit"))
+                .contains(&UnifiedInvariantCode::MissingEndpoint)
+        );
+    }
+
+    #[test]
+    fn audit_codes_unsorted_adjacency() {
+        let (store, engine, left, _, edge) = populated_state();
+        let storage_key = entity_storage_key(&left);
+        let mut record = store
+            .get(&storage_key)
+            .expect("read entity")
+            .expect("stored entity");
+        let edge_key = edge_storage_key(edge.id());
+        record
+            .insert(
+                OUT_FIELD,
+                TensorValue::Pointers(vec![edge_key.clone(), edge_key]),
+            )
+            .expect("replace adjacency");
+        store.put(storage_key, record).expect("inject adjacency");
+        assert!(
+            codes(&engine.audit_invariants().expect("audit"))
+                .contains(&UnifiedInvariantCode::AdjacencyOrdering)
+        );
+    }
+
+    #[test]
+    fn audit_codes_incomplete_adjacency() {
+        let (store, engine, left, _, _) = populated_state();
+        let storage_key = entity_storage_key(&left);
+        let mut record = store
+            .get(&storage_key)
+            .expect("read entity")
+            .expect("stored entity");
+        record
+            .insert(OUT_FIELD, TensorValue::Pointers(Vec::new()))
+            .expect("replace adjacency");
+        store.put(storage_key, record).expect("inject adjacency");
+        assert!(
+            codes(&engine.audit_invariants().expect("audit"))
+                .contains(&UnifiedInvariantCode::AdjacencyContents)
+        );
+    }
+
+    #[test]
+    fn audit_codes_allocator_regression() {
+        let (store, engine, _, _, _) = populated_state();
+        store
+            .put(
+                METADATA_KEY.to_owned(),
+                encode_metadata(Metadata::default()).expect("metadata"),
+            )
+            .expect("regress allocator");
+        assert!(
+            codes(&engine.audit_invariants().expect("audit"))
+                .contains(&UnifiedInvariantCode::IdentifierAllocator)
+        );
+    }
+
+    #[test]
+    fn audit_codes_unknown_unified_record() {
+        let store = MemoryStore::new();
+        let engine = UnifiedEngine::new(store.clone());
+        store
+            .put("unified/mystery".to_owned(), TensorData::new())
+            .expect("inject unknown record");
+        assert!(
+            codes(&engine.audit_invariants().expect("audit"))
+                .contains(&UnifiedInvariantCode::UnexpectedRecord)
+        );
+    }
+
+    #[test]
     fn audit_collects_independent_violations_in_one_run() {
         let store = MemoryStore::new();
         let engine = UnifiedEngine::new(store.clone());
@@ -2041,33 +2355,5 @@ mod tests {
         let found = codes(&engine.audit_invariants().expect("audit"));
         assert!(found.contains(&UnifiedInvariantCode::EntityRecord));
         assert!(found.contains(&UnifiedInvariantCode::UnexpectedRecord));
-    }
-
-    #[test]
-    fn cancellation_interrupts_entity_materialization() {
-        let engine = UnifiedEngine::new(MemoryStore::new());
-        for name in ["one", "two", "three"] {
-            engine
-                .create(
-                    EntityKey::new(format!("item:{name}")).expect("key"),
-                    "item",
-                    Properties::new(),
-                    None,
-                    None,
-                )
-                .expect("entity");
-        }
-        let checks = Cell::new(0_usize);
-
-        let error = engine
-            .entities_with_cancellation(|| {
-                let next = checks.get() + 1;
-                checks.set(next);
-                next >= 3
-            })
-            .expect_err("materialization must be interrupted");
-
-        assert!(matches!(error, UnifiedError::ExecutionInterrupted));
-        assert!(checks.get() >= 3);
     }
 }
