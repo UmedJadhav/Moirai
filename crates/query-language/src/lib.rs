@@ -33,6 +33,132 @@ impl Span {
     }
 }
 
+/// One lexical token and its source range.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Token {
+    /// Token category and decoded value.
+    pub kind: TokenKind,
+    /// Source byte range.
+    pub span: Span,
+}
+
+/// Lexical categories recognized by the language.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TokenKind {
+    /// A non-keyword name.
+    Identifier(String),
+    /// An integer literal.
+    Integer(i64),
+    /// A finite floating-point literal.
+    Float(f64),
+    /// A quoted UTF-8 string.
+    String(String),
+    /// `CREATE`.
+    Create,
+    /// `TABLE`.
+    Table,
+    /// `INSERT`.
+    Insert,
+    /// `INTO`.
+    Into,
+    /// `VALUES`.
+    Values,
+    /// `SELECT`.
+    Select,
+    /// `FROM`.
+    From,
+    /// `WHERE`.
+    Where,
+    /// `NODE`.
+    Node,
+    /// `EDGE`.
+    Edge,
+    /// `LABEL`.
+    Label,
+    /// `NEIGHBORS`.
+    Neighbors,
+    /// `EMBED`.
+    Embed,
+    /// `STORE`.
+    Store,
+    /// `SIMILAR`.
+    Similar,
+    /// `TOP`.
+    Top,
+    /// `FIND`.
+    Find,
+    /// `SPATIAL`.
+    Spatial,
+    /// `INTERSECTS`.
+    Intersects,
+    /// `USING`.
+    Using,
+    /// `BOUNDS`.
+    Bounds,
+    /// `TO`.
+    To,
+    /// `CONNECTED`.
+    Connected,
+    /// `LIMIT`.
+    Limit,
+    /// `EXPLAIN`.
+    Explain,
+    /// `SET`.
+    Set,
+    /// `DIRECTED`.
+    Directed,
+    /// `UNDIRECTED`.
+    Undirected,
+    /// `AND`.
+    And,
+    /// `OR`.
+    Or,
+    /// `NOT`.
+    Not,
+    /// `TRUE`.
+    True,
+    /// `FALSE`.
+    False,
+    /// `NULL`.
+    Null,
+    /// `INTEGER` type.
+    IntegerType,
+    /// `FLOAT` type.
+    FloatType,
+    /// `STRING` type.
+    StringType,
+    /// `BOOL` type.
+    BoolType,
+    /// `BYTES` type.
+    BytesType,
+    /// `(`.
+    LeftParen,
+    /// `)`.
+    RightParen,
+    /// `[`.
+    LeftBracket,
+    /// `]`.
+    RightBracket,
+    /// `,`.
+    Comma,
+    /// `*`.
+    Star,
+    /// `=`.
+    Equal,
+    /// `<`.
+    Less,
+    /// `<=`.
+    LessEqual,
+    /// `>`.
+    Greater,
+    /// `>=`.
+    GreaterEqual,
+    /// `-`.
+    Minus,
+    /// End of input.
+    Eof,
+}
+
 /// A literal and its exact source range.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Literal {
