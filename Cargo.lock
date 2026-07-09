@@ -364,6 +364,7 @@ dependencies = [
 name = "moirai-unified-engine"
 version = "0.1.0"
 dependencies = [
+ "criterion",
  "moirai-core-types",
  "moirai-tensor-store",
  "moirai-vector-engine",
