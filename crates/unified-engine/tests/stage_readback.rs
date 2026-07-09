@@ -4,8 +4,50 @@ use moirai_core_types::{DenseVector, ScalarValue, TensorData, TensorValue};
 use moirai_tensor_store::{KeyValueStore, MemoryStore};
 use moirai_unified_engine::{
     EntityKey, Properties, UnifiedEngine, UnifiedError, UnifiedInvariantCode,
+    UnifiedInvariantViolation,
 };
 use moirai_vector_engine::{Embedding, MAX_VECTOR_DIMENSION};
+
+#[test]
+fn audit_preserves_corrupt_state_and_first_violation_matches_strict_check() {
+    let store = MemoryStore::new();
+    let engine = UnifiedEngine::new(store.clone());
+    store
+        .put("unified/entity/00".into(), TensorData::new())
+        .expect("malformed record");
+    store
+        .put("unified/mystery".into(), TensorData::new())
+        .expect("unowned record");
+    let before = store.scan_prefix("").expect("before");
+    let report = engine.audit_invariants().expect("audit");
+    assert_eq!(report.entities(), 1);
+    assert_eq!(report.edges(), 0);
+    assert!(!report.is_valid());
+    assert_eq!(
+        report
+            .violations()
+            .iter()
+            .map(UnifiedInvariantViolation::code)
+            .collect::<Vec<_>>(),
+        [
+            UnifiedInvariantCode::AdjacencyOrdering,
+            UnifiedInvariantCode::AdjacencyOrdering,
+            UnifiedInvariantCode::EntityRecord,
+            UnifiedInvariantCode::UnexpectedRecord,
+        ]
+    );
+    assert!(matches!(
+        engine.check_invariants(),
+        Err(UnifiedError::InvariantViolation(first)) if first == report.violations()[0]
+    ));
+    assert_eq!(
+        UnifiedEngine::new(store.clone())
+            .audit_invariants()
+            .expect("new reader"),
+        report
+    );
+    assert_eq!(store.scan_prefix("").expect("after"), before);
+}
 
 #[test]
 fn embedding_replacement_and_removal_preserve_other_views() {

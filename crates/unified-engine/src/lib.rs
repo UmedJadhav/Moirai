@@ -1,6 +1,9 @@
 //! Authoritative entities exposed through structured, graph, and vector views.
 
-use std::{cmp::Ordering, collections::BTreeMap};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use moirai_core_types::{
     FiniteF64, ScalarValue, TensorData, TensorValue, VectorRef, cosine_similarity,
@@ -411,6 +414,54 @@ impl UnifiedInvariantViolation {
     #[must_use]
     pub fn message(&self) -> &str {
         &self.message
+    }
+}
+
+/// Deterministic results from a complete unified invariant audit.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnifiedInvariantReport {
+    entities: usize,
+    edges: usize,
+    embeddings: usize,
+    table_memberships: usize,
+    violations: Vec<UnifiedInvariantViolation>,
+}
+
+impl UnifiedInvariantReport {
+    /// Returns the number of checked entity records.
+    #[must_use]
+    pub const fn entities(&self) -> usize {
+        self.entities
+    }
+
+    /// Returns the number of checked edge records.
+    #[must_use]
+    pub const fn edges(&self) -> usize {
+        self.edges
+    }
+
+    /// Returns the number of valid entity embeddings encountered.
+    #[must_use]
+    pub const fn embeddings(&self) -> usize {
+        self.embeddings
+    }
+
+    /// Returns the number of valid relational memberships encountered.
+    #[must_use]
+    pub const fn table_memberships(&self) -> usize {
+        self.table_memberships
+    }
+
+    /// Returns violations in deterministic storage-key and invariant order.
+    #[must_use]
+    pub fn violations(&self) -> &[UnifiedInvariantViolation] {
+        &self.violations
+    }
+
+    /// Reports whether the audited unified state satisfies every checked invariant.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.violations.is_empty()
     }
 }
 
@@ -1131,6 +1182,272 @@ impl<S: KeyValueStore> UnifiedEngine<S> {
         })
     }
 
+    /// Audits every unified record, endpoint, adjacency list, and allocator.
+    ///
+    /// Independent record failures do not stop the audit. Violations are returned
+    /// in a deterministic order. Callers must prevent concurrent writes or provide
+    /// a store backed by one stable snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error only when storage cannot be inspected.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one ordered routine makes audit continuation and violation ordering explicit"
+    )]
+    pub fn audit_invariants(&self) -> Result<UnifiedInvariantReport, UnifiedError> {
+        let entity_records = self.store.scan_prefix(ENTITY_PREFIX)?;
+        let edge_records = self.store.scan_prefix(EDGE_PREFIX)?;
+        let mut report = UnifiedInvariantReport {
+            entities: entity_records.len(),
+            edges: edge_records.len(),
+            ..UnifiedInvariantReport::default()
+        };
+        let graph_entities = count_graph_entities(&self.store)?;
+        if graph_entities > MAX_GRAPH_ENTITIES {
+            report.violations.push(UnifiedInvariantViolation::new(
+                UnifiedInvariantCode::ResourceLimit,
+                "entities",
+                format!(
+                    "stored graph entity count {graph_entities} exceeds maximum {MAX_GRAPH_ENTITIES}"
+                ),
+            ));
+        }
+        let graph_edges = count_graph_edges(&self.store)?;
+        if graph_edges > MAX_GRAPH_EDGES {
+            report.violations.push(UnifiedInvariantViolation::new(
+                UnifiedInvariantCode::ResourceLimit,
+                "edges",
+                format!("stored graph edge count {graph_edges} exceeds maximum {MAX_GRAPH_EDGES}"),
+            ));
+        }
+        let stored_embeddings = count_stored_embeddings(&self.store)?;
+        if stored_embeddings > MAX_STORED_EMBEDDINGS {
+            report.violations.push(UnifiedInvariantViolation::new(
+                UnifiedInvariantCode::ResourceLimit,
+                "embeddings",
+                format!(
+                    "stored embedding count {stored_embeddings} exceeds maximum {MAX_STORED_EMBEDDINGS}"
+                ),
+            ));
+        }
+        let mut owned_keys = BTreeSet::<String>::new();
+        let mut entities = BTreeMap::<EntityKey, Entity>::new();
+
+        for (storage_key, data) in entity_records {
+            owned_keys.insert(storage_key.clone());
+            for (name, _) in data.iter() {
+                if name.starts_with('_') && !is_known_entity_field(name) {
+                    report.violations.push(UnifiedInvariantViolation::new(
+                        UnifiedInvariantCode::ReservedField,
+                        format!("{storage_key}:{name}"),
+                        "entity contains an unknown reserved field",
+                    ));
+                }
+            }
+            let outgoing_is_ordered = adjacency_is_sorted_unique(data.get(OUT_FIELD));
+            let incoming_is_ordered = adjacency_is_sorted_unique(data.get(IN_FIELD));
+            if !outgoing_is_ordered {
+                report.violations.push(UnifiedInvariantViolation::new(
+                    UnifiedInvariantCode::AdjacencyOrdering,
+                    format!("{storage_key}:{OUT_FIELD}"),
+                    "outgoing adjacency must be sorted and unique",
+                ));
+            }
+            if !incoming_is_ordered {
+                report.violations.push(UnifiedInvariantViolation::new(
+                    UnifiedInvariantCode::AdjacencyOrdering,
+                    format!("{storage_key}:{IN_FIELD}"),
+                    "incoming adjacency must be sorted and unique",
+                ));
+            }
+            match decode_entity_record(&data, false) {
+                Ok(entity) => {
+                    if entity_storage_key(&entity.key) != storage_key {
+                        report.violations.push(UnifiedInvariantViolation::new(
+                            UnifiedInvariantCode::EntityIdentifier,
+                            &storage_key,
+                            "entity storage key does not match its embedded canonical key",
+                        ));
+                    }
+                    if let Err(error) = validate_label(&entity.label)
+                        .and_then(|()| validate_properties(&entity.properties))
+                    {
+                        report.violations.push(UnifiedInvariantViolation::new(
+                            UnifiedInvariantCode::EntityRecord,
+                            &storage_key,
+                            error.to_string(),
+                        ));
+                    }
+                    if entity.table.as_deref().is_some_and(str::is_empty) {
+                        report.violations.push(UnifiedInvariantViolation::new(
+                            UnifiedInvariantCode::EntityRecord,
+                            &storage_key,
+                            "table membership must not be empty",
+                        ));
+                    }
+                    if let Some(embedding) = &entity.embedding {
+                        if let Err(error) = validate_embedding_dimension(embedding) {
+                            report.violations.push(UnifiedInvariantViolation::new(
+                                UnifiedInvariantCode::EntityRecord,
+                                &storage_key,
+                                error.to_string(),
+                            ));
+                        }
+                    }
+                    report.embeddings = report
+                        .embeddings
+                        .saturating_add(usize::from(entity.embedding.is_some()));
+                    report.table_memberships = report
+                        .table_memberships
+                        .saturating_add(usize::from(entity.table.is_some()));
+                    entities.insert(entity.key.clone(), entity);
+                }
+                Err(error) => report.violations.push(UnifiedInvariantViolation::new(
+                    UnifiedInvariantCode::EntityRecord,
+                    &storage_key,
+                    error.to_string(),
+                )),
+            }
+        }
+
+        let mut edges = BTreeMap::<String, UnifiedEdge>::new();
+        let mut maximum_edge_id = None::<u64>;
+        for (storage_key, data) in edge_records {
+            owned_keys.insert(storage_key.clone());
+            match decode_edge(&data) {
+                Ok(edge) => {
+                    if edge_storage_key(edge.id) != storage_key {
+                        report.violations.push(UnifiedInvariantViolation::new(
+                            UnifiedInvariantCode::EdgeIdentifier,
+                            &storage_key,
+                            "edge storage key does not match its embedded identifier",
+                        ));
+                    }
+                    let endpoints_are_valid = EntityKey::new(edge.from.0.clone()).is_ok()
+                        && EntityKey::new(edge.to.0.clone()).is_ok();
+                    if validate_label(&edge.label).is_err() || !endpoints_are_valid {
+                        report.violations.push(UnifiedInvariantViolation::new(
+                            UnifiedInvariantCode::EdgeRecord,
+                            &storage_key,
+                            "edge contains an invalid label or endpoint key",
+                        ));
+                    }
+                    maximum_edge_id =
+                        Some(maximum_edge_id.map_or(edge.id.0, |value| value.max(edge.id.0)));
+                    edges.insert(storage_key, edge);
+                }
+                Err(error) => report.violations.push(UnifiedInvariantViolation::new(
+                    UnifiedInvariantCode::EdgeRecord,
+                    &storage_key,
+                    error.to_string(),
+                )),
+            }
+        }
+
+        let mut expected = entities
+            .keys()
+            .map(|key| (key.clone(), (Vec::<String>::new(), Vec::<String>::new())))
+            .collect::<BTreeMap<_, _>>();
+        for (storage_key, edge) in &edges {
+            let source_exists = entities.contains_key(&edge.from);
+            let target_exists = entities.contains_key(&edge.to);
+            if !source_exists || !target_exists {
+                report.violations.push(UnifiedInvariantViolation::new(
+                    UnifiedInvariantCode::MissingEndpoint,
+                    storage_key,
+                    "edge has a missing endpoint",
+                ));
+            }
+            if let Some((outgoing, incoming)) = expected.get_mut(&edge.from) {
+                insert_sorted_unique(outgoing, storage_key.clone());
+                if !edge.directed {
+                    insert_sorted_unique(incoming, storage_key.clone());
+                }
+            }
+            if let Some((outgoing, incoming)) = expected.get_mut(&edge.to) {
+                insert_sorted_unique(incoming, storage_key.clone());
+                if !edge.directed {
+                    insert_sorted_unique(outgoing, storage_key.clone());
+                }
+            }
+        }
+        for (key, entity) in &entities {
+            let Some((required_outgoing, required_incoming)) = expected.get(key) else {
+                continue;
+            };
+            let identifier = entity_storage_key(key);
+            if entity.outgoing != *required_outgoing {
+                report.violations.push(UnifiedInvariantViolation::new(
+                    UnifiedInvariantCode::AdjacencyContents,
+                    format!("{identifier}:{OUT_FIELD}"),
+                    "outgoing adjacency does not match authoritative edges",
+                ));
+            }
+            if entity.incoming != *required_incoming {
+                report.violations.push(UnifiedInvariantViolation::new(
+                    UnifiedInvariantCode::AdjacencyContents,
+                    format!("{identifier}:{IN_FIELD}"),
+                    "incoming adjacency does not match authoritative edges",
+                ));
+            }
+        }
+
+        let metadata = match self.store.get(METADATA_KEY)? {
+            Some(data) => {
+                owned_keys.insert(METADATA_KEY.to_owned());
+                match decode_metadata(&data) {
+                    Ok(metadata) => Some(metadata),
+                    Err(error) => {
+                        report.violations.push(UnifiedInvariantViolation::new(
+                            UnifiedInvariantCode::IdentifierAllocator,
+                            METADATA_KEY,
+                            error.to_string(),
+                        ));
+                        None
+                    }
+                }
+            }
+            None => Some(Metadata::default()),
+        };
+        if let Some(metadata) = metadata {
+            if maximum_edge_id.is_some_and(|maximum| metadata.next_edge_id <= maximum) {
+                report.violations.push(UnifiedInvariantViolation::new(
+                    UnifiedInvariantCode::IdentifierAllocator,
+                    METADATA_KEY,
+                    "next edge identifier does not exceed every stored edge identifier",
+                ));
+            }
+        }
+
+        for (storage_key, _) in self.store.scan_prefix("unified/")? {
+            if !owned_keys.contains(&storage_key) {
+                report.violations.push(UnifiedInvariantViolation::new(
+                    UnifiedInvariantCode::UnexpectedRecord,
+                    storage_key,
+                    "record is not owned by a known unified structure",
+                ));
+            }
+        }
+        Ok(report)
+    }
+
+    /// Verifies endpoint, adjacency, and ordering invariants for every record.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UnifiedError::InvariantViolation`] for the first deterministic
+    /// violation, or a storage error if state cannot be inspected. Use
+    /// [`Self::audit_invariants`] to collect every safe-to-continue violation.
+    pub fn check_invariants(&self) -> Result<(), UnifiedError> {
+        let report = self.audit_invariants()?;
+        if let Some(violation) = report.violations.first() {
+            Err(UnifiedError::InvariantViolation(violation.clone()))
+        } else {
+            Ok(())
+        }
+    }
+
     fn edge_from_storage_key(&self, key: &str) -> Result<UnifiedEdge, UnifiedError> {
         self.store
             .get(key)?
@@ -1205,6 +1522,53 @@ fn ensure_resource_capacity(
     } else {
         Ok(())
     }
+}
+
+fn count_graph_entities<S: KeyValueStore>(store: &S) -> Result<usize, StoreError> {
+    let graph = store.scan_prefix("graph:node:")?.len();
+    let unified = store.scan_prefix(ENTITY_PREFIX)?.len();
+    Ok(graph.saturating_add(unified))
+}
+
+fn count_graph_edges<S: KeyValueStore>(store: &S) -> Result<usize, StoreError> {
+    let graph = store.scan_prefix("graph:edge:")?.len();
+    let unified = store.scan_prefix(EDGE_PREFIX)?.len();
+    Ok(graph.saturating_add(unified))
+}
+
+fn count_stored_embeddings<S: KeyValueStore>(store: &S) -> Result<usize, StoreError> {
+    let vector = store
+        .scan_prefix("vector:")?
+        .into_iter()
+        .filter(|(_, data)| data.get("embedding").is_some())
+        .count();
+    let unified = store
+        .scan_prefix(ENTITY_PREFIX)?
+        .into_iter()
+        .filter(|(_, data)| data.get(EMBEDDING_FIELD).is_some())
+        .count();
+    Ok(vector.saturating_add(unified))
+}
+
+fn is_known_entity_field(name: &str) -> bool {
+    matches!(
+        name,
+        KEY_FIELD
+            | LABEL_FIELD
+            | PROPERTIES_FIELD
+            | EMBEDDING_FIELD
+            | OUT_FIELD
+            | IN_FIELD
+            | TABLE_FIELD
+    )
+}
+
+fn adjacency_is_sorted_unique(value: Option<&TensorValue>) -> bool {
+    matches!(
+        value,
+        Some(TensorValue::Pointers(values))
+            if !values.windows(2).any(|window| window[0] >= window[1])
+    )
 }
 
 fn entity_storage_key(key: &EntityKey) -> String {
@@ -1609,6 +1973,75 @@ mod tests {
     use super::*;
     use moirai_tensor_store::MemoryStore;
     use std::cell::Cell;
+
+    fn key(value: &str) -> EntityKey {
+        EntityKey::new(value).expect("valid entity key")
+    }
+
+    fn codes(report: &UnifiedInvariantReport) -> Vec<UnifiedInvariantCode> {
+        report
+            .violations()
+            .iter()
+            .map(UnifiedInvariantViolation::code)
+            .collect()
+    }
+
+    fn populated_state() -> (
+        MemoryStore,
+        UnifiedEngine<MemoryStore>,
+        EntityKey,
+        EntityKey,
+        UnifiedEdge,
+    ) {
+        let store = MemoryStore::new();
+        let engine = UnifiedEngine::new(store.clone());
+        let left = key("person:left");
+        let right = key("person:right");
+        engine
+            .create(
+                left.clone(),
+                "person",
+                Properties::new(),
+                None,
+                Some("people".to_owned()),
+            )
+            .expect("create left entity");
+        engine
+            .create(right.clone(), "person", Properties::new(), None, None)
+            .expect("create right entity");
+        let edge = engine
+            .connect(&left, &right, "knows", true)
+            .expect("connect entities");
+        (store, engine, left, right, edge)
+    }
+
+    #[test]
+    fn valid_audit_reports_repeatable_counts() {
+        let (_, engine, _, _, _) = populated_state();
+        let first = engine.audit_invariants().expect("audit state");
+        let second = engine.audit_invariants().expect("repeat audit");
+        assert_eq!(first, second);
+        assert!(first.is_valid());
+        assert_eq!(first.entities(), 2);
+        assert_eq!(first.edges(), 1);
+        assert_eq!(first.embeddings(), 0);
+        assert_eq!(first.table_memberships(), 1);
+    }
+
+    #[test]
+    fn audit_collects_independent_violations_in_one_run() {
+        let store = MemoryStore::new();
+        let engine = UnifiedEngine::new(store.clone());
+        store
+            .put(format!("{ENTITY_PREFIX}00"), TensorData::new())
+            .expect("inject malformed entity");
+        store
+            .put("unified/mystery".to_owned(), TensorData::new())
+            .expect("inject unknown record");
+        let found = codes(&engine.audit_invariants().expect("audit"));
+        assert!(found.contains(&UnifiedInvariantCode::EntityRecord));
+        assert!(found.contains(&UnifiedInvariantCode::UnexpectedRecord));
+    }
 
     #[test]
     fn cancellation_interrupts_entity_materialization() {
