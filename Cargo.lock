@@ -338,6 +338,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "moirai-query-language"
+version = "0.1.0"
+
+[[package]]
 name = "moirai-relational-engine"
 version = "0.1.0"
 dependencies = [

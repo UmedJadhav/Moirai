@@ -1,0 +1,11 @@
+[package]
+name = "moirai-query-language"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Span-aware lexer and parser for the Moirai query language"
+
+[lints]
+workspace = true
