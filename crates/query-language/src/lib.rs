@@ -1,5 +1,7 @@
 //! A span-aware handwritten lexer and parser for Moirai queries.
 
+use thiserror::Error;
+
 /// A zero-based byte position in UTF-8 source text.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BytePos(pub usize);
@@ -243,4 +245,333 @@ pub enum BinaryOp {
     And,
     /// Boolean disjunction.
     Or,
+}
+
+/// Lexes source into tokens, including one final EOF token.
+///
+/// # Errors
+///
+/// Returns a span-aware diagnostic for invalid characters, numbers, or strings.
+pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
+    Lexer::new(source).lex_all()
+}
+
+/// A source diagnostic with stable location information.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("{message} at line {line}, column {column}: expected {expected}")]
+pub struct Diagnostic {
+    source_text: String,
+    span: Span,
+    message: String,
+    expected: String,
+    line: usize,
+    column: usize,
+}
+
+impl Diagnostic {
+    fn new(
+        source: String,
+        span: Span,
+        message: impl Into<String>,
+        expected: impl Into<String>,
+    ) -> Self {
+        let (line, column) = line_column(&source, span.start.0);
+        Self {
+            source_text: source,
+            span,
+            message: message.into(),
+            expected: expected.into(),
+            line,
+            column,
+        }
+    }
+
+    /// Returns the failing byte range.
+    #[must_use]
+    pub const fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the one-based line.
+    #[must_use]
+    pub const fn line(&self) -> usize {
+        self.line
+    }
+
+    /// Returns the one-based Unicode-scalar column.
+    #[must_use]
+    pub const fn column(&self) -> usize {
+        self.column
+    }
+
+    /// Returns the expected syntax description.
+    #[must_use]
+    pub fn expected(&self) -> &str {
+        &self.expected
+    }
+
+    /// Renders the source line and a caret range.
+    #[must_use]
+    pub fn render(&self) -> String {
+        let line_start = self.source_text[..self.span.start.0.min(self.source_text.len())]
+            .rfind('\n')
+            .map_or(0, |index| index + 1);
+        let line_end = self.source_text[self.span.start.0.min(self.source_text.len())..]
+            .find('\n')
+            .map_or(self.source_text.len(), |offset| self.span.start.0 + offset);
+        let line_text = &self.source_text[line_start..line_end];
+        let prefix_width = self.source_text[line_start..self.span.start.0.min(line_end)]
+            .chars()
+            .count();
+        let width = self.source_text
+            [self.span.start.0.min(line_end)..self.span.end.0.min(line_end)]
+            .chars()
+            .count()
+            .max(1);
+        format!(
+            "{}\n{}{} {} (expected {})",
+            line_text,
+            " ".repeat(prefix_width),
+            "^".repeat(width),
+            self.message,
+            self.expected
+        )
+    }
+}
+
+fn line_column(source: &str, position: usize) -> (usize, usize) {
+    let prefix = &source[..position.min(source.len())];
+    let line = prefix.bytes().filter(|byte| *byte == b'\n').count() + 1;
+    let column = prefix
+        .rsplit_once('\n')
+        .map_or(prefix, |(_, tail)| tail)
+        .chars()
+        .count()
+        + 1;
+    (line, column)
+}
+
+struct Lexer<'a> {
+    source: &'a str,
+    offset: usize,
+}
+
+impl<'a> Lexer<'a> {
+    const fn new(source: &'a str) -> Self {
+        Self { source, offset: 0 }
+    }
+
+    fn lex_all(mut self) -> Result<Vec<Token>, Diagnostic> {
+        let mut tokens = Vec::new();
+        while self.offset < self.source.len() {
+            let character = self.current_char().ok_or_else(|| {
+                self.error(
+                    Span::new(self.offset, self.offset),
+                    "unexpected end",
+                    "token",
+                )
+            })?;
+            if character.is_whitespace() {
+                self.offset += character.len_utf8();
+                continue;
+            }
+            let start = self.offset;
+            let kind = if is_identifier_start(character) {
+                self.identifier()
+            } else if character.is_ascii_digit() {
+                self.number(start)?
+            } else {
+                self.offset += character.len_utf8();
+                match character {
+                    '\'' | '"' => self.string(start, character)?,
+                    '(' => TokenKind::LeftParen,
+                    ')' => TokenKind::RightParen,
+                    '[' => TokenKind::LeftBracket,
+                    ']' => TokenKind::RightBracket,
+                    ',' => TokenKind::Comma,
+                    '*' => TokenKind::Star,
+                    '=' => TokenKind::Equal,
+                    '-' => TokenKind::Minus,
+                    '<' if self.consume_char('=') => TokenKind::LessEqual,
+                    '<' => TokenKind::Less,
+                    '>' if self.consume_char('=') => TokenKind::GreaterEqual,
+                    '>' => TokenKind::Greater,
+                    _ => {
+                        return Err(self.error(
+                            Span::new(start, self.offset),
+                            format!("unexpected character {character:?}"),
+                            "query token",
+                        ));
+                    }
+                }
+            };
+            tokens.push(Token {
+                kind,
+                span: Span::new(start, self.offset),
+            });
+        }
+        tokens.push(Token {
+            kind: TokenKind::Eof,
+            span: Span::new(self.offset, self.offset),
+        });
+        Ok(tokens)
+    }
+
+    fn current_char(&self) -> Option<char> {
+        self.source[self.offset..].chars().next()
+    }
+
+    fn consume_char(&mut self, expected: char) -> bool {
+        if self.current_char() == Some(expected) {
+            self.offset += expected.len_utf8();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn identifier(&mut self) -> TokenKind {
+        let start = self.offset;
+        while let Some(character) = self.current_char() {
+            if !is_identifier_continue(character) {
+                break;
+            }
+            self.offset += character.len_utf8();
+        }
+        let value = &self.source[start..self.offset];
+        keyword(value).unwrap_or_else(|| TokenKind::Identifier(value.to_owned()))
+    }
+
+    fn number(&mut self, start: usize) -> Result<TokenKind, Diagnostic> {
+        while self
+            .current_char()
+            .is_some_and(|value| value.is_ascii_digit())
+        {
+            self.offset += 1;
+        }
+        let is_float = self.current_char() == Some('.')
+            && self.source[self.offset + 1..]
+                .chars()
+                .next()
+                .is_some_and(|value| value.is_ascii_digit());
+        if is_float {
+            self.offset += 1;
+            while self
+                .current_char()
+                .is_some_and(|value| value.is_ascii_digit())
+            {
+                self.offset += 1;
+            }
+        }
+        let text = &self.source[start..self.offset];
+        if is_float {
+            let value = text.parse::<f64>().map_err(|_| {
+                self.error(
+                    Span::new(start, self.offset),
+                    "invalid float",
+                    "finite float",
+                )
+            })?;
+            if !value.is_finite() {
+                return Err(self.error(
+                    Span::new(start, self.offset),
+                    "non-finite float",
+                    "finite float",
+                ));
+            }
+            Ok(TokenKind::Float(value))
+        } else {
+            text.parse::<i64>().map(TokenKind::Integer).map_err(|_| {
+                self.error(
+                    Span::new(start, self.offset),
+                    "integer is out of range",
+                    "signed 64-bit integer",
+                )
+            })
+        }
+    }
+
+    fn string(&mut self, start: usize, quote: char) -> Result<TokenKind, Diagnostic> {
+        let mut value = String::new();
+        while let Some(character) = self.current_char() {
+            self.offset += character.len_utf8();
+            if character == quote {
+                if self.current_char() == Some(quote) {
+                    self.offset += quote.len_utf8();
+                    value.push(quote);
+                } else {
+                    return Ok(TokenKind::String(value));
+                }
+            } else {
+                value.push(character);
+            }
+        }
+        Err(self.error(
+            Span::new(start, self.offset),
+            "unterminated string",
+            format!("closing {quote}"),
+        ))
+    }
+
+    fn error(
+        &self,
+        span: Span,
+        message: impl Into<String>,
+        expected: impl Into<String>,
+    ) -> Diagnostic {
+        Diagnostic::new(self.source.to_owned(), span, message, expected)
+    }
+}
+
+fn is_identifier_start(character: char) -> bool {
+    character == '_' || character.is_alphabetic()
+}
+
+fn is_identifier_continue(character: char) -> bool {
+    is_identifier_start(character) || character.is_ascii_digit()
+}
+
+fn keyword(value: &str) -> Option<TokenKind> {
+    Some(match value.to_ascii_uppercase().as_str() {
+        "CREATE" => TokenKind::Create,
+        "TABLE" => TokenKind::Table,
+        "INSERT" => TokenKind::Insert,
+        "INTO" => TokenKind::Into,
+        "VALUES" => TokenKind::Values,
+        "SELECT" => TokenKind::Select,
+        "FROM" => TokenKind::From,
+        "WHERE" => TokenKind::Where,
+        "NODE" => TokenKind::Node,
+        "EDGE" => TokenKind::Edge,
+        "LABEL" => TokenKind::Label,
+        "NEIGHBORS" => TokenKind::Neighbors,
+        "EMBED" => TokenKind::Embed,
+        "STORE" => TokenKind::Store,
+        "SIMILAR" => TokenKind::Similar,
+        "TOP" => TokenKind::Top,
+        "FIND" => TokenKind::Find,
+        "SPATIAL" => TokenKind::Spatial,
+        "INTERSECTS" => TokenKind::Intersects,
+        "USING" => TokenKind::Using,
+        "BOUNDS" => TokenKind::Bounds,
+        "TO" => TokenKind::To,
+        "CONNECTED" => TokenKind::Connected,
+        "LIMIT" => TokenKind::Limit,
+        "EXPLAIN" => TokenKind::Explain,
+        "SET" => TokenKind::Set,
+        "DIRECTED" => TokenKind::Directed,
+        "UNDIRECTED" => TokenKind::Undirected,
+        "AND" => TokenKind::And,
+        "OR" => TokenKind::Or,
+        "NOT" => TokenKind::Not,
+        "TRUE" => TokenKind::True,
+        "FALSE" => TokenKind::False,
+        "NULL" => TokenKind::Null,
+        "INTEGER" => TokenKind::IntegerType,
+        "FLOAT" => TokenKind::FloatType,
+        "STRING" => TokenKind::StringType,
+        "BOOL" | "BOOLEAN" => TokenKind::BoolType,
+        "BYTES" => TokenKind::BytesType,
+        _ => return None,
+    })
 }
