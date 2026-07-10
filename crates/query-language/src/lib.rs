@@ -344,6 +344,17 @@ pub enum AstColumnType {
     Bytes,
 }
 
+/// A named literal assignment.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Assignment {
+    /// Target name.
+    pub name: String,
+    /// Assigned literal.
+    pub value: Literal,
+    /// Assignment span.
+    pub span: Span,
+}
+
 /// One parsed statement and its complete source range.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Statement {
@@ -378,6 +389,31 @@ pub enum StatementKind {
         table: String,
         /// Optional predicate.
         filter: Option<Expr>,
+    },
+    /// Creates an authoritative entity.
+    NodeCreate {
+        /// Canonical key.
+        key: String,
+        /// Entity label.
+        label: String,
+        /// Structured properties.
+        properties: Vec<Assignment>,
+    },
+    /// Creates an entity edge.
+    EdgeCreate {
+        /// Source key.
+        from: String,
+        /// Destination key.
+        to: String,
+        /// Edge label.
+        label: String,
+        /// Whether traversal is directional.
+        directed: bool,
+    },
+    /// Lists adjacent entities.
+    Neighbors {
+        /// Canonical entity key.
+        key: String,
     },
 }
 
@@ -754,6 +790,91 @@ impl<'a> Parser<'a> {
         Ok(statement)
     }
 
+    fn node_create(&mut self) -> Result<StatementKind, Diagnostic> {
+        self.advance();
+        self.expect(|kind| matches!(kind, TokenKind::Create), "CREATE")?;
+        let key = self.string_value()?;
+        self.expect(|kind| matches!(kind, TokenKind::Label), "LABEL")?;
+        let label = self.name_or_string()?;
+        let properties = if matches!(self.peek().kind, TokenKind::Set) {
+            self.advance();
+            self.assignments()?
+        } else {
+            Vec::new()
+        };
+        Ok(StatementKind::NodeCreate {
+            key,
+            label,
+            properties,
+        })
+    }
+
+    fn edge_create(&mut self) -> Result<StatementKind, Diagnostic> {
+        self.advance();
+        self.expect(|kind| matches!(kind, TokenKind::Create), "CREATE")?;
+        let from = self.string_value()?;
+        self.expect(|kind| matches!(kind, TokenKind::To), "TO")?;
+        let to = self.string_value()?;
+        self.expect(|kind| matches!(kind, TokenKind::Label), "LABEL")?;
+        let label = self.name_or_string()?;
+        let directed = if matches!(self.peek().kind, TokenKind::Undirected) {
+            self.advance();
+            false
+        } else {
+            if matches!(self.peek().kind, TokenKind::Directed) {
+                self.advance();
+            }
+            true
+        };
+        Ok(StatementKind::EdgeCreate {
+            from,
+            to,
+            label,
+            directed,
+        })
+    }
+
+    fn neighbors(&mut self) -> Result<StatementKind, Diagnostic> {
+        self.advance();
+        Ok(StatementKind::Neighbors {
+            key: self.string_value()?,
+        })
+    }
+
+    fn assignments(&mut self) -> Result<Vec<Assignment>, Diagnostic> {
+        let mut values = Vec::new();
+        loop {
+            let start = self.peek().span;
+            let name = self.identifier()?;
+            self.expect(|kind| matches!(kind, TokenKind::Equal), "=")?;
+            let value = self.literal()?;
+            values.push(Assignment {
+                name,
+                value,
+                span: start.join(self.previous().span),
+            });
+            if !matches!(self.peek().kind, TokenKind::Comma) {
+                break;
+            }
+            self.advance();
+        }
+        Ok(values)
+    }
+
+    fn string_value(&mut self) -> Result<String, Diagnostic> {
+        match self.advance().kind.clone() {
+            TokenKind::String(value) => Ok(value),
+            _ => Err(self.error_at_previous("string")),
+        }
+    }
+
+    fn name_or_string(&mut self) -> Result<String, Diagnostic> {
+        match self.advance().kind.clone() {
+            TokenKind::Identifier(value) | TokenKind::String(value) => Ok(value),
+            _ => Err(self.error_at_previous("identifier or string")),
+        }
+    }
+
     fn create_table(&mut self) -> Result<StatementKind, Diagnostic> {
         self.advance();
         self.expect(|kind| matches!(kind, TokenKind::Table), "TABLE")?;
@@ -910,6 +1031,9 @@ impl<'a> Parser<'a> {
             TokenKind::Create => self.create_table()?,
             TokenKind::Insert => self.insert()?,
             TokenKind::Select => self.select()?,
+            TokenKind::Node => self.node_create()?,
+            TokenKind::Edge => self.edge_create()?,
+            TokenKind::Neighbors => self.neighbors()?,
             _ => return Err(self.unexpected("statement keyword")),
         };
         let end = self.previous().span;
