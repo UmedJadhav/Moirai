@@ -429,6 +429,15 @@ pub enum StatementKind {
         /// Result count.
         top: usize,
     },
+    /// Finds authoritative point and bounding-box geometries intersecting a rectangle.
+    SpatialIntersects {
+        /// Point x, point y, minimum x, minimum y, maximum x, and maximum y fields.
+        fields: [String; 6],
+        /// Inclusive minimum x, minimum y, maximum x, and maximum y query bounds.
+        bounds: [f64; 4],
+        /// Maximum result count.
+        limit: usize,
+    },
     /// Executes a structured, vector, and graph query.
     FindNode {
         /// Required label.
@@ -998,6 +1007,62 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn spatial_intersects(&mut self) -> Result<StatementKind, Diagnostic> {
+        self.advance();
+        self.expect(|kind| matches!(kind, TokenKind::Intersects), "INTERSECTS")?;
+        self.expect(|kind| matches!(kind, TokenKind::Using), "USING")?;
+        let fields = self.identifier_array::<6>()?;
+        self.expect(|kind| matches!(kind, TokenKind::Bounds), "BOUNDS")?;
+        self.expect(|kind| matches!(kind, TokenKind::LeftBracket), "[")?;
+        let bounds = self.number_array::<4>()?;
+        self.expect(|kind| matches!(kind, TokenKind::RightBracket), "]")?;
+        self.expect(|kind| matches!(kind, TokenKind::Limit), "LIMIT")?;
+        let limit = self.usize_value()?;
+        Ok(StatementKind::SpatialIntersects {
+            fields,
+            bounds,
+            limit,
+        })
+    }
+
+    fn identifier_array<const N: usize>(&mut self) -> Result<[String; N], Diagnostic> {
+        let mut values = Vec::with_capacity(N);
+        for index in 0..N {
+            values.push(self.identifier()?);
+            if index + 1 < N {
+                self.expect(|kind| matches!(kind, TokenKind::Comma), ",")?;
+            }
+        }
+        values
+            .try_into()
+            .map_err(|_| self.unexpected("fixed identifier list"))
+    }
+
+    fn number_array<const N: usize>(&mut self) -> Result<[f64; N], Diagnostic> {
+        let mut values = Vec::with_capacity(N);
+        for index in 0..N {
+            let negative = if matches!(self.peek().kind, TokenKind::Minus) {
+                self.advance();
+                true
+            } else {
+                false
+            };
+            let value = match self.advance().kind {
+                #[allow(clippy::cast_precision_loss)]
+                TokenKind::Integer(value) => value as f64,
+                TokenKind::Float(value) => value,
+                _ => return Err(self.error_at_previous("finite number")),
+            };
+            values.push(if negative { -value } else { value });
+            if index + 1 < N {
+                self.expect(|kind| matches!(kind, TokenKind::Comma), ",")?;
+            }
+        }
+        values
+            .try_into()
+            .map_err(|_| self.unexpected("fixed numeric list"))
+    }
+
     fn create_table(&mut self) -> Result<StatementKind, Diagnostic> {
         self.advance();
         self.expect(|kind| matches!(kind, TokenKind::Table), "TABLE")?;
@@ -1160,6 +1225,7 @@ impl<'a> Parser<'a> {
             TokenKind::Embed => self.embed_store()?,
             TokenKind::Similar => self.similar()?,
             TokenKind::Find => self.find_node()?,
+            TokenKind::Spatial => self.spatial_intersects()?,
             TokenKind::Explain => {
                 self.advance();
                 StatementKind::Explain(Box::new(self.statement()?))
