@@ -316,6 +316,71 @@ pub enum BinaryOp {
     Or,
 }
 
+/// A schema column declaration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnDef {
+    /// Column name.
+    pub name: String,
+    /// Column data type.
+    pub kind: AstColumnType,
+    /// Whether null is accepted.
+    pub nullable: bool,
+    /// Declaration span.
+    pub span: Span,
+}
+
+/// Schema types understood by the parser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AstColumnType {
+    /// Signed integer.
+    Integer,
+    /// Finite float.
+    Float,
+    /// UTF-8 string.
+    String,
+    /// Boolean.
+    Bool,
+    /// Bytes represented textually.
+    Bytes,
+}
+
+/// One parsed statement and its complete source range.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Statement {
+    /// Statement form.
+    pub kind: StatementKind,
+    /// Complete statement span.
+    pub span: Span,
+}
+
+/// Supported statement forms.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StatementKind {
+    /// Defines a relational table.
+    CreateTable {
+        /// Table name.
+        name: String,
+        /// Ordered columns.
+        columns: Vec<ColumnDef>,
+    },
+    /// Inserts one relational row.
+    Insert {
+        /// Table name.
+        table: String,
+        /// Column names.
+        columns: Vec<String>,
+        /// Literal values.
+        values: Vec<Literal>,
+    },
+    /// Selects relational rows.
+    Select {
+        /// Table name.
+        table: String,
+        /// Optional predicate.
+        filter: Option<Expr>,
+    },
+}
+
 /// Lexes source into tokens, including one final EOF token.
 ///
 /// # Errors
@@ -645,6 +710,16 @@ fn keyword(value: &str) -> Option<TokenKind> {
     })
 }
 
+/// Parses exactly one statement.
+///
+/// # Errors
+///
+/// Returns a span-aware diagnostic for malformed input or trailing tokens.
+pub fn parse(source: &str) -> Result<Statement, Diagnostic> {
+    let tokens = lex(source)?;
+    Parser::new(source, tokens).parse_statement_complete()
+}
+
 /// Parses one standalone expression for this course checkpoint.
 ///
 /// # Errors
@@ -671,6 +746,177 @@ impl<'a> Parser<'a> {
             tokens,
             current: 0,
         }
+    }
+
+    fn parse_statement_complete(mut self) -> Result<Statement, Diagnostic> {
+        let statement = self.statement()?;
+        self.expect(|kind| matches!(kind, TokenKind::Eof), "end of input")?;
+        Ok(statement)
+    }
+
+    fn create_table(&mut self) -> Result<StatementKind, Diagnostic> {
+        self.advance();
+        self.expect(|kind| matches!(kind, TokenKind::Table), "TABLE")?;
+        let name = self.identifier()?;
+        self.expect(|kind| matches!(kind, TokenKind::LeftParen), "(")?;
+        let mut columns = Vec::new();
+        loop {
+            let start = self.peek().span;
+            let column_name = self.identifier()?;
+            let kind = match self.advance().kind {
+                TokenKind::IntegerType => AstColumnType::Integer,
+                TokenKind::FloatType => AstColumnType::Float,
+                TokenKind::StringType => AstColumnType::String,
+                TokenKind::BoolType => AstColumnType::Bool,
+                TokenKind::BytesType => AstColumnType::Bytes,
+                _ => return Err(self.error_at_previous("column type")),
+            };
+            let nullable = if matches!(self.peek().kind, TokenKind::Null) {
+                self.advance();
+                true
+            } else if matches!(self.peek().kind, TokenKind::Not) {
+                self.advance();
+                self.expect(|token| matches!(token, TokenKind::Null), "NULL")?;
+                false
+            } else {
+                false
+            };
+            columns.push(ColumnDef {
+                name: column_name,
+                kind,
+                nullable,
+                span: start.join(self.previous().span),
+            });
+            if !matches!(self.peek().kind, TokenKind::Comma) {
+                break;
+            }
+            self.advance();
+        }
+        self.expect(|kind| matches!(kind, TokenKind::RightParen), ")")?;
+        Ok(StatementKind::CreateTable { name, columns })
+    }
+
+    fn insert(&mut self) -> Result<StatementKind, Diagnostic> {
+        self.advance();
+        self.expect(|kind| matches!(kind, TokenKind::Into), "INTO")?;
+        let table = self.identifier()?;
+        self.expect(|kind| matches!(kind, TokenKind::LeftParen), "(")?;
+        let columns = self.comma_identifiers(&TokenKind::RightParen)?;
+        self.expect(|kind| matches!(kind, TokenKind::Values), "VALUES")?;
+        self.expect(|kind| matches!(kind, TokenKind::LeftParen), "(")?;
+        let values = self.comma_literals(&TokenKind::RightParen)?;
+        Ok(StatementKind::Insert {
+            table,
+            columns,
+            values,
+        })
+    }
+
+    fn select(&mut self) -> Result<StatementKind, Diagnostic> {
+        self.advance();
+        self.expect(|kind| matches!(kind, TokenKind::Star), "*")?;
+        self.expect(|kind| matches!(kind, TokenKind::From), "FROM")?;
+        let table = self.identifier()?;
+        let filter = if matches!(self.peek().kind, TokenKind::Where) {
+            self.advance();
+            Some(self.expression(0)?)
+        } else {
+            None
+        };
+        Ok(StatementKind::Select { table, filter })
+    }
+
+    fn comma_identifiers(&mut self, closing: &TokenKind) -> Result<Vec<String>, Diagnostic> {
+        let mut values = Vec::new();
+        loop {
+            values.push(self.identifier()?);
+            if !matches!(self.peek().kind, TokenKind::Comma) {
+                break;
+            }
+            self.advance();
+        }
+        self.expect(|kind| same_variant(kind, closing), closing.name())?;
+        Ok(values)
+    }
+
+    fn comma_literals(&mut self, closing: &TokenKind) -> Result<Vec<Literal>, Diagnostic> {
+        let mut values = Vec::new();
+        loop {
+            values.push(self.literal()?);
+            if !matches!(self.peek().kind, TokenKind::Comma) {
+                break;
+            }
+            self.advance();
+        }
+        self.expect(|kind| same_variant(kind, closing), closing.name())?;
+        Ok(values)
+    }
+
+    fn literal(&mut self) -> Result<Literal, Diagnostic> {
+        let minus = if matches!(self.peek().kind, TokenKind::Minus) {
+            Some(self.advance().span)
+        } else {
+            None
+        };
+        let negative = minus.is_some();
+        let token = self.advance().clone();
+        let kind = match token.kind {
+            TokenKind::Null if !negative => LiteralKind::Null,
+            TokenKind::True if !negative => LiteralKind::Bool(true),
+            TokenKind::False if !negative => LiteralKind::Bool(false),
+            TokenKind::String(value) if !negative => LiteralKind::String(value),
+            TokenKind::Integer(value) => {
+                if negative {
+                    LiteralKind::Integer(
+                        value
+                            .checked_neg()
+                            .ok_or_else(|| self.error_at_previous("signed 64-bit integer"))?,
+                    )
+                } else {
+                    LiteralKind::Integer(value)
+                }
+            }
+            TokenKind::Float(value) => LiteralKind::Float(if negative { -value } else { value }),
+            _ => return Err(self.error_at_previous("literal")),
+        };
+        Ok(Literal::new(
+            kind,
+            minus.map_or(token.span, |start| start.join(token.span)),
+        ))
+    }
+
+    fn identifier(&mut self) -> Result<String, Diagnostic> {
+        match self.advance().kind.clone() {
+            TokenKind::Identifier(value) => Ok(value),
+            _ => Err(self.error_at_previous("identifier")),
+        }
+    }
+
+    fn previous(&self) -> &Token {
+        &self.tokens[self.current.saturating_sub(1)]
+    }
+
+    fn error_at_previous(&self, expected: &str) -> Diagnostic {
+        self.make_error(
+            self.previous().span,
+            format!("found {}", self.previous().kind.name()),
+            expected,
+        )
+    }
+
+    fn statement(&mut self) -> Result<Statement, Diagnostic> {
+        let start = self.peek().span;
+        let kind = match &self.peek().kind {
+            TokenKind::Create => self.create_table()?,
+            TokenKind::Insert => self.insert()?,
+            TokenKind::Select => self.select()?,
+            _ => return Err(self.unexpected("statement keyword")),
+        };
+        let end = self.previous().span;
+        Ok(Statement {
+            kind,
+            span: start.join(end),
+        })
     }
 
     fn expression(&mut self, minimum_binding_power: u8) -> Result<Expr, Diagnostic> {
@@ -779,6 +1025,10 @@ impl<'a> Parser<'a> {
     ) -> Diagnostic {
         Diagnostic::new(self.source.to_owned(), span, message, expected)
     }
+}
+
+fn same_variant(left: &TokenKind, right: &TokenKind) -> bool {
+    std::mem::discriminant(left) == std::mem::discriminant(right)
 }
 
 fn literal_expr(kind: LiteralKind, span: Span) -> Expr {
