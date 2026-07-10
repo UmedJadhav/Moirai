@@ -429,6 +429,21 @@ pub enum StatementKind {
         /// Result count.
         top: usize,
     },
+    /// Executes a structured, vector, and graph query.
+    FindNode {
+        /// Required label.
+        label: String,
+        /// Structured predicate.
+        filter: Expr,
+        /// Vector reference key.
+        similar_to: String,
+        /// Required adjacent entity key.
+        connected_to: String,
+        /// Result count.
+        limit: usize,
+    },
+    /// Returns a plan without executing the nested statement.
+    Explain(Box<Statement>),
 }
 
 /// Lexes source into tokens, including one final EOF token.
@@ -770,6 +785,26 @@ pub fn parse(source: &str) -> Result<Statement, Diagnostic> {
     Parser::new(source, tokens).parse_statement_complete()
 }
 
+/// Parses UTF-8 bytes without panicking on arbitrary input.
+///
+/// # Errors
+///
+/// Returns a diagnostic for invalid UTF-8 or invalid query syntax.
+pub fn parse_bytes(source: &[u8]) -> Result<Statement, Diagnostic> {
+    match std::str::from_utf8(source) {
+        Ok(source) => parse(source),
+        Err(error) => {
+            let start = error.valid_up_to();
+            Err(Diagnostic::new(
+                String::from_utf8_lossy(source).into_owned(),
+                Span::new(start, start.saturating_add(1).min(source.len())),
+                "invalid UTF-8",
+                "valid UTF-8 query text",
+            ))
+        }
+    }
+}
+
 /// Parses one standalone expression for this course checkpoint.
 ///
 /// # Errors
@@ -940,6 +975,29 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn find_node(&mut self) -> Result<StatementKind, Diagnostic> {
+        self.advance();
+        self.expect(|kind| matches!(kind, TokenKind::Node), "NODE")?;
+        let label = self.name_or_string()?;
+        self.expect(|kind| matches!(kind, TokenKind::Where), "WHERE")?;
+        let filter = self.expression(0)?;
+        self.expect(|kind| matches!(kind, TokenKind::Similar), "SIMILAR")?;
+        self.expect(|kind| matches!(kind, TokenKind::To), "TO")?;
+        let similar_to = self.string_value()?;
+        self.expect(|kind| matches!(kind, TokenKind::Connected), "CONNECTED")?;
+        self.expect(|kind| matches!(kind, TokenKind::To), "TO")?;
+        let connected_to = self.string_value()?;
+        self.expect(|kind| matches!(kind, TokenKind::Limit), "LIMIT")?;
+        let limit = self.usize_value()?;
+        Ok(StatementKind::FindNode {
+            label,
+            filter,
+            similar_to,
+            connected_to,
+            limit,
+        })
+    }
+
     fn create_table(&mut self) -> Result<StatementKind, Diagnostic> {
         self.advance();
         self.expect(|kind| matches!(kind, TokenKind::Table), "TABLE")?;
@@ -1101,6 +1159,11 @@ impl<'a> Parser<'a> {
             TokenKind::Neighbors => self.neighbors()?,
             TokenKind::Embed => self.embed_store()?,
             TokenKind::Similar => self.similar()?,
+            TokenKind::Find => self.find_node()?,
+            TokenKind::Explain => {
+                self.advance();
+                StatementKind::Explain(Box::new(self.statement()?))
+            }
             _ => return Err(self.unexpected("statement keyword")),
         };
         let end = self.previous().span;
