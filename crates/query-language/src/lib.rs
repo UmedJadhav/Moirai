@@ -415,6 +415,20 @@ pub enum StatementKind {
         /// Canonical entity key.
         key: String,
     },
+    /// Stores a dense embedding on an entity.
+    EmbedStore {
+        /// Canonical entity key.
+        key: String,
+        /// Vector elements.
+        values: Vec<f32>,
+    },
+    /// Searches globally by an entity's embedding.
+    Similar {
+        /// Reference entity key.
+        key: String,
+        /// Result count.
+        top: usize,
+    },
 }
 
 /// Lexes source into tokens, including one final EOF token.
@@ -875,6 +889,57 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn embed_store(&mut self) -> Result<StatementKind, Diagnostic> {
+        self.advance();
+        self.expect(|kind| matches!(kind, TokenKind::Store), "STORE")?;
+        let key = self.string_value()?;
+        self.expect(|kind| matches!(kind, TokenKind::LeftBracket), "[")?;
+        let mut values = Vec::new();
+        if !matches!(self.peek().kind, TokenKind::RightBracket) {
+            loop {
+                let negative = if matches!(self.peek().kind, TokenKind::Minus) {
+                    self.advance();
+                    true
+                } else {
+                    false
+                };
+                let value = match self.advance().kind {
+                    TokenKind::Integer(value) => value.to_string().parse::<f32>(),
+                    TokenKind::Float(value) => value.to_string().parse::<f32>(),
+                    _ => return Err(self.error_at_previous("number")),
+                }
+                .map_err(|_| self.error_at_previous("finite 32-bit float"))?;
+                let value = if negative { -value } else { value };
+                if !value.is_finite() {
+                    return Err(self.error_at_previous("finite 32-bit float"));
+                }
+                values.push(value);
+                if !matches!(self.peek().kind, TokenKind::Comma) {
+                    break;
+                }
+                self.advance();
+            }
+        }
+        self.expect(|kind| matches!(kind, TokenKind::RightBracket), "]")?;
+        Ok(StatementKind::EmbedStore { key, values })
+    }
+
+    fn similar(&mut self) -> Result<StatementKind, Diagnostic> {
+        self.advance();
+        let key = self.string_value()?;
+        self.expect(|kind| matches!(kind, TokenKind::Top), "TOP")?;
+        let top = self.usize_value()?;
+        Ok(StatementKind::Similar { key, top })
+    }
+
+    fn usize_value(&mut self) -> Result<usize, Diagnostic> {
+        match self.advance().kind {
+            TokenKind::Integer(value) => usize::try_from(value)
+                .map_err(|_| self.error_at_previous("non-negative platform-sized integer")),
+            _ => Err(self.error_at_previous("non-negative integer")),
+        }
+    }
+
     fn create_table(&mut self) -> Result<StatementKind, Diagnostic> {
         self.advance();
         self.expect(|kind| matches!(kind, TokenKind::Table), "TABLE")?;
@@ -1034,6 +1099,8 @@ impl<'a> Parser<'a> {
             TokenKind::Node => self.node_create()?,
             TokenKind::Edge => self.edge_create()?,
             TokenKind::Neighbors => self.neighbors()?,
+            TokenKind::Embed => self.embed_store()?,
+            TokenKind::Similar => self.similar()?,
             _ => return Err(self.unexpected("statement keyword")),
         };
         let end = self.previous().span;
