@@ -161,6 +161,69 @@ pub enum TokenKind {
     Eof,
 }
 
+impl TokenKind {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Identifier(_) => "identifier",
+            Self::Integer(_) => "integer",
+            Self::Float(_) => "float",
+            Self::String(_) => "string",
+            Self::Create => "CREATE",
+            Self::Table => "TABLE",
+            Self::Insert => "INSERT",
+            Self::Into => "INTO",
+            Self::Values => "VALUES",
+            Self::Select => "SELECT",
+            Self::From => "FROM",
+            Self::Where => "WHERE",
+            Self::Node => "NODE",
+            Self::Edge => "EDGE",
+            Self::Label => "LABEL",
+            Self::Neighbors => "NEIGHBORS",
+            Self::Embed => "EMBED",
+            Self::Store => "STORE",
+            Self::Similar => "SIMILAR",
+            Self::Top => "TOP",
+            Self::Find => "FIND",
+            Self::Spatial => "SPATIAL",
+            Self::Intersects => "INTERSECTS",
+            Self::Using => "USING",
+            Self::Bounds => "BOUNDS",
+            Self::To => "TO",
+            Self::Connected => "CONNECTED",
+            Self::Limit => "LIMIT",
+            Self::Explain => "EXPLAIN",
+            Self::Set => "SET",
+            Self::Directed => "DIRECTED",
+            Self::Undirected => "UNDIRECTED",
+            Self::And => "AND",
+            Self::Or => "OR",
+            Self::Not => "NOT",
+            Self::True => "TRUE",
+            Self::False => "FALSE",
+            Self::Null => "NULL",
+            Self::IntegerType => "INTEGER",
+            Self::FloatType => "FLOAT",
+            Self::StringType => "STRING",
+            Self::BoolType => "BOOL",
+            Self::BytesType => "BYTES",
+            Self::LeftParen => "(",
+            Self::RightParen => ")",
+            Self::LeftBracket => "[",
+            Self::RightBracket => "]",
+            Self::Comma => ",",
+            Self::Star => "*",
+            Self::Equal => "=",
+            Self::Less => "<",
+            Self::LessEqual => "<=",
+            Self::Greater => ">",
+            Self::GreaterEqual => ">=",
+            Self::Minus => "-",
+            Self::Eof => "end of input",
+        }
+    }
+}
+
 /// A literal and its exact source range.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Literal {
@@ -183,6 +246,12 @@ pub enum LiteralKind {
     Float(f64),
     /// UTF-8 string.
     String(String),
+}
+
+impl Literal {
+    const fn new(kind: LiteralKind, span: Span) -> Self {
+        Self { kind, span }
+    }
 }
 
 /// An expression and its complete source range.
@@ -572,6 +641,162 @@ fn keyword(value: &str) -> Option<TokenKind> {
         "STRING" => TokenKind::StringType,
         "BOOL" | "BOOLEAN" => TokenKind::BoolType,
         "BYTES" => TokenKind::BytesType,
+        _ => return None,
+    })
+}
+
+/// Parses one standalone expression for this course checkpoint.
+///
+/// # Errors
+///
+/// Returns a diagnostic for malformed expressions or trailing tokens.
+/// This temporary exercise entry point is removed at statement closure.
+pub fn parse_expression(source: &str) -> Result<Expr, Diagnostic> {
+    let mut parser = Parser::new(source, lex(source)?);
+    let expression = parser.expression(0)?;
+    parser.expect(|kind| matches!(kind, TokenKind::Eof), "end of input")?;
+    Ok(expression)
+}
+
+struct Parser<'a> {
+    source: &'a str,
+    tokens: Vec<Token>,
+    current: usize,
+}
+
+impl<'a> Parser<'a> {
+    const fn new(source: &'a str, tokens: Vec<Token>) -> Self {
+        Self {
+            source,
+            tokens,
+            current: 0,
+        }
+    }
+
+    fn expression(&mut self, minimum_binding_power: u8) -> Result<Expr, Diagnostic> {
+        let mut left = self.prefix()?;
+        while let Some((left_power, right_power, operator)) = infix_binding_power(&self.peek().kind)
+        {
+            if left_power < minimum_binding_power {
+                break;
+            }
+            self.advance();
+            let right = self.expression(right_power)?;
+            let span = left.span.join(right.span);
+            left = Expr {
+                kind: ExprKind::Binary {
+                    left: Box::new(left),
+                    op: operator,
+                    right: Box::new(right),
+                },
+                span,
+            };
+        }
+        Ok(left)
+    }
+
+    fn prefix(&mut self) -> Result<Expr, Diagnostic> {
+        let token = self.advance().clone();
+        match token.kind {
+            TokenKind::Identifier(value) => Ok(Expr {
+                kind: ExprKind::Identifier(value),
+                span: token.span,
+            }),
+            TokenKind::Integer(value) => Ok(literal_expr(LiteralKind::Integer(value), token.span)),
+            TokenKind::Float(value) => Ok(literal_expr(LiteralKind::Float(value), token.span)),
+            TokenKind::String(value) => Ok(literal_expr(LiteralKind::String(value), token.span)),
+            TokenKind::True => Ok(literal_expr(LiteralKind::Bool(true), token.span)),
+            TokenKind::False => Ok(literal_expr(LiteralKind::Bool(false), token.span)),
+            TokenKind::Null => Ok(literal_expr(LiteralKind::Null, token.span)),
+            TokenKind::Not | TokenKind::Minus => {
+                let op = if matches!(token.kind, TokenKind::Not) {
+                    UnaryOp::Not
+                } else {
+                    UnaryOp::Negate
+                };
+                let binding_power = if matches!(op, UnaryOp::Not) { 5 } else { 7 };
+                let expr = self.expression(binding_power)?;
+                let span = token.span.join(expr.span);
+                Ok(Expr {
+                    kind: ExprKind::Unary {
+                        op,
+                        expr: Box::new(expr),
+                    },
+                    span,
+                })
+            }
+            TokenKind::LeftParen => {
+                let mut expression = self.expression(0)?;
+                let close = self.expect(|kind| matches!(kind, TokenKind::RightParen), ")")?;
+                expression.span = token.span.join(close.span);
+                Ok(expression)
+            }
+            _ => Err(self.syntax_error(token.span, "expression")),
+        }
+    }
+
+    fn expect(
+        &mut self,
+        predicate: impl FnOnce(&TokenKind) -> bool,
+        expected: &str,
+    ) -> Result<Token, Diagnostic> {
+        if predicate(&self.peek().kind) {
+            Ok(self.advance().clone())
+        } else {
+            Err(self.unexpected(expected))
+        }
+    }
+
+    fn peek(&self) -> &Token {
+        &self.tokens[self.current]
+    }
+
+    fn advance(&mut self) -> &Token {
+        let index = self.current;
+        if !matches!(self.tokens[index].kind, TokenKind::Eof) {
+            self.current += 1;
+        }
+        &self.tokens[index]
+    }
+
+    fn unexpected(&self, expected: &str) -> Diagnostic {
+        self.make_error(
+            self.peek().span,
+            format!("found {}", self.peek().kind.name()),
+            expected,
+        )
+    }
+
+    fn syntax_error(&self, span: Span, expected: &str) -> Diagnostic {
+        self.make_error(span, "invalid syntax", expected)
+    }
+
+    fn make_error(
+        &self,
+        span: Span,
+        message: impl Into<String>,
+        expected: impl Into<String>,
+    ) -> Diagnostic {
+        Diagnostic::new(self.source.to_owned(), span, message, expected)
+    }
+}
+
+fn literal_expr(kind: LiteralKind, span: Span) -> Expr {
+    Expr {
+        kind: ExprKind::Literal(Literal::new(kind, span)),
+        span,
+    }
+}
+
+fn infix_binding_power(kind: &TokenKind) -> Option<(u8, u8, BinaryOp)> {
+    Some(match kind {
+        TokenKind::Or => (1, 2, BinaryOp::Or),
+        TokenKind::And => (3, 4, BinaryOp::And),
+        TokenKind::Equal => (5, 6, BinaryOp::Equal),
+        TokenKind::Less => (5, 6, BinaryOp::Less),
+        TokenKind::LessEqual => (5, 6, BinaryOp::LessEqual),
+        TokenKind::Greater => (5, 6, BinaryOp::Greater),
+        TokenKind::GreaterEqual => (5, 6, BinaryOp::GreaterEqual),
         _ => return None,
     })
 }
