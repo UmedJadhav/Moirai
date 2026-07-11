@@ -1,5 +1,7 @@
 //! A span-aware handwritten lexer and parser for Moirai queries.
 
+use std::fmt::{self, Write as _};
+
 use thiserror::Error;
 
 /// A zero-based byte position in UTF-8 source text.
@@ -1369,4 +1371,199 @@ fn infix_binding_power(kind: &TokenKind) -> Option<(u8, u8, BinaryOp)> {
         TokenKind::GreaterEqual => (5, 6, BinaryOp::GreaterEqual),
         _ => return None,
     })
+}
+
+impl fmt::Display for Statement {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.kind {
+            StatementKind::CreateTable { name, columns } => {
+                write_create_table(formatter, name, columns)
+            }
+            StatementKind::Insert {
+                table,
+                columns,
+                values,
+            } => {
+                write!(
+                    formatter,
+                    "INSERT INTO {table} ({}) VALUES (",
+                    columns.join(", ")
+                )?;
+                write_literals(formatter, values)?;
+                formatter.write_char(')')
+            }
+            StatementKind::Select { table, filter } => {
+                write!(formatter, "SELECT * FROM {table}")?;
+                if let Some(filter) = filter {
+                    write!(formatter, " WHERE {filter}")?;
+                }
+                Ok(())
+            }
+            StatementKind::NodeCreate {
+                key,
+                label,
+                properties,
+            } => {
+                write!(formatter, "NODE CREATE {} LABEL {label}", quote(key))?;
+                if !properties.is_empty() {
+                    formatter.write_str(" SET ")?;
+                    for (index, assignment) in properties.iter().enumerate() {
+                        if index > 0 {
+                            formatter.write_str(", ")?;
+                        }
+                        write!(
+                            formatter,
+                            "{} = {}",
+                            assignment.name,
+                            DisplayLiteral(&assignment.value)
+                        )?;
+                    }
+                }
+                Ok(())
+            }
+            StatementKind::EdgeCreate {
+                from,
+                to,
+                label,
+                directed,
+            } => write!(
+                formatter,
+                "EDGE CREATE {} TO {} LABEL {label} {}",
+                quote(from),
+                quote(to),
+                if *directed { "DIRECTED" } else { "UNDIRECTED" }
+            ),
+            StatementKind::Neighbors { key } => write!(formatter, "NEIGHBORS {}", quote(key)),
+            StatementKind::EmbedStore { key, values } => {
+                write!(formatter, "EMBED STORE {} [", quote(key))?;
+                for (index, value) in values.iter().enumerate() {
+                    if index > 0 {
+                        formatter.write_str(", ")?;
+                    }
+                    write!(formatter, "{value}")?;
+                }
+                formatter.write_char(']')
+            }
+            StatementKind::Similar { key, top } => {
+                write!(formatter, "SIMILAR {} TOP {top}", quote(key))
+            }
+            StatementKind::SpatialIntersects {
+                fields,
+                bounds,
+                limit,
+            } => write!(
+                formatter,
+                "SPATIAL INTERSECTS USING {} BOUNDS [{:?}, {:?}, {:?}, {:?}] LIMIT {limit}",
+                fields.join(", "),
+                bounds[0],
+                bounds[1],
+                bounds[2],
+                bounds[3]
+            ),
+            StatementKind::FindNode {
+                label,
+                filter,
+                similar_to,
+                connected_to,
+                limit,
+            } => write!(
+                formatter,
+                "FIND NODE {label} WHERE {filter} SIMILAR TO {} CONNECTED TO {} LIMIT {limit}",
+                quote(similar_to),
+                quote(connected_to)
+            ),
+            StatementKind::Explain(statement) => write!(formatter, "EXPLAIN {statement}"),
+        }
+    }
+}
+
+fn write_create_table(
+    formatter: &mut fmt::Formatter<'_>,
+    name: &str,
+    columns: &[ColumnDef],
+) -> fmt::Result {
+    write!(formatter, "CREATE TABLE {name} (")?;
+    for (index, column) in columns.iter().enumerate() {
+        if index > 0 {
+            formatter.write_str(", ")?;
+        }
+        write!(
+            formatter,
+            "{} {}",
+            column.name,
+            column_type_name(column.kind)
+        )?;
+        formatter.write_str(if column.nullable {
+            " NULL"
+        } else {
+            " NOT NULL"
+        })?;
+    }
+    formatter.write_char(')')
+}
+
+impl fmt::Display for Expr {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.kind {
+            ExprKind::Identifier(value) => formatter.write_str(value),
+            ExprKind::Literal(value) => write!(formatter, "{}", DisplayLiteral(value)),
+            ExprKind::Unary { op, expr } => match op {
+                UnaryOp::Not => write!(formatter, "NOT ({expr})"),
+                UnaryOp::Negate => write!(formatter, "-({expr})"),
+            },
+            ExprKind::Binary { left, op, right } => {
+                write!(formatter, "({left} {} {right})", binary_name(*op))
+            }
+        }
+    }
+}
+
+struct DisplayLiteral<'a>(&'a Literal);
+
+impl fmt::Display for DisplayLiteral<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0.kind {
+            LiteralKind::Null => formatter.write_str("NULL"),
+            LiteralKind::Bool(value) => formatter.write_str(if *value { "TRUE" } else { "FALSE" }),
+            LiteralKind::Integer(value) => write!(formatter, "{value}"),
+            LiteralKind::Float(value) => write!(formatter, "{value:?}"),
+            LiteralKind::String(value) => formatter.write_str(&quote(value)),
+        }
+    }
+}
+
+fn quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+fn write_literals(formatter: &mut fmt::Formatter<'_>, values: &[Literal]) -> fmt::Result {
+    for (index, value) in values.iter().enumerate() {
+        if index > 0 {
+            formatter.write_str(", ")?;
+        }
+        write!(formatter, "{}", DisplayLiteral(value))?;
+    }
+    Ok(())
+}
+
+const fn column_type_name(kind: AstColumnType) -> &'static str {
+    match kind {
+        AstColumnType::Integer => "INTEGER",
+        AstColumnType::Float => "FLOAT",
+        AstColumnType::String => "STRING",
+        AstColumnType::Bool => "BOOL",
+        AstColumnType::Bytes => "BYTES",
+    }
+}
+
+const fn binary_name(operator: BinaryOp) -> &'static str {
+    match operator {
+        BinaryOp::Equal => "=",
+        BinaryOp::Less => "<",
+        BinaryOp::LessEqual => "<=",
+        BinaryOp::Greater => ">",
+        BinaryOp::GreaterEqual => ">=",
+        BinaryOp::And => "AND",
+        BinaryOp::Or => "OR",
+    }
 }
