@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::time::Duration;
+use std::{cell::RefCell, fmt, marker::PhantomData, rc::Rc, time::Duration};
 
 /// A stable event name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -637,6 +637,127 @@ impl Labels {
     }
 }
 
+macro_rules! correlation_id {
+    ($name:ident, $description:literal) => {
+        #[doc = $description]
+        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+        pub struct $name([u8; 32]);
+
+        impl $name {
+            /// Returns the digest bytes.
+            #[must_use]
+            pub const fn as_bytes(&self) -> &[u8; 32] {
+                &self.0
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                for byte in self.0 {
+                    write!(formatter, "{byte:02x}")?;
+                }
+                Ok(())
+            }
+        }
+
+        impl fmt::Debug for $name {
+            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                fmt::Display::fmt(self, formatter)
+            }
+        }
+    };
+}
+
+correlation_id!(
+    RequestCorrelation,
+    "An opaque observer-scoped request correlation digest."
+);
+correlation_id!(
+    TransactionCorrelation,
+    "An opaque observer-scoped transaction correlation digest."
+);
+
+/// Optional non-sensitive request and transaction correlation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Correlation {
+    request: Option<RequestCorrelation>,
+    transaction: Option<TransactionCorrelation>,
+}
+
+impl Correlation {
+    /// Creates empty correlation.
+    #[must_use]
+    pub const fn none() -> Self {
+        Self {
+            request: None,
+            transaction: None,
+        }
+    }
+
+    /// Creates request correlation.
+    #[must_use]
+    pub const fn request(request: RequestCorrelation) -> Self {
+        Self {
+            request: Some(request),
+            transaction: None,
+        }
+    }
+
+    /// Adds transaction correlation.
+    #[must_use]
+    pub const fn with_transaction(mut self, transaction: TransactionCorrelation) -> Self {
+        self.transaction = Some(transaction);
+        self
+    }
+
+    /// Returns request correlation when present.
+    #[must_use]
+    pub const fn request_id(self) -> Option<RequestCorrelation> {
+        self.request
+    }
+
+    /// Returns transaction correlation when present.
+    #[must_use]
+    pub const fn transaction_id(self) -> Option<TransactionCorrelation> {
+        self.transaction
+    }
+}
+
+thread_local! {
+    static CURRENT_CORRELATION: RefCell<Correlation> = const { RefCell::new(Correlation::none()) };
+}
+
+/// A scope that restores the preceding correlation when dropped.
+#[derive(Debug)]
+pub struct CorrelationScope {
+    previous: Correlation,
+    _not_send: PhantomData<Rc<()>>,
+}
+
+impl CorrelationScope {
+    /// Installs correlation for synchronous work on the current thread.
+    #[must_use]
+    pub fn enter(correlation: Correlation) -> Self {
+        let previous = CURRENT_CORRELATION.replace(correlation);
+        Self {
+            previous,
+            _not_send: PhantomData,
+        }
+    }
+}
+
+impl Drop for CorrelationScope {
+    fn drop(&mut self) {
+        CURRENT_CORRELATION.set(self.previous);
+    }
+}
+
+/// Returns correlation active on the current thread.
+#[must_use]
+pub fn current_correlation() -> Correlation {
+    CURRENT_CORRELATION.with_borrow(|correlation| *correlation)
+}
+
 /// One metric sample carried by an observation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Measurement {
@@ -674,4 +795,43 @@ impl Measurement {
 #[must_use]
 pub fn duration_micros(duration: Duration) -> u64 {
     u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod stage_correlations {
+    use super::*;
+
+    #[test]
+    fn opaque_types_format_fixed_digest_bytes() {
+        let request = RequestCorrelation([0xab; 32]);
+        let transaction = TransactionCorrelation([0xcd; 32]);
+        assert_eq!(request.as_bytes(), &[0xab; 32]);
+        assert_eq!(transaction.as_bytes(), &[0xcd; 32]);
+        assert_eq!(request.to_string(), "ab".repeat(32));
+        assert_eq!(format!("{transaction:?}"), "cd".repeat(32));
+    }
+
+    #[test]
+    fn nested_scopes_restore_context_and_do_not_cross_threads() {
+        let first = Correlation::request(RequestCorrelation([1; 32]));
+        let second = first.with_transaction(TransactionCorrelation([2; 32]));
+        assert_eq!(current_correlation(), Correlation::none());
+        let outer = CorrelationScope::enter(first);
+        assert_eq!(current_correlation(), first);
+        {
+            let _inner = CorrelationScope::enter(second);
+            assert_eq!(current_correlation(), second);
+            assert_eq!(second.request_id(), first.request_id());
+            assert_eq!(
+                second.transaction_id(),
+                Some(TransactionCorrelation([2; 32]))
+            );
+            std::thread::spawn(|| assert_eq!(current_correlation(), Correlation::none()))
+                .join()
+                .expect("thread");
+        }
+        assert_eq!(current_correlation(), first);
+        drop(outer);
+        assert_eq!(current_correlation(), Correlation::none());
+    }
 }
