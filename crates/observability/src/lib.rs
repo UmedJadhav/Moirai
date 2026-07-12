@@ -3,7 +3,16 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    cell::RefCell, fmt, marker::PhantomData, num::NonZeroUsize, rc::Rc, sync::Mutex, time::Duration,
+    cell::RefCell,
+    fmt,
+    marker::PhantomData,
+    num::NonZeroUsize,
+    rc::Rc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
 };
 
 use thiserror::Error;
@@ -896,7 +905,8 @@ pub trait ObservationSink: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Returns a delivery failure for the caller to handle explicitly.
+    /// Returns a delivery failure. Callers should normally use [`Observer`],
+    /// which isolates this failure from application correctness.
     fn record(&self, observation: Observation) -> Result<(), SinkError>;
 }
 
@@ -907,6 +917,64 @@ pub struct NoopSink;
 impl ObservationSink for NoopSink {
     fn record(&self, _observation: Observation) -> Result<(), SinkError> {
         Ok(())
+    }
+}
+
+/// Result of one best-effort delivery attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    /// The sink accepted the observation.
+    Recorded,
+    /// The sink rejected the observation; correctness was unaffected.
+    Dropped(SinkError),
+}
+
+/// Cloneable best-effort observation facade.
+#[derive(Clone)]
+pub struct Observer {
+    sink: Arc<dyn ObservationSink>,
+    dropped: Arc<AtomicU64>,
+}
+
+impl fmt::Debug for Observer {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Observer")
+            .field("dropped", &self.dropped())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for Observer {
+    fn default() -> Self {
+        Self {
+            sink: Arc::new(NoopSink),
+            dropped: Arc::new(AtomicU64::new(0)),
+        }
+    }
+}
+
+impl Observer {
+    /// Attempts to record an observation without propagating sink failure.
+    #[must_use]
+    pub fn record(&self, observation: Observation) -> Delivery {
+        match self.sink.record(observation) {
+            Ok(()) => Delivery::Recorded,
+            Err(error) => {
+                let _ = self
+                    .dropped
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                        Some(value.saturating_add(1))
+                    });
+                Delivery::Dropped(error)
+            }
+        }
+    }
+
+    /// Returns the saturating count of failed delivery attempts.
+    #[must_use]
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
     }
 }
 
@@ -1018,5 +1086,81 @@ mod stage_sink_poison {
             Correlation::none(),
         );
         assert_eq!(sink.record(event), Err(SinkError::Synchronization));
+    }
+}
+
+#[cfg(test)]
+mod stage_observer_delivery {
+    use super::*;
+
+    fn observation() -> Observation {
+        Observation::new(
+            EventName::StorageTransaction,
+            Labels::new(Layer::Storage, Operation::Commit, Outcome::Success),
+            Correlation::none(),
+        )
+    }
+
+    #[test]
+    fn default_discards_successfully_without_counting_drops() {
+        let observer = Observer::default();
+        assert_eq!(observer.record(observation()), Delivery::Recorded);
+        assert_eq!(observer.dropped(), 0);
+    }
+
+    #[test]
+    fn clones_share_delivery_failures_and_saturating_count() {
+        let sink = Arc::new(InMemorySink::new(NonZeroUsize::new(1).expect("nonzero")));
+        let observer = Observer {
+            sink: sink.clone(),
+            dropped: Arc::new(AtomicU64::new(0)),
+        };
+        assert_eq!(observer.record(observation()), Delivery::Recorded);
+        let clone = observer.clone();
+        assert_eq!(
+            clone.record(observation()),
+            Delivery::Dropped(SinkError::CapacityExhausted)
+        );
+        assert_eq!(observer.dropped(), 1);
+        assert_eq!(sink.observations().expect("snapshot"), vec![observation()]);
+        observer.dropped.store(u64::MAX - 1, Ordering::Relaxed);
+        assert_eq!(
+            observer.record(observation()),
+            Delivery::Dropped(SinkError::CapacityExhausted)
+        );
+        assert_eq!(
+            clone.record(observation()),
+            Delivery::Dropped(SinkError::CapacityExhausted)
+        );
+        assert_eq!(clone.dropped(), u64::MAX);
+        assert_eq!(
+            format!("{observer:?}"),
+            "Observer { dropped: 18446744073709551615, .. }"
+        );
+    }
+
+    #[test]
+    fn concurrent_clones_count_each_rejection() {
+        let observer = Observer {
+            sink: Arc::new(InMemorySink::new(NonZeroUsize::new(1).expect("nonzero"))),
+            dropped: Arc::new(AtomicU64::new(0)),
+        };
+        assert_eq!(observer.record(observation()), Delivery::Recorded);
+        let barrier = Arc::new(std::sync::Barrier::new(5));
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let clone = observer.clone();
+                let barrier = barrier.clone();
+                scope.spawn(move || {
+                    barrier.wait();
+                    assert_eq!(
+                        clone.record(observation()),
+                        Delivery::Dropped(SinkError::CapacityExhausted)
+                    );
+                });
+            }
+            barrier.wait();
+        });
+        assert_eq!(observer.dropped(), 4);
     }
 }
