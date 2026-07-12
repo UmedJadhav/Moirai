@@ -10,6 +10,7 @@ description = "Bounded operational observations for Moirai components"
 [dependencies]
 getrandom.workspace = true
 sha2.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 
 [lints]

@@ -2,6 +2,9 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
+mod exporter;
+
 use std::{
     cell::RefCell,
     fmt,
