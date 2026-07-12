@@ -12,7 +12,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use sha2::{Digest, Sha256};
@@ -557,6 +557,108 @@ impl Outcome {
     }
 }
 
+/// Closed names for repository-owned structured spans.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpanName {
+    /// Service construction through readiness publication.
+    ServiceStartup,
+    /// Graceful service shutdown.
+    ServiceShutdown,
+    /// Durable store open, replay, and validation.
+    StorageRecovery,
+    /// One automatic storage lifecycle attempt.
+    StorageMaintenance,
+    /// One decoded network request through terminal response handling.
+    NetworkRequest,
+    /// One parsed or planned statement through router completion.
+    RouterExecution,
+    /// One durable transaction commit attempt.
+    StorageCommit,
+    /// One durable snapshot publication attempt.
+    StorageSnapshot,
+    /// One aggregate whole-store validation attempt.
+    StoreValidation,
+    /// One observed derived-index rebuild attempt.
+    DerivedIndexRebuild,
+}
+
+impl SpanName {
+    /// Complete stable span-name catalog.
+    pub const ALL: &'static [Self] = &[
+        Self::ServiceStartup,
+        Self::ServiceShutdown,
+        Self::StorageRecovery,
+        Self::StorageMaintenance,
+        Self::NetworkRequest,
+        Self::RouterExecution,
+        Self::StorageCommit,
+        Self::StorageSnapshot,
+        Self::StoreValidation,
+        Self::DerivedIndexRebuild,
+    ];
+
+    /// Returns the stable dotted span name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ServiceStartup => "moirai.service.startup",
+            Self::ServiceShutdown => "moirai.service.shutdown",
+            Self::StorageRecovery => "moirai.storage.recovery",
+            Self::StorageMaintenance => "moirai.storage.maintenance",
+            Self::NetworkRequest => "moirai.network.request",
+            Self::RouterExecution => "moirai.router.execution",
+            Self::StorageCommit => "moirai.storage.commit",
+            Self::StorageSnapshot => "moirai.storage.snapshot",
+            Self::StoreValidation => "moirai.store.validation",
+            Self::DerivedIndexRebuild => "moirai.index.rebuild",
+        }
+    }
+}
+
+/// Lifecycle boundary represented by one span observation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpanBoundary {
+    /// The span was opened.
+    Started,
+    /// The span was closed with a terminal outcome.
+    Finished,
+}
+
+impl SpanBoundary {
+    /// Returns the stable boundary value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Started => "started",
+            Self::Finished => "finished",
+        }
+    }
+}
+
+/// Closed terminal status for a structured span.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpanOutcome {
+    /// The bounded operation completed successfully.
+    Success,
+    /// The bounded operation failed internally.
+    Error,
+    /// The bounded operation was rejected before execution.
+    Rejected,
+    /// The bounded operation was cancelled.
+    Cancelled,
+}
+
+impl SpanOutcome {
+    const fn observation(self) -> Outcome {
+        match self {
+            Self::Success => Outcome::Success,
+            Self::Error => Outcome::Error,
+            Self::Rejected => Outcome::Rejected,
+            Self::Cancelled => Outcome::Cancelled,
+        }
+    }
+}
+
 /// Closed durability label.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Durability {
@@ -658,7 +760,7 @@ macro_rules! correlation_id {
         pub struct $name([u8; 32]);
 
         impl $name {
-            fn from_digest(digest: [u8; 32]) -> Self {
+            const fn from_digest(digest: [u8; 32]) -> Self {
                 Self(digest)
             }
 
@@ -694,6 +796,105 @@ correlation_id!(
     TransactionCorrelation,
     "An opaque observer-scoped transaction correlation digest."
 );
+
+correlation_id!(
+    SpanId,
+    "An opaque observer-scoped structured span identifier."
+);
+
+/// Opaque span identity and its optional local parent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpanContext {
+    span_id: SpanId,
+    parent_span_id: Option<SpanId>,
+}
+
+impl SpanContext {
+    /// Returns this span's opaque identifier.
+    #[must_use]
+    pub const fn span_id(self) -> SpanId {
+        self.span_id
+    }
+
+    /// Returns the parent span identifier when the span was opened inside
+    /// another synchronous span scope.
+    #[must_use]
+    pub const fn parent_span_id(self) -> Option<SpanId> {
+        self.parent_span_id
+    }
+}
+
+/// Typed structured-span fields carried by a lifecycle observation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpanMetadata {
+    name: SpanName,
+    boundary: SpanBoundary,
+    context: SpanContext,
+}
+
+impl SpanMetadata {
+    /// Returns the stable span name.
+    #[must_use]
+    pub const fn name(self) -> SpanName {
+        self.name
+    }
+
+    /// Returns whether this record opens or closes the span.
+    #[must_use]
+    pub const fn boundary(self) -> SpanBoundary {
+        self.boundary
+    }
+
+    /// Returns opaque local trace identity.
+    #[must_use]
+    pub const fn context(self) -> SpanContext {
+        self.context
+    }
+}
+
+/// Validated, closed fields for opening a structured span.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpanSpec {
+    name: SpanName,
+    layer: Layer,
+    operation: Operation,
+    durability: Durability,
+    subject: Subject,
+}
+
+impl SpanSpec {
+    /// Creates a span specification with no durability or narrower subject.
+    #[must_use]
+    pub const fn new(name: SpanName, layer: Layer, operation: Operation) -> Self {
+        Self {
+            name,
+            layer,
+            operation,
+            durability: Durability::NotApplicable,
+            subject: Subject::None,
+        }
+    }
+
+    /// Adds a bounded durability field.
+    #[must_use]
+    pub const fn with_durability(mut self, durability: Durability) -> Self {
+        self.durability = durability;
+        self
+    }
+
+    /// Adds a bounded component subject.
+    #[must_use]
+    pub const fn with_subject(mut self, subject: Subject) -> Self {
+        self.subject = subject;
+        self
+    }
+
+    const fn labels(self, outcome: Outcome) -> Labels {
+        Labels::new(self.layer, self.operation, outcome)
+            .with_durability(self.durability)
+            .with_subject(self.subject)
+    }
+}
 
 /// Optional non-sensitive request and transaction correlation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -743,6 +944,7 @@ impl Correlation {
 
 thread_local! {
     static CURRENT_CORRELATION: RefCell<Correlation> = const { RefCell::new(Correlation::none()) };
+    static CURRENT_SPAN: RefCell<Option<SpanId>> = const { RefCell::new(None) };
 }
 
 /// A scope that restores the preceding correlation when dropped.
@@ -818,6 +1020,7 @@ pub struct Observation {
     event: EventName,
     labels: Labels,
     correlation: Correlation,
+    span: Option<SpanMetadata>,
     measurements: Box<[Measurement]>,
 }
 
@@ -829,6 +1032,7 @@ impl Observation {
             event,
             labels,
             correlation,
+            span: None,
             measurements: Box::new([]),
         }
     }
@@ -853,8 +1057,40 @@ impl Observation {
             event,
             labels,
             correlation,
+            span: None,
             measurements,
         })
+    }
+
+    fn span_lifecycle(
+        spec: SpanSpec,
+        boundary: SpanBoundary,
+        context: SpanContext,
+        correlation: Correlation,
+        outcome: Outcome,
+        elapsed: Option<Duration>,
+    ) -> Self {
+        let measurements = elapsed.map_or_else(
+            || Box::new([]) as Box<[Measurement]>,
+            |duration| {
+                vec![Measurement::new(
+                    MetricName::SpanDuration,
+                    duration_micros(duration),
+                )]
+                .into_boxed_slice()
+            },
+        );
+        Self {
+            event: EventName::SpanLifecycle,
+            labels: spec.labels(outcome),
+            correlation,
+            span: Some(SpanMetadata {
+                name: spec.name,
+                boundary,
+                context,
+            }),
+            measurements,
+        }
     }
 
     /// Returns the event name.
@@ -873,6 +1109,13 @@ impl Observation {
     #[must_use]
     pub const fn correlation(&self) -> Correlation {
         self.correlation
+    }
+
+    /// Returns typed span lifecycle fields when this is a structured-span
+    /// observation.
+    #[must_use]
+    pub const fn span(&self) -> Option<SpanMetadata> {
+        self.span
     }
 
     /// Returns metric samples.
@@ -941,6 +1184,7 @@ pub struct Observer {
     dropped: Arc<AtomicU64>,
     namespace: [u8; 32],
     next_request: Arc<AtomicU64>,
+    next_span: Arc<AtomicU64>,
 }
 
 impl fmt::Debug for Observer {
@@ -959,6 +1203,7 @@ impl Default for Observer {
             dropped: Arc::new(AtomicU64::new(0)),
             namespace: [0; 32],
             next_request: Arc::new(AtomicU64::new(0)),
+            next_span: Arc::new(AtomicU64::new(0)),
         }
     }
 }
@@ -979,6 +1224,7 @@ impl Observer {
             dropped: Arc::new(AtomicU64::new(0)),
             namespace,
             next_request: Arc::new(AtomicU64::new(0)),
+            next_span: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -1001,6 +1247,47 @@ impl Observer {
         TransactionCorrelation::from_digest(
             self.digest(b"transaction-v1\0", &transaction_id.to_le_bytes()),
         )
+    }
+
+    /// Opens a structured span, records its start, and installs it as the
+    /// synchronous parent for nested spans on this thread.
+    ///
+    /// The returned guard always emits one terminal record when dropped. It
+    /// defaults to [`SpanOutcome::Error`] so early returns and unwinding cannot
+    /// leave an apparently successful span open. Sink failure is isolated and
+    /// reflected only in [`Observer::dropped`].
+    #[must_use]
+    pub fn start_span(&self, spec: SpanSpec, correlation: Correlation) -> SpanGuard {
+        let sequence = self
+            .next_span
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                Some(value.saturating_add(1))
+            })
+            .unwrap_or(u64::MAX);
+        let context = SpanContext {
+            span_id: SpanId::from_digest(self.digest(b"span-v1\0", &sequence.to_le_bytes())),
+            parent_span_id: CURRENT_SPAN.with_borrow(|current| *current),
+        };
+        let started = Instant::now();
+        let _delivery = self.record(Observation::span_lifecycle(
+            spec,
+            SpanBoundary::Started,
+            context,
+            correlation,
+            Outcome::InProgress,
+            None,
+        ));
+        let previous = CURRENT_SPAN.replace(Some(context.span_id));
+        SpanGuard {
+            observer: self.clone(),
+            spec,
+            correlation,
+            context,
+            previous,
+            outcome: SpanOutcome::Error,
+            started,
+            _not_send: PhantomData,
+        }
     }
 
     fn digest(&self, domain: &[u8], value: &[u8]) -> [u8; 32] {
@@ -1031,6 +1318,46 @@ impl Observer {
     #[must_use]
     pub fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
+    }
+}
+
+/// RAII closure for one bounded synchronous structured span.
+#[derive(Debug)]
+pub struct SpanGuard {
+    observer: Observer,
+    spec: SpanSpec,
+    correlation: Correlation,
+    context: SpanContext,
+    previous: Option<SpanId>,
+    outcome: SpanOutcome,
+    started: Instant,
+    _not_send: PhantomData<Rc<()>>,
+}
+
+impl SpanGuard {
+    /// Sets the terminal outcome emitted when the guard is dropped.
+    pub const fn finish(&mut self, outcome: SpanOutcome) {
+        self.outcome = outcome;
+    }
+
+    /// Returns this span's opaque local context.
+    #[must_use]
+    pub const fn context(&self) -> SpanContext {
+        self.context
+    }
+}
+
+impl Drop for SpanGuard {
+    fn drop(&mut self) {
+        CURRENT_SPAN.set(self.previous);
+        let _delivery = self.observer.record(Observation::span_lifecycle(
+            self.spec,
+            SpanBoundary::Finished,
+            self.context,
+            self.correlation,
+            self.outcome.observation(),
+            Some(self.started.elapsed()),
+        ));
     }
 }
 
