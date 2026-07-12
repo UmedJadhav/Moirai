@@ -2,13 +2,12 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
 mod exporter;
 
-#[cfg(test)]
 pub use exporter::{
-    ExporterConfig, ExporterHealth, ExporterHealthProvider, ExporterHealthSnapshotError,
-    JsonLinesDestination,
+    ExporterConfig, ExporterControlError, ExporterHealth, ExporterHealthProvider,
+    ExporterHealthSnapshotError, ExporterShutdownError, ExporterShutdownReport, ExporterStartError,
+    JsonLinesDestination, JsonLinesExporter,
 };
 
 use std::{

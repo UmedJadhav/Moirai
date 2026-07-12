@@ -392,6 +392,7 @@ dependencies = [
  "getrandom 0.3.4",
  "serde_json",
  "sha2",
+ "tempfile",
  "thiserror",
 ]
 

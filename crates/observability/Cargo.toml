@@ -9,9 +9,12 @@ description = "Bounded operational observations for Moirai components"
 
 [dependencies]
 getrandom.workspace = true
-sha2.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true
