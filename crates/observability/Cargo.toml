@@ -1,0 +1,11 @@
+[package]
+name = "moirai-observability"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Bounded operational observations for Moirai components"
+
+[lints]
+workspace = true
