@@ -10,5 +10,8 @@ description = "Span-aware lexer and parser for the Moirai query language"
 [dependencies]
 thiserror.workspace = true
 
+[dev-dependencies]
+proptest.workspace = true
+
 [lints]
 workspace = true

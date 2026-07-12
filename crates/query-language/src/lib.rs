@@ -466,6 +466,36 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
     Lexer::new(source).lex_all()
 }
 
+/// Parses exactly one statement.
+///
+/// # Errors
+///
+/// Returns a span-aware diagnostic for malformed input or trailing tokens.
+pub fn parse(source: &str) -> Result<Statement, Diagnostic> {
+    let tokens = lex(source)?;
+    Parser::new(source, tokens).parse_statement_complete()
+}
+
+/// Parses UTF-8 bytes without panicking on arbitrary input.
+///
+/// # Errors
+///
+/// Returns a diagnostic for invalid UTF-8 or invalid query syntax.
+pub fn parse_bytes(source: &[u8]) -> Result<Statement, Diagnostic> {
+    match std::str::from_utf8(source) {
+        Ok(source) => parse(source),
+        Err(error) => {
+            let start = error.valid_up_to();
+            Err(Diagnostic::new(
+                String::from_utf8_lossy(source).into_owned(),
+                Span::new(start, start.saturating_add(1).min(source.len())),
+                "invalid UTF-8",
+                "valid UTF-8 query text",
+            ))
+        }
+    }
+}
+
 /// A source diagnostic with stable location information.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("{message} at line {line}, column {column}: expected {expected}")]
@@ -786,49 +816,6 @@ fn keyword(value: &str) -> Option<TokenKind> {
     })
 }
 
-/// Parses exactly one statement.
-///
-/// # Errors
-///
-/// Returns a span-aware diagnostic for malformed input or trailing tokens.
-pub fn parse(source: &str) -> Result<Statement, Diagnostic> {
-    let tokens = lex(source)?;
-    Parser::new(source, tokens).parse_statement_complete()
-}
-
-/// Parses UTF-8 bytes without panicking on arbitrary input.
-///
-/// # Errors
-///
-/// Returns a diagnostic for invalid UTF-8 or invalid query syntax.
-pub fn parse_bytes(source: &[u8]) -> Result<Statement, Diagnostic> {
-    match std::str::from_utf8(source) {
-        Ok(source) => parse(source),
-        Err(error) => {
-            let start = error.valid_up_to();
-            Err(Diagnostic::new(
-                String::from_utf8_lossy(source).into_owned(),
-                Span::new(start, start.saturating_add(1).min(source.len())),
-                "invalid UTF-8",
-                "valid UTF-8 query text",
-            ))
-        }
-    }
-}
-
-/// Parses one standalone expression for this course checkpoint.
-///
-/// # Errors
-///
-/// Returns a diagnostic for malformed expressions or trailing tokens.
-/// This temporary exercise entry point is removed at statement closure.
-pub fn parse_expression(source: &str) -> Result<Expr, Diagnostic> {
-    let mut parser = Parser::new(source, lex(source)?);
-    let expression = parser.expression(0)?;
-    parser.expect(|kind| matches!(kind, TokenKind::Eof), "end of input")?;
-    Ok(expression)
-}
-
 struct Parser<'a> {
     source: &'a str,
     tokens: Vec<Token>,
@@ -850,219 +837,30 @@ impl<'a> Parser<'a> {
         Ok(statement)
     }
 
-    fn node_create(&mut self) -> Result<StatementKind, Diagnostic> {
-        self.advance();
-        self.expect(|kind| matches!(kind, TokenKind::Create), "CREATE")?;
-        let key = self.string_value()?;
-        self.expect(|kind| matches!(kind, TokenKind::Label), "LABEL")?;
-        let label = self.name_or_string()?;
-        let properties = if matches!(self.peek().kind, TokenKind::Set) {
-            self.advance();
-            self.assignments()?
-        } else {
-            Vec::new()
+    fn statement(&mut self) -> Result<Statement, Diagnostic> {
+        let start = self.peek().span;
+        let kind = match &self.peek().kind {
+            TokenKind::Create => self.create_table()?,
+            TokenKind::Insert => self.insert()?,
+            TokenKind::Select => self.select()?,
+            TokenKind::Node => self.node_create()?,
+            TokenKind::Edge => self.edge_create()?,
+            TokenKind::Neighbors => self.neighbors()?,
+            TokenKind::Embed => self.embed_store()?,
+            TokenKind::Similar => self.similar()?,
+            TokenKind::Find => self.find_node()?,
+            TokenKind::Spatial => self.spatial_intersects()?,
+            TokenKind::Explain => {
+                self.advance();
+                StatementKind::Explain(Box::new(self.statement()?))
+            }
+            _ => return Err(self.unexpected("statement keyword")),
         };
-        Ok(StatementKind::NodeCreate {
-            key,
-            label,
-            properties,
+        let end = self.previous().span;
+        Ok(Statement {
+            kind,
+            span: start.join(end),
         })
-    }
-
-    fn edge_create(&mut self) -> Result<StatementKind, Diagnostic> {
-        self.advance();
-        self.expect(|kind| matches!(kind, TokenKind::Create), "CREATE")?;
-        let from = self.string_value()?;
-        self.expect(|kind| matches!(kind, TokenKind::To), "TO")?;
-        let to = self.string_value()?;
-        self.expect(|kind| matches!(kind, TokenKind::Label), "LABEL")?;
-        let label = self.name_or_string()?;
-        let directed = if matches!(self.peek().kind, TokenKind::Undirected) {
-            self.advance();
-            false
-        } else {
-            if matches!(self.peek().kind, TokenKind::Directed) {
-                self.advance();
-            }
-            true
-        };
-        Ok(StatementKind::EdgeCreate {
-            from,
-            to,
-            label,
-            directed,
-        })
-    }
-
-    fn neighbors(&mut self) -> Result<StatementKind, Diagnostic> {
-        self.advance();
-        Ok(StatementKind::Neighbors {
-            key: self.string_value()?,
-        })
-    }
-
-    fn assignments(&mut self) -> Result<Vec<Assignment>, Diagnostic> {
-        let mut values = Vec::new();
-        loop {
-            let start = self.peek().span;
-            let name = self.identifier()?;
-            self.expect(|kind| matches!(kind, TokenKind::Equal), "=")?;
-            let value = self.literal()?;
-            values.push(Assignment {
-                name,
-                value,
-                span: start.join(self.previous().span),
-            });
-            if !matches!(self.peek().kind, TokenKind::Comma) {
-                break;
-            }
-            self.advance();
-        }
-        Ok(values)
-    }
-
-    fn string_value(&mut self) -> Result<String, Diagnostic> {
-        match self.advance().kind.clone() {
-            TokenKind::String(value) => Ok(value),
-            _ => Err(self.error_at_previous("string")),
-        }
-    }
-
-    fn name_or_string(&mut self) -> Result<String, Diagnostic> {
-        match self.advance().kind.clone() {
-            TokenKind::Identifier(value) | TokenKind::String(value) => Ok(value),
-            _ => Err(self.error_at_previous("identifier or string")),
-        }
-    }
-
-    fn embed_store(&mut self) -> Result<StatementKind, Diagnostic> {
-        self.advance();
-        self.expect(|kind| matches!(kind, TokenKind::Store), "STORE")?;
-        let key = self.string_value()?;
-        self.expect(|kind| matches!(kind, TokenKind::LeftBracket), "[")?;
-        let mut values = Vec::new();
-        if !matches!(self.peek().kind, TokenKind::RightBracket) {
-            loop {
-                let negative = if matches!(self.peek().kind, TokenKind::Minus) {
-                    self.advance();
-                    true
-                } else {
-                    false
-                };
-                let value = match self.advance().kind {
-                    TokenKind::Integer(value) => value.to_string().parse::<f32>(),
-                    TokenKind::Float(value) => value.to_string().parse::<f32>(),
-                    _ => return Err(self.error_at_previous("number")),
-                }
-                .map_err(|_| self.error_at_previous("finite 32-bit float"))?;
-                let value = if negative { -value } else { value };
-                if !value.is_finite() {
-                    return Err(self.error_at_previous("finite 32-bit float"));
-                }
-                values.push(value);
-                if !matches!(self.peek().kind, TokenKind::Comma) {
-                    break;
-                }
-                self.advance();
-            }
-        }
-        self.expect(|kind| matches!(kind, TokenKind::RightBracket), "]")?;
-        Ok(StatementKind::EmbedStore { key, values })
-    }
-
-    fn similar(&mut self) -> Result<StatementKind, Diagnostic> {
-        self.advance();
-        let key = self.string_value()?;
-        self.expect(|kind| matches!(kind, TokenKind::Top), "TOP")?;
-        let top = self.usize_value()?;
-        Ok(StatementKind::Similar { key, top })
-    }
-
-    fn usize_value(&mut self) -> Result<usize, Diagnostic> {
-        match self.advance().kind {
-            TokenKind::Integer(value) => usize::try_from(value)
-                .map_err(|_| self.error_at_previous("non-negative platform-sized integer")),
-            _ => Err(self.error_at_previous("non-negative integer")),
-        }
-    }
-
-    fn find_node(&mut self) -> Result<StatementKind, Diagnostic> {
-        self.advance();
-        self.expect(|kind| matches!(kind, TokenKind::Node), "NODE")?;
-        let label = self.name_or_string()?;
-        self.expect(|kind| matches!(kind, TokenKind::Where), "WHERE")?;
-        let filter = self.expression(0)?;
-        self.expect(|kind| matches!(kind, TokenKind::Similar), "SIMILAR")?;
-        self.expect(|kind| matches!(kind, TokenKind::To), "TO")?;
-        let similar_to = self.string_value()?;
-        self.expect(|kind| matches!(kind, TokenKind::Connected), "CONNECTED")?;
-        self.expect(|kind| matches!(kind, TokenKind::To), "TO")?;
-        let connected_to = self.string_value()?;
-        self.expect(|kind| matches!(kind, TokenKind::Limit), "LIMIT")?;
-        let limit = self.usize_value()?;
-        Ok(StatementKind::FindNode {
-            label,
-            filter,
-            similar_to,
-            connected_to,
-            limit,
-        })
-    }
-
-    fn spatial_intersects(&mut self) -> Result<StatementKind, Diagnostic> {
-        self.advance();
-        self.expect(|kind| matches!(kind, TokenKind::Intersects), "INTERSECTS")?;
-        self.expect(|kind| matches!(kind, TokenKind::Using), "USING")?;
-        let fields = self.identifier_array::<6>()?;
-        self.expect(|kind| matches!(kind, TokenKind::Bounds), "BOUNDS")?;
-        self.expect(|kind| matches!(kind, TokenKind::LeftBracket), "[")?;
-        let bounds = self.number_array::<4>()?;
-        self.expect(|kind| matches!(kind, TokenKind::RightBracket), "]")?;
-        self.expect(|kind| matches!(kind, TokenKind::Limit), "LIMIT")?;
-        let limit = self.usize_value()?;
-        Ok(StatementKind::SpatialIntersects {
-            fields,
-            bounds,
-            limit,
-        })
-    }
-
-    fn identifier_array<const N: usize>(&mut self) -> Result<[String; N], Diagnostic> {
-        let mut values = Vec::with_capacity(N);
-        for index in 0..N {
-            values.push(self.identifier()?);
-            if index + 1 < N {
-                self.expect(|kind| matches!(kind, TokenKind::Comma), ",")?;
-            }
-        }
-        values
-            .try_into()
-            .map_err(|_| self.unexpected("fixed identifier list"))
-    }
-
-    fn number_array<const N: usize>(&mut self) -> Result<[f64; N], Diagnostic> {
-        let mut values = Vec::with_capacity(N);
-        for index in 0..N {
-            let negative = if matches!(self.peek().kind, TokenKind::Minus) {
-                self.advance();
-                true
-            } else {
-                false
-            };
-            let value = match self.advance().kind {
-                #[allow(clippy::cast_precision_loss)]
-                TokenKind::Integer(value) => value as f64,
-                TokenKind::Float(value) => value,
-                _ => return Err(self.error_at_previous("finite number")),
-            };
-            values.push(if negative { -value } else { value });
-            if index + 1 < N {
-                self.expect(|kind| matches!(kind, TokenKind::Comma), ",")?;
-            }
-        }
-        values
-            .try_into()
-            .map_err(|_| self.unexpected("fixed numeric list"))
     }
 
     fn create_table(&mut self) -> Result<StatementKind, Diagnostic> {
@@ -1137,107 +935,138 @@ impl<'a> Parser<'a> {
         Ok(StatementKind::Select { table, filter })
     }
 
-    fn comma_identifiers(&mut self, closing: &TokenKind) -> Result<Vec<String>, Diagnostic> {
-        let mut values = Vec::new();
-        loop {
-            values.push(self.identifier()?);
-            if !matches!(self.peek().kind, TokenKind::Comma) {
-                break;
-            }
+    fn node_create(&mut self) -> Result<StatementKind, Diagnostic> {
+        self.advance();
+        self.expect(|kind| matches!(kind, TokenKind::Create), "CREATE")?;
+        let key = self.string_value()?;
+        self.expect(|kind| matches!(kind, TokenKind::Label), "LABEL")?;
+        let label = self.name_or_string()?;
+        let properties = if matches!(self.peek().kind, TokenKind::Set) {
             self.advance();
-        }
-        self.expect(|kind| same_variant(kind, closing), closing.name())?;
-        Ok(values)
-    }
-
-    fn comma_literals(&mut self, closing: &TokenKind) -> Result<Vec<Literal>, Diagnostic> {
-        let mut values = Vec::new();
-        loop {
-            values.push(self.literal()?);
-            if !matches!(self.peek().kind, TokenKind::Comma) {
-                break;
-            }
-            self.advance();
-        }
-        self.expect(|kind| same_variant(kind, closing), closing.name())?;
-        Ok(values)
-    }
-
-    fn literal(&mut self) -> Result<Literal, Diagnostic> {
-        let minus = if matches!(self.peek().kind, TokenKind::Minus) {
-            Some(self.advance().span)
+            self.assignments()?
         } else {
-            None
+            Vec::new()
         };
-        let negative = minus.is_some();
-        let token = self.advance().clone();
-        let kind = match token.kind {
-            TokenKind::Null if !negative => LiteralKind::Null,
-            TokenKind::True if !negative => LiteralKind::Bool(true),
-            TokenKind::False if !negative => LiteralKind::Bool(false),
-            TokenKind::String(value) if !negative => LiteralKind::String(value),
-            TokenKind::Integer(value) => {
-                if negative {
-                    LiteralKind::Integer(
-                        value
-                            .checked_neg()
-                            .ok_or_else(|| self.error_at_previous("signed 64-bit integer"))?,
-                    )
-                } else {
-                    LiteralKind::Integer(value)
-                }
-            }
-            TokenKind::Float(value) => LiteralKind::Float(if negative { -value } else { value }),
-            _ => return Err(self.error_at_previous("literal")),
-        };
-        Ok(Literal::new(
-            kind,
-            minus.map_or(token.span, |start| start.join(token.span)),
-        ))
+        Ok(StatementKind::NodeCreate {
+            key,
+            label,
+            properties,
+        })
     }
 
-    fn identifier(&mut self) -> Result<String, Diagnostic> {
-        match self.advance().kind.clone() {
-            TokenKind::Identifier(value) => Ok(value),
-            _ => Err(self.error_at_previous("identifier")),
-        }
-    }
-
-    fn previous(&self) -> &Token {
-        &self.tokens[self.current.saturating_sub(1)]
-    }
-
-    fn error_at_previous(&self, expected: &str) -> Diagnostic {
-        self.make_error(
-            self.previous().span,
-            format!("found {}", self.previous().kind.name()),
-            expected,
-        )
-    }
-
-    fn statement(&mut self) -> Result<Statement, Diagnostic> {
-        let start = self.peek().span;
-        let kind = match &self.peek().kind {
-            TokenKind::Create => self.create_table()?,
-            TokenKind::Insert => self.insert()?,
-            TokenKind::Select => self.select()?,
-            TokenKind::Node => self.node_create()?,
-            TokenKind::Edge => self.edge_create()?,
-            TokenKind::Neighbors => self.neighbors()?,
-            TokenKind::Embed => self.embed_store()?,
-            TokenKind::Similar => self.similar()?,
-            TokenKind::Find => self.find_node()?,
-            TokenKind::Spatial => self.spatial_intersects()?,
-            TokenKind::Explain => {
+    fn edge_create(&mut self) -> Result<StatementKind, Diagnostic> {
+        self.advance();
+        self.expect(|kind| matches!(kind, TokenKind::Create), "CREATE")?;
+        let from = self.string_value()?;
+        self.expect(|kind| matches!(kind, TokenKind::To), "TO")?;
+        let to = self.string_value()?;
+        self.expect(|kind| matches!(kind, TokenKind::Label), "LABEL")?;
+        let label = self.name_or_string()?;
+        let directed = if matches!(self.peek().kind, TokenKind::Undirected) {
+            self.advance();
+            false
+        } else {
+            if matches!(self.peek().kind, TokenKind::Directed) {
                 self.advance();
-                StatementKind::Explain(Box::new(self.statement()?))
             }
-            _ => return Err(self.unexpected("statement keyword")),
+            true
         };
-        let end = self.previous().span;
-        Ok(Statement {
-            kind,
-            span: start.join(end),
+        Ok(StatementKind::EdgeCreate {
+            from,
+            to,
+            label,
+            directed,
+        })
+    }
+
+    fn neighbors(&mut self) -> Result<StatementKind, Diagnostic> {
+        self.advance();
+        Ok(StatementKind::Neighbors {
+            key: self.string_value()?,
+        })
+    }
+
+    fn embed_store(&mut self) -> Result<StatementKind, Diagnostic> {
+        self.advance();
+        self.expect(|kind| matches!(kind, TokenKind::Store), "STORE")?;
+        let key = self.string_value()?;
+        self.expect(|kind| matches!(kind, TokenKind::LeftBracket), "[")?;
+        let mut values = Vec::new();
+        if !matches!(self.peek().kind, TokenKind::RightBracket) {
+            loop {
+                let negative = if matches!(self.peek().kind, TokenKind::Minus) {
+                    self.advance();
+                    true
+                } else {
+                    false
+                };
+                let value = match self.advance().kind {
+                    TokenKind::Integer(value) => value.to_string().parse::<f32>(),
+                    TokenKind::Float(value) => value.to_string().parse::<f32>(),
+                    _ => return Err(self.error_at_previous("number")),
+                }
+                .map_err(|_| self.error_at_previous("finite 32-bit float"))?;
+                let value = if negative { -value } else { value };
+                if !value.is_finite() {
+                    return Err(self.error_at_previous("finite 32-bit float"));
+                }
+                values.push(value);
+                if !matches!(self.peek().kind, TokenKind::Comma) {
+                    break;
+                }
+                self.advance();
+            }
+        }
+        self.expect(|kind| matches!(kind, TokenKind::RightBracket), "]")?;
+        Ok(StatementKind::EmbedStore { key, values })
+    }
+
+    fn similar(&mut self) -> Result<StatementKind, Diagnostic> {
+        self.advance();
+        let key = self.string_value()?;
+        self.expect(|kind| matches!(kind, TokenKind::Top), "TOP")?;
+        let top = self.usize_value()?;
+        Ok(StatementKind::Similar { key, top })
+    }
+
+    fn spatial_intersects(&mut self) -> Result<StatementKind, Diagnostic> {
+        self.advance();
+        self.expect(|kind| matches!(kind, TokenKind::Intersects), "INTERSECTS")?;
+        self.expect(|kind| matches!(kind, TokenKind::Using), "USING")?;
+        let fields = self.identifier_array::<6>()?;
+        self.expect(|kind| matches!(kind, TokenKind::Bounds), "BOUNDS")?;
+        self.expect(|kind| matches!(kind, TokenKind::LeftBracket), "[")?;
+        let bounds = self.number_array::<4>()?;
+        self.expect(|kind| matches!(kind, TokenKind::RightBracket), "]")?;
+        self.expect(|kind| matches!(kind, TokenKind::Limit), "LIMIT")?;
+        let limit = self.usize_value()?;
+        Ok(StatementKind::SpatialIntersects {
+            fields,
+            bounds,
+            limit,
+        })
+    }
+
+    fn find_node(&mut self) -> Result<StatementKind, Diagnostic> {
+        self.advance();
+        self.expect(|kind| matches!(kind, TokenKind::Node), "NODE")?;
+        let label = self.name_or_string()?;
+        self.expect(|kind| matches!(kind, TokenKind::Where), "WHERE")?;
+        let filter = self.expression(0)?;
+        self.expect(|kind| matches!(kind, TokenKind::Similar), "SIMILAR")?;
+        self.expect(|kind| matches!(kind, TokenKind::To), "TO")?;
+        let similar_to = self.string_value()?;
+        self.expect(|kind| matches!(kind, TokenKind::Connected), "CONNECTED")?;
+        self.expect(|kind| matches!(kind, TokenKind::To), "TO")?;
+        let connected_to = self.string_value()?;
+        self.expect(|kind| matches!(kind, TokenKind::Limit), "LIMIT")?;
+        let limit = self.usize_value()?;
+        Ok(StatementKind::FindNode {
+            label,
+            filter,
+            similar_to,
+            connected_to,
+            limit,
         })
     }
 
@@ -1303,6 +1132,152 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn comma_identifiers(&mut self, closing: &TokenKind) -> Result<Vec<String>, Diagnostic> {
+        let mut values = Vec::new();
+        loop {
+            values.push(self.identifier()?);
+            if !matches!(self.peek().kind, TokenKind::Comma) {
+                break;
+            }
+            self.advance();
+        }
+        self.expect(|kind| same_variant(kind, closing), closing.name())?;
+        Ok(values)
+    }
+
+    fn comma_literals(&mut self, closing: &TokenKind) -> Result<Vec<Literal>, Diagnostic> {
+        let mut values = Vec::new();
+        loop {
+            values.push(self.literal()?);
+            if !matches!(self.peek().kind, TokenKind::Comma) {
+                break;
+            }
+            self.advance();
+        }
+        self.expect(|kind| same_variant(kind, closing), closing.name())?;
+        Ok(values)
+    }
+
+    fn assignments(&mut self) -> Result<Vec<Assignment>, Diagnostic> {
+        let mut values = Vec::new();
+        loop {
+            let start = self.peek().span;
+            let name = self.identifier()?;
+            self.expect(|kind| matches!(kind, TokenKind::Equal), "=")?;
+            let value = self.literal()?;
+            values.push(Assignment {
+                name,
+                value,
+                span: start.join(self.previous().span),
+            });
+            if !matches!(self.peek().kind, TokenKind::Comma) {
+                break;
+            }
+            self.advance();
+        }
+        Ok(values)
+    }
+
+    fn literal(&mut self) -> Result<Literal, Diagnostic> {
+        let minus = if matches!(self.peek().kind, TokenKind::Minus) {
+            Some(self.advance().span)
+        } else {
+            None
+        };
+        let negative = minus.is_some();
+        let token = self.advance().clone();
+        let kind = match token.kind {
+            TokenKind::Null if !negative => LiteralKind::Null,
+            TokenKind::True if !negative => LiteralKind::Bool(true),
+            TokenKind::False if !negative => LiteralKind::Bool(false),
+            TokenKind::String(value) if !negative => LiteralKind::String(value),
+            TokenKind::Integer(value) => {
+                if negative {
+                    LiteralKind::Integer(
+                        value
+                            .checked_neg()
+                            .ok_or_else(|| self.error_at_previous("signed 64-bit integer"))?,
+                    )
+                } else {
+                    LiteralKind::Integer(value)
+                }
+            }
+            TokenKind::Float(value) => LiteralKind::Float(if negative { -value } else { value }),
+            _ => return Err(self.error_at_previous("literal")),
+        };
+        Ok(Literal::new(
+            kind,
+            minus.map_or(token.span, |start| start.join(token.span)),
+        ))
+    }
+
+    fn identifier(&mut self) -> Result<String, Diagnostic> {
+        match self.advance().kind.clone() {
+            TokenKind::Identifier(value) => Ok(value),
+            _ => Err(self.error_at_previous("identifier")),
+        }
+    }
+
+    fn identifier_array<const N: usize>(&mut self) -> Result<[String; N], Diagnostic> {
+        let mut values = Vec::with_capacity(N);
+        for index in 0..N {
+            values.push(self.identifier()?);
+            if index + 1 < N {
+                self.expect(|kind| matches!(kind, TokenKind::Comma), ",")?;
+            }
+        }
+        values
+            .try_into()
+            .map_err(|_| self.unexpected("fixed identifier list"))
+    }
+
+    fn number_array<const N: usize>(&mut self) -> Result<[f64; N], Diagnostic> {
+        let mut values = Vec::with_capacity(N);
+        for index in 0..N {
+            let negative = if matches!(self.peek().kind, TokenKind::Minus) {
+                self.advance();
+                true
+            } else {
+                false
+            };
+            let value = match self.advance().kind {
+                #[allow(clippy::cast_precision_loss)]
+                TokenKind::Integer(value) => value as f64,
+                TokenKind::Float(value) => value,
+                _ => return Err(self.error_at_previous("finite number")),
+            };
+            values.push(if negative { -value } else { value });
+            if index + 1 < N {
+                self.expect(|kind| matches!(kind, TokenKind::Comma), ",")?;
+            }
+        }
+        values
+            .try_into()
+            .map_err(|_| self.unexpected("fixed numeric list"))
+    }
+
+    fn string_value(&mut self) -> Result<String, Diagnostic> {
+        match self.advance().kind.clone() {
+            TokenKind::String(value) => Ok(value),
+            _ => Err(self.error_at_previous("string")),
+        }
+    }
+
+    fn name_or_string(&mut self) -> Result<String, Diagnostic> {
+        match self.advance().kind.clone() {
+            TokenKind::Identifier(value) | TokenKind::String(value) => Ok(value),
+            _ => Err(self.error_at_previous("identifier or string")),
+        }
+    }
+
+    fn usize_value(&mut self) -> Result<usize, Diagnostic> {
+        match self.advance().kind {
+            TokenKind::Integer(value) => usize::try_from(value)
+                .map_err(|_| self.error_at_previous("non-negative platform-sized integer")),
+            _ => Err(self.error_at_previous("non-negative integer")),
+        }
+    }
+
     fn expect(
         &mut self,
         predicate: impl FnOnce(&TokenKind) -> bool,
@@ -1319,6 +1294,10 @@ impl<'a> Parser<'a> {
         &self.tokens[self.current]
     }
 
+    fn previous(&self) -> &Token {
+        &self.tokens[self.current.saturating_sub(1)]
+    }
+
     fn advance(&mut self) -> &Token {
         let index = self.current;
         if !matches!(self.tokens[index].kind, TokenKind::Eof) {
@@ -1331,6 +1310,14 @@ impl<'a> Parser<'a> {
         self.make_error(
             self.peek().span,
             format!("found {}", self.peek().kind.name()),
+            expected,
+        )
+    }
+
+    fn error_at_previous(&self, expected: &str) -> Diagnostic {
+        self.make_error(
+            self.previous().span,
+            format!("found {}", self.previous().kind.name()),
             expected,
         )
     }
