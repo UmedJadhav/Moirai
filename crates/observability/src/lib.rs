@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::time::Duration;
+
 /// A stable event name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventName {
@@ -539,4 +541,137 @@ impl Outcome {
             Self::Cancelled => "cancelled",
         }
     }
+}
+
+/// Closed durability label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Durability {
+    /// Not applicable at this boundary.
+    NotApplicable,
+    /// Memory publication without a flush.
+    Memory,
+    /// Userspace flush.
+    Flush,
+    /// Storage synchronization.
+    Sync,
+}
+
+impl Durability {
+    /// Returns the stable label value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NotApplicable => "none",
+            Self::Memory => "memory",
+            Self::Flush => "flush",
+            Self::Sync => "sync",
+        }
+    }
+}
+
+/// Closed labels attached to an observation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Labels {
+    layer: Layer,
+    operation: Operation,
+    outcome: Outcome,
+    durability: Durability,
+    subject: Subject,
+}
+
+impl Labels {
+    /// Creates a label set with no durability dimension.
+    #[must_use]
+    pub const fn new(layer: Layer, operation: Operation, outcome: Outcome) -> Self {
+        Self {
+            layer,
+            operation,
+            outcome,
+            durability: Durability::NotApplicable,
+            subject: Subject::None,
+        }
+    }
+
+    /// Adds a bounded durability label.
+    #[must_use]
+    pub const fn with_durability(mut self, durability: Durability) -> Self {
+        self.durability = durability;
+        self
+    }
+
+    /// Adds a bounded component subject.
+    #[must_use]
+    pub const fn with_subject(mut self, subject: Subject) -> Self {
+        self.subject = subject;
+        self
+    }
+
+    /// Returns the emitting layer.
+    #[must_use]
+    pub const fn layer(self) -> Layer {
+        self.layer
+    }
+
+    /// Returns the operation.
+    #[must_use]
+    pub const fn operation(self) -> Operation {
+        self.operation
+    }
+
+    /// Returns the terminal outcome.
+    #[must_use]
+    pub const fn outcome(self) -> Outcome {
+        self.outcome
+    }
+
+    /// Returns the durability mode.
+    #[must_use]
+    pub const fn durability(self) -> Durability {
+        self.durability
+    }
+
+    /// Returns the bounded component subject.
+    #[must_use]
+    pub const fn subject(self) -> Subject {
+        self.subject
+    }
+}
+
+/// One metric sample carried by an observation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Measurement {
+    name: MetricName,
+    value: u64,
+}
+
+impl Measurement {
+    /// Creates a metric sample. Its unit is fixed by the metric name.
+    #[must_use]
+    pub const fn new(name: MetricName, value: u64) -> Self {
+        Self { name, value }
+    }
+
+    /// Returns the metric name.
+    #[must_use]
+    pub const fn name(self) -> MetricName {
+        self.name
+    }
+
+    /// Returns the metric unit.
+    #[must_use]
+    pub const fn unit(self) -> Unit {
+        self.name.unit()
+    }
+
+    /// Returns the metric value.
+    #[must_use]
+    pub const fn value(self) -> u64 {
+        self.value
+    }
+}
+
+/// Converts a duration to saturating microseconds for metric emission.
+#[must_use]
+pub fn duration_micros(duration: Duration) -> u64 {
+    u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
 }
