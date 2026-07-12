@@ -7,7 +7,9 @@ mod exporter;
 mod openmetrics;
 
 #[cfg(test)]
-pub use openmetrics::{OpenMetricsConfig, OpenMetricsHealth};
+pub use openmetrics::{
+    OpenMetricsConfig, OpenMetricsHealth, OpenMetricsSnapshot, OpenMetricsSnapshotError,
+};
 
 pub use exporter::{
     ExporterConfig, ExporterControlError, ExporterHealth, ExporterHealthProvider,

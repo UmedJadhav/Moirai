@@ -2,11 +2,14 @@
 
 use std::{
     cmp::Ordering as CmpOrdering,
+    fmt::{self, Write as _},
     num::NonZeroUsize,
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use crate::{Labels, MetricName};
+use thiserror::Error;
+
+use crate::{Labels, MetricName, Unit};
 
 /// Validated resource bounds for an `OpenMetrics` accumulator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -271,10 +274,290 @@ impl SeriesValue {
     }
 }
 
+/// Complete `OpenMetrics` text returned by a successful bounded snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenMetricsSnapshot(Box<str>);
+
+impl OpenMetricsSnapshot {
+    /// Borrows the complete encoded payload.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Consumes the snapshot and returns its owned payload.
+    #[must_use]
+    pub fn into_boxed_str(self) -> Box<str> {
+        self.0
+    }
+}
+
+/// Failure to produce a complete bounded snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum OpenMetricsSnapshotError {
+    /// Accumulator synchronization state was poisoned.
+    #[error("OpenMetrics accumulator synchronization failed")]
+    Synchronization,
+    /// The configured byte bound cannot contain the complete snapshot.
+    #[error("OpenMetrics snapshot exceeds its configured byte limit")]
+    OutputLimitExceeded,
+    /// A coherent exporter-health snapshot was momentarily unavailable.
+    #[error("JSON-lines exporter health snapshot is unavailable")]
+    ExporterHealthUnavailable,
+}
+
+impl From<fmt::Error> for OpenMetricsSnapshotError {
+    fn from(_: fmt::Error) -> Self {
+        Self::OutputLimitExceeded
+    }
+}
+
+#[derive(Debug)]
+struct BoundedText {
+    value: String,
+    limit: usize,
+}
+
+impl BoundedText {
+    fn new(limit: usize) -> Self {
+        Self {
+            value: String::with_capacity(limit.min(4096)),
+            limit,
+        }
+    }
+
+    fn finish(self) -> String {
+        self.value
+    }
+}
+
+impl fmt::Write for BoundedText {
+    fn write_str(&mut self, value: &str) -> fmt::Result {
+        if self.value.len().saturating_add(value.len()) > self.limit {
+            return Err(fmt::Error);
+        }
+        self.value.push_str(value);
+        Ok(())
+    }
+}
+
+fn kind_name(kind: MetricKind) -> &'static str {
+    match kind {
+        MetricKind::Counter => "counter",
+        MetricKind::Gauge => "gauge",
+        MetricKind::Summary => "summary",
+        MetricKind::Histogram => "histogram",
+    }
+}
+
+fn openmetrics_name(metric: MetricName) -> &'static str {
+    match metric {
+        MetricName::SpanDuration => "moirai_span_duration_microseconds",
+        MetricName::ServiceLifecycleTransitions => "moirai_service_lifecycle_transitions",
+        MetricName::NetworkRequests => "moirai_network_requests",
+        MetricName::NetworkRequestDuration => "moirai_network_request_duration_microseconds",
+        MetricName::NetworkResponseBytes => "moirai_network_response_bytes",
+        MetricName::NetworkCancellations => "moirai_network_cancellations",
+        MetricName::RouterExecutions => "moirai_router_executions",
+        MetricName::RouterExecutionDuration => "moirai_router_execution_duration_microseconds",
+        MetricName::StorageRecoveries => "moirai_storage_recoveries",
+        MetricName::StorageRecoveryDuration => "moirai_storage_recovery_duration_microseconds",
+        MetricName::StorageWalBytes => "moirai_storage_wal_bytes",
+        MetricName::StorageReplayedTransactions => "moirai_storage_replayed_transactions",
+        MetricName::StorageTransactions => "moirai_storage_transactions",
+        MetricName::StorageTransactionDuration => {
+            "moirai_storage_transaction_duration_microseconds"
+        }
+        MetricName::StorageSnapshots => "moirai_storage_snapshots",
+        MetricName::StorageSnapshotDuration => "moirai_storage_snapshot_duration_microseconds",
+        MetricName::StorageSnapshotRecords => "moirai_storage_snapshot_records",
+        MetricName::StorageSnapshotBytes => "moirai_storage_snapshot_bytes",
+        MetricName::StorageSnapshotPresent => "moirai_storage_snapshot_present",
+        MetricName::StorageSnapshotAge => "moirai_storage_snapshot_age_seconds",
+        MetricName::StorageSynchronizations => "moirai_storage_synchronizations",
+        MetricName::StorageSynchronizationDuration => {
+            "moirai_storage_synchronization_duration_microseconds"
+        }
+        MetricName::EngineValidations => "moirai_engine_validations",
+        MetricName::EngineValidationDuration => "moirai_engine_validation_duration_microseconds",
+        MetricName::ValidationIssues => "moirai_validation_issues",
+        MetricName::StoreValidations => "moirai_store_validations",
+        MetricName::StoreValidationDuration => "moirai_store_validation_duration_microseconds",
+        MetricName::ValidationEngines => "moirai_store_validation_engines",
+        MetricName::ValidationLiveIndexes => "moirai_store_validation_live_indexes",
+        MetricName::DerivedIndexRebuilds => "moirai_index_rebuilds",
+        MetricName::DerivedIndexRebuildDuration => "moirai_index_rebuild_duration_microseconds",
+        MetricName::DerivedIndexEntries => "moirai_index_entries",
+        MetricName::ApproximateSearches => "moirai_index_approximate_searches",
+        MetricName::ApproximateSearchDuration => {
+            "moirai_index_approximate_search_duration_microseconds"
+        }
+        MetricName::ApproximateSearchVisited => "moirai_index_approximate_search_visited",
+        MetricName::ApproximateSearchResults => "moirai_index_approximate_search_results",
+        MetricName::ApproximateSearchRecallSamples => {
+            "moirai_index_approximate_search_recall_samples"
+        }
+        MetricName::ApproximateSearchRecall => {
+            "moirai_index_approximate_search_recall_basis_points"
+        }
+        MetricName::ActiveWork => "moirai_work_active",
+        MetricName::ActiveWorkers => "moirai_workers_active",
+    }
+}
+
+fn openmetrics_unit(metric: MetricName) -> Option<&'static str> {
+    match metric.unit() {
+        Unit::Count => None,
+        Unit::Microseconds => Some("microseconds"),
+        Unit::Bytes => Some("bytes"),
+        Unit::Transactions => Some("transactions"),
+        Unit::Seconds => Some("seconds"),
+        Unit::BasisPoints => Some("basis_points"),
+    }
+}
+
+fn write_series(output: &mut BoundedText, key: SeriesKey, value: SeriesValue) -> fmt::Result {
+    let name = openmetrics_name(key.metric);
+    let labels = key.labels;
+    let suffixes: &[(&str, u64)] = match metric_kind(key.metric) {
+        MetricKind::Counter => &[("_total", value.value)],
+        MetricKind::Gauge => &[("", value.value)],
+        MetricKind::Summary | MetricKind::Histogram => {
+            &[("_sum", value.value), ("_count", value.count)]
+        }
+    };
+    if metric_kind(key.metric) == MetricKind::Histogram {
+        for (bound, count) in DURATION_BUCKETS.iter().zip(value.buckets) {
+            write_bucket(output, name, labels, *bound, count)?;
+        }
+        write_bucket(output, name, labels, "+Inf", value.count)?;
+    }
+    for (suffix, sample) in suffixes {
+        writeln!(
+            output,
+            "{name}{suffix}{{layer=\"{}\",operation=\"{}\",outcome=\"{}\",durability=\"{}\",subject=\"{}\"}} {sample}",
+            labels.layer().as_str(),
+            labels.operation().as_str(),
+            labels.outcome().as_str(),
+            labels.durability().as_str(),
+            labels.subject().as_str(),
+        )?;
+    }
+    Ok(())
+}
+
+fn write_bucket(
+    output: &mut BoundedText,
+    name: &str,
+    labels: Labels,
+    bound: impl fmt::Display,
+    count: u64,
+) -> fmt::Result {
+    writeln!(
+        output,
+        "{name}_bucket{{layer=\"{}\",operation=\"{}\",outcome=\"{}\",durability=\"{}\",subject=\"{}\",le=\"{bound}\"}} {count}",
+        labels.layer().as_str(),
+        labels.operation().as_str(),
+        labels.outcome().as_str(),
+        labels.durability().as_str(),
+        labels.subject().as_str(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
+
     use super::*;
     use crate::{Layer, Operation, Outcome, Unit};
+
+    #[test]
+    fn stage_text_limit_preserves_bytes_and_typed_failure() {
+        let mut output = BoundedText::new(6);
+        output.write_str("# EOF\n").unwrap();
+        assert!(output.write_str("x").is_err());
+        let snapshot = OpenMetricsSnapshot(output.finish().into_boxed_str());
+        assert_eq!(snapshot.as_str(), "# EOF\n");
+        assert_eq!(&*snapshot.into_boxed_str(), "# EOF\n");
+        assert_eq!(
+            OpenMetricsSnapshotError::from(fmt::Error),
+            OpenMetricsSnapshotError::OutputLimitExceeded
+        );
+        for (kind, name) in [
+            (MetricKind::Counter, "counter"),
+            (MetricKind::Gauge, "gauge"),
+            (MetricKind::Summary, "summary"),
+            (MetricKind::Histogram, "histogram"),
+        ] {
+            assert_eq!(kind_name(kind), name);
+        }
+        for metric in MetricName::ALL {
+            assert_eq!(
+                openmetrics_unit(*metric).is_none(),
+                metric.unit() == Unit::Count
+            );
+        }
+    }
+
+    #[test]
+    fn stage_series_encoder_has_exact_closed_labels_and_samples() {
+        let labels = Labels::new(Layer::Network, Operation::Execute, Outcome::Success);
+        let mut output = BoundedText::new(16 * 1024);
+        let health = HealthCounters::default();
+        for metric in [
+            MetricName::NetworkRequests,
+            MetricName::ActiveWork,
+            MetricName::NetworkResponseBytes,
+            MetricName::NetworkRequestDuration,
+        ] {
+            let mut value = SeriesValue::default();
+            for sample in [7, 11] {
+                value.update(metric_kind(metric), sample, &health);
+            }
+            write_series(&mut output, SeriesKey { metric, labels }, value).unwrap();
+        }
+        let text = output.finish();
+        let labels = "{layer=\"network\",operation=\"execute\",outcome=\"success\",durability=\"none\",subject=\"none\"}";
+        for (name, value) in [
+            ("moirai_network_requests_total", 18),
+            ("moirai_work_active", 11),
+            ("moirai_network_response_bytes_sum", 18),
+            ("moirai_network_response_bytes_count", 2),
+        ] {
+            assert!(text.contains(&format!("{name}{labels} {value}\n")));
+        }
+        assert!(text.contains("le=\"0\"} 0\n"));
+        assert!(text.contains("le=\"100\"} 2\n"));
+        assert!(text.contains("le=\"+Inf\"} 2\n"));
+        assert_eq!(text.lines().count(), 31);
+        let mut tiny = BoundedText::new(32);
+        assert!(
+            write_series(
+                &mut tiny,
+                SeriesKey {
+                    metric: MetricName::NetworkRequests,
+                    labels: Labels::new(Layer::Network, Operation::Execute, Outcome::Success),
+                },
+                SeriesValue::default()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn every_catalog_metric_has_a_stable_valid_name_and_kind() {
+        for metric in MetricName::ALL {
+            let name = openmetrics_name(*metric);
+            assert!(name.starts_with("moirai_"));
+            assert!(
+                name.bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+            );
+            assert_eq!(
+                metric_kind(*metric) == MetricKind::Histogram,
+                metric.unit() == Unit::Microseconds,
+            );
+        }
+    }
 
     #[test]
     fn stage_bounds_health_and_ordered_keys_are_explicit() {
