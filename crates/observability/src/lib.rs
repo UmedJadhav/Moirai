@@ -2,7 +2,11 @@
 
 #![forbid(unsafe_code)]
 
-use std::{cell::RefCell, fmt, marker::PhantomData, rc::Rc, time::Duration};
+use std::{
+    cell::RefCell, fmt, marker::PhantomData, num::NonZeroUsize, rc::Rc, sync::Mutex, time::Duration,
+};
+
+use thiserror::Error;
 
 /// A stable event name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -791,6 +795,165 @@ impl Measurement {
     }
 }
 
+/// Maximum metric samples attached to one event.
+pub const MAX_MEASUREMENTS_PER_OBSERVATION: usize = 8;
+
+/// One bounded structured event and its metric samples.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Observation {
+    event: EventName,
+    labels: Labels,
+    correlation: Correlation,
+    measurements: Box<[Measurement]>,
+}
+
+impl Observation {
+    /// Creates an observation with no measurements.
+    #[must_use]
+    pub fn new(event: EventName, labels: Labels, correlation: Correlation) -> Self {
+        Self {
+            event,
+            labels,
+            correlation,
+            measurements: Box::new([]),
+        }
+    }
+
+    /// Creates an observation with an explicitly bounded set of measurements.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when more than
+    /// [`MAX_MEASUREMENTS_PER_OBSERVATION`] samples are supplied.
+    pub fn with_measurements(
+        event: EventName,
+        labels: Labels,
+        correlation: Correlation,
+        measurements: impl Into<Box<[Measurement]>>,
+    ) -> Result<Self, ObservationError> {
+        let measurements = measurements.into();
+        if measurements.len() > MAX_MEASUREMENTS_PER_OBSERVATION {
+            return Err(ObservationError::TooManyMeasurements);
+        }
+        Ok(Self {
+            event,
+            labels,
+            correlation,
+            measurements,
+        })
+    }
+
+    /// Returns the event name.
+    #[must_use]
+    pub const fn event(&self) -> EventName {
+        self.event
+    }
+
+    /// Returns closed labels.
+    #[must_use]
+    pub const fn labels(&self) -> Labels {
+        self.labels
+    }
+
+    /// Returns correlation.
+    #[must_use]
+    pub const fn correlation(&self) -> Correlation {
+        self.correlation
+    }
+
+    /// Returns metric samples.
+    #[must_use]
+    pub fn measurements(&self) -> &[Measurement] {
+        &self.measurements
+    }
+}
+
+/// Invalid bounded observation construction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum ObservationError {
+    /// Too many metric samples were supplied.
+    #[error("an observation contains too many measurements")]
+    TooManyMeasurements,
+}
+
+/// Sink delivery failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum SinkError {
+    /// The bounded sink is full.
+    #[error("observation sink capacity is exhausted")]
+    CapacityExhausted,
+    /// Sink synchronization failed.
+    #[error("observation sink synchronization failed")]
+    Synchronization,
+    /// The external destination is unavailable.
+    #[error("observation destination is unavailable")]
+    Unavailable,
+}
+
+/// Object-safe destination for structured observations.
+pub trait ObservationSink: Send + Sync {
+    /// Records one observation.
+    ///
+    /// # Errors
+    ///
+    /// Returns a delivery failure for the caller to handle explicitly.
+    fn record(&self, observation: Observation) -> Result<(), SinkError>;
+}
+
+/// Sink that deliberately discards all observations.
+#[derive(Debug, Default)]
+pub struct NoopSink;
+
+impl ObservationSink for NoopSink {
+    fn record(&self, _observation: Observation) -> Result<(), SinkError> {
+        Ok(())
+    }
+}
+
+/// A deterministic, bounded sink for tests and embedded consumers.
+#[derive(Debug)]
+pub struct InMemorySink {
+    capacity: NonZeroUsize,
+    observations: Mutex<Vec<Observation>>,
+}
+
+impl InMemorySink {
+    /// Creates a sink with fixed capacity.
+    #[must_use]
+    pub fn new(capacity: NonZeroUsize) -> Self {
+        Self {
+            capacity,
+            observations: Mutex::new(Vec::with_capacity(capacity.get())),
+        }
+    }
+
+    /// Returns an owned snapshot in delivery order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SinkError::Synchronization`] when the sink mutex is poisoned.
+    pub fn observations(&self) -> Result<Vec<Observation>, SinkError> {
+        self.observations
+            .lock()
+            .map(|observations| observations.clone())
+            .map_err(|_| SinkError::Synchronization)
+    }
+}
+
+impl ObservationSink for InMemorySink {
+    fn record(&self, observation: Observation) -> Result<(), SinkError> {
+        let mut observations = self
+            .observations
+            .lock()
+            .map_err(|_| SinkError::Synchronization)?;
+        if observations.len() >= self.capacity.get() {
+            return Err(SinkError::CapacityExhausted);
+        }
+        observations.push(observation);
+        Ok(())
+    }
+}
+
 /// Converts a duration to saturating microseconds for metric emission.
 #[must_use]
 pub fn duration_micros(duration: Duration) -> u64 {
@@ -833,5 +996,27 @@ mod stage_correlations {
         assert_eq!(current_correlation(), first);
         drop(outer);
         assert_eq!(current_correlation(), Correlation::none());
+    }
+}
+
+#[cfg(test)]
+mod stage_sink_poison {
+    use super::*;
+
+    #[test]
+    fn poisoned_sink_reports_synchronization_without_recovery() {
+        let sink = InMemorySink::new(NonZeroUsize::new(1).expect("nonzero"));
+        let result = std::panic::catch_unwind(|| {
+            let _guard = sink.observations.lock().expect("lock");
+            panic!("intentional test-only poisoning");
+        });
+        assert!(result.is_err());
+        assert_eq!(sink.observations(), Err(SinkError::Synchronization));
+        let event = Observation::new(
+            EventName::StorageTransaction,
+            Labels::new(Layer::Storage, Operation::Commit, Outcome::Success),
+            Correlation::none(),
+        );
+        assert_eq!(sink.record(event), Err(SinkError::Synchronization));
     }
 }
