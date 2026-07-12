@@ -5,6 +5,12 @@
 #[cfg(test)]
 mod exporter;
 
+#[cfg(test)]
+pub use exporter::{
+    ExporterConfig, ExporterHealth, ExporterHealthProvider, ExporterHealthSnapshotError,
+    JsonLinesDestination,
+};
+
 use std::{
     cell::RefCell,
     fmt,

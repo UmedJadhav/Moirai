@@ -1,10 +1,164 @@
-//! Structured JSON-lines encoding; the delivery worker follows.
+//! Structured JSON-lines encoding and coherent exporter health.
 
-use std::io::{self, Write};
+use std::{
+    io::{self, Write},
+    num::NonZeroUsize,
+    path::PathBuf,
+    sync::{Arc, Mutex, TryLockError},
+};
 
 use serde_json::{Map, Value};
 
-use crate::Observation;
+use thiserror::Error;
+
+use crate::{Observation, SinkError};
+
+/// A structured JSON-lines destination selected by the owning application.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum JsonLinesDestination {
+    /// Write records to the process standard-error stream.
+    Stderr,
+    /// Append records to a file, creating it when it does not exist.
+    File(PathBuf),
+}
+
+/// Validated construction settings for a JSON-lines exporter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExporterConfig {
+    destination: JsonLinesDestination,
+    queue_capacity: NonZeroUsize,
+}
+
+impl ExporterConfig {
+    /// Creates exporter settings with an explicit fixed queue capacity.
+    #[must_use]
+    pub const fn new(destination: JsonLinesDestination, queue_capacity: NonZeroUsize) -> Self {
+        Self {
+            destination,
+            queue_capacity,
+        }
+    }
+
+    /// Returns the configured destination.
+    #[must_use]
+    pub const fn destination(&self) -> &JsonLinesDestination {
+        &self.destination
+    }
+
+    /// Returns the maximum number of pending observations and controls.
+    #[must_use]
+    pub const fn queue_capacity(&self) -> NonZeroUsize {
+        self.queue_capacity
+    }
+}
+
+/// A point-in-time snapshot of exporter delivery health.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExporterHealth {
+    /// Observations accepted into the bounded queue.
+    pub accepted: u64,
+    /// Observations fully written to the destination.
+    pub delivered: u64,
+    /// Total observations rejected or discarded by this exporter.
+    pub dropped: u64,
+    /// Observations rejected because the queue was full.
+    pub queue_overflow: u64,
+    /// Accepted observations discarded after a destination failure.
+    pub destination_failures: u64,
+    /// Observations rejected after exporter closure.
+    pub rejected_after_close: u64,
+    /// Shutdown operations that exceeded their deadline.
+    pub shutdown_timeouts: u64,
+    /// Observations currently pending in the queue or worker.
+    pub pending: u64,
+    /// Whether the destination has accepted every attempted write and flush.
+    pub destination_healthy: bool,
+    /// Whether the dedicated worker is still running.
+    pub worker_running: bool,
+}
+
+impl ExporterHealth {
+    /// Returns whether delivery is currently running without observed loss or
+    /// destination failure.
+    #[must_use]
+    pub const fn healthy(self) -> bool {
+        self.dropped == 0
+            && self.queue_overflow == 0
+            && self.destination_failures == 0
+            && self.rejected_after_close == 0
+            && self.shutdown_timeouts == 0
+            && self.destination_healthy
+            && self.worker_running
+    }
+}
+
+#[derive(Debug)]
+struct HealthCounters {
+    state: Mutex<ExporterHealth>,
+}
+
+/// Read-only, nonblocking access to one exporter's live delivery health.
+///
+/// Reading it uses one nonblocking lock attempt, never communicates with the
+/// delivery worker or its destination, and cannot keep the worker alive.
+#[derive(Debug, Clone)]
+pub struct ExporterHealthProvider {
+    health: Arc<HealthCounters>,
+}
+
+impl ExporterHealthProvider {
+    /// Returns one coherent exporter-health snapshot without waiting for an
+    /// in-progress counter transition.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed error immediately when a transition currently owns the
+    /// health state or after synchronization poisoning.
+    pub fn snapshot(&self) -> Result<ExporterHealth, ExporterHealthSnapshotError> {
+        self.health.snapshot()
+    }
+}
+
+/// Failure to obtain one coherent nonblocking exporter-health snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum ExporterHealthSnapshotError {
+    /// A counter transition was in progress.
+    #[error("observation exporter health snapshot is contended")]
+    Contended,
+    /// Exporter health synchronization state was poisoned.
+    #[error("observation exporter health synchronization failed")]
+    Synchronization,
+}
+
+impl HealthCounters {
+    fn running() -> Self {
+        Self {
+            state: Mutex::new(ExporterHealth {
+                destination_healthy: true,
+                worker_running: true,
+                ..ExporterHealth::default()
+            }),
+        }
+    }
+
+    fn snapshot(&self) -> Result<ExporterHealth, ExporterHealthSnapshotError> {
+        self.state
+            .try_lock()
+            .map(|health| *health)
+            .map_err(|error| match error {
+                TryLockError::WouldBlock => ExporterHealthSnapshotError::Contended,
+                TryLockError::Poisoned(_) => ExporterHealthSnapshotError::Synchronization,
+            })
+    }
+
+    fn update(&self, update: impl FnOnce(&mut ExporterHealth)) -> Result<(), SinkError> {
+        let mut health = self.state.lock().map_err(|_| SinkError::Synchronization)?;
+        update(&mut health);
+        Ok(())
+    }
+}
 
 fn write_observation(writer: &mut impl Write, observation: &Observation) -> io::Result<()> {
     let labels = observation.labels();
@@ -226,5 +380,112 @@ mod tests {
             io::ErrorKind::BrokenPipe
         );
         assert_eq!(writer.0, 1);
+    }
+}
+
+#[cfg(test)]
+mod stage_health {
+    use super::*;
+
+    #[test]
+    fn config_preserves_explicit_bounds_and_health_rejects_each_loss_signal() {
+        let destination = JsonLinesDestination::File(PathBuf::from("course-observations.jsonl"));
+        let capacity = NonZeroUsize::new(3).expect("nonzero");
+        let config = ExporterConfig::new(destination.clone(), capacity);
+        assert_eq!(config.destination(), &destination);
+        assert_eq!(config.queue_capacity(), capacity);
+        assert!(!ExporterHealth::default().healthy());
+        let health = ExporterHealth {
+            destination_healthy: true,
+            worker_running: true,
+            ..ExporterHealth::default()
+        };
+        assert!(health.healthy());
+        for unhealthy in [
+            ExporterHealth {
+                dropped: 1,
+                ..health
+            },
+            ExporterHealth {
+                queue_overflow: 1,
+                ..health
+            },
+            ExporterHealth {
+                destination_failures: 1,
+                ..health
+            },
+            ExporterHealth {
+                rejected_after_close: 1,
+                ..health
+            },
+            ExporterHealth {
+                shutdown_timeouts: 1,
+                ..health
+            },
+            ExporterHealth {
+                destination_healthy: false,
+                ..health
+            },
+            ExporterHealth {
+                worker_running: false,
+                ..health
+            },
+        ] {
+            assert!(!unhealthy.healthy());
+        }
+    }
+
+    #[test]
+    fn health_provider_observes_whole_transitions_and_never_waits_for_a_lock() {
+        let health = Arc::new(HealthCounters::running());
+        let provider = ExporterHealthProvider {
+            health: Arc::clone(&health),
+        };
+        assert!(provider.snapshot().expect("running").healthy());
+        health
+            .update(|health| {
+                health.accepted = 3;
+                health.delivered = 1;
+                health.pending = 2;
+            })
+            .expect("transition");
+        assert_eq!(provider.snapshot().expect("snapshot").accepted, 3);
+        let guard = health.state.lock().expect("lock");
+        assert_eq!(
+            provider.clone().snapshot(),
+            Err(ExporterHealthSnapshotError::Contended)
+        );
+        drop(guard);
+        assert_eq!(provider.snapshot().expect("snapshot").pending, 2);
+        drop(health);
+        assert_eq!(Arc::strong_count(&provider.health), 1);
+        assert_eq!(
+            provider
+                .snapshot()
+                .expect("provider owns counters")
+                .delivered,
+            1
+        );
+    }
+
+    #[test]
+    fn poisoned_health_is_typed_and_does_not_recover_untrusted_counters() {
+        let health = Arc::new(HealthCounters::running());
+        let provider = ExporterHealthProvider {
+            health: Arc::clone(&health),
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = health.state.lock().expect("lock");
+            panic!("test-only health poisoning");
+        }));
+        assert!(result.is_err());
+        assert_eq!(
+            provider.snapshot(),
+            Err(ExporterHealthSnapshotError::Synchronization)
+        );
+        assert_eq!(
+            health.update(|health| health.accepted = 99),
+            Err(SinkError::Synchronization)
+        );
     }
 }
