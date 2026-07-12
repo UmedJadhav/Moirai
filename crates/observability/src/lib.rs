@@ -76,6 +76,275 @@ impl EventName {
     }
 }
 
+/// A stable metric name with a fixed unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetricName {
+    /// Structured span elapsed time, emitted on closure.
+    SpanDuration,
+    /// Number of lifecycle transitions.
+    ServiceLifecycleTransitions,
+    /// Number of terminal requests.
+    NetworkRequests,
+    /// Network request execution time.
+    NetworkRequestDuration,
+    /// Encoded response size.
+    NetworkResponseBytes,
+    /// Number of requests that reached a cancelled terminal outcome.
+    NetworkCancellations,
+    /// Number of terminal router executions.
+    RouterExecutions,
+    /// Router execution time.
+    RouterExecutionDuration,
+    /// Number of durable recovery attempts.
+    StorageRecoveries,
+    /// Durable recovery time.
+    StorageRecoveryDuration,
+    /// WAL bytes retained after recovery.
+    StorageWalBytes,
+    /// Transactions replayed during recovery.
+    StorageReplayedTransactions,
+    /// Number of terminal durable transactions.
+    StorageTransactions,
+    /// Durable transaction time.
+    StorageTransactionDuration,
+    /// Number of terminal durable snapshot attempts.
+    StorageSnapshots,
+    /// Durable snapshot execution time.
+    StorageSnapshotDuration,
+    /// Authoritative records represented by a durable snapshot.
+    StorageSnapshotRecords,
+    /// Encoded durable snapshot size.
+    StorageSnapshotBytes,
+    /// Whether a valid durable snapshot is installed.
+    StorageSnapshotPresent,
+    /// Whole seconds elapsed since the installed snapshot was published.
+    StorageSnapshotAge,
+    /// Number of storage synchronization attempts.
+    StorageSynchronizations,
+    /// Storage synchronization time.
+    StorageSynchronizationDuration,
+    /// Number of terminal engine validation attempts.
+    EngineValidations,
+    /// Engine validation execution time.
+    EngineValidationDuration,
+    /// Validation issues reported by an engine or whole-store run.
+    ValidationIssues,
+    /// Number of terminal whole-store validation attempts.
+    StoreValidations,
+    /// Whole-store validation execution time.
+    StoreValidationDuration,
+    /// Engines inspected by a whole-store validation.
+    ValidationEngines,
+    /// Live indexes inspected by a whole-store validation.
+    ValidationLiveIndexes,
+    /// Number of terminal derived-index rebuild attempts.
+    DerivedIndexRebuilds,
+    /// Derived-index rebuild execution time.
+    DerivedIndexRebuildDuration,
+    /// Entries represented by a rebuilt derived index.
+    DerivedIndexEntries,
+    /// Number of terminal approximate-search attempts.
+    ApproximateSearches,
+    /// Approximate-search execution time.
+    ApproximateSearchDuration,
+    /// Candidates visited by an approximate search.
+    ApproximateSearchVisited,
+    /// Results returned by an approximate search.
+    ApproximateSearchResults,
+    /// Approximate-search recall samples recorded.
+    ApproximateSearchRecallSamples,
+    /// Recall of a sampled approximate search, expressed in basis points.
+    ApproximateSearchRecall,
+    /// Work items currently admitted at the observed boundary.
+    ActiveWork,
+    /// Workers currently running at the observed boundary.
+    ActiveWorkers,
+}
+
+impl MetricName {
+    /// Complete stable metric catalog.
+    pub const ALL: &'static [Self] = &[
+        Self::SpanDuration,
+        Self::ServiceLifecycleTransitions,
+        Self::NetworkRequests,
+        Self::NetworkRequestDuration,
+        Self::NetworkResponseBytes,
+        Self::NetworkCancellations,
+        Self::RouterExecutions,
+        Self::RouterExecutionDuration,
+        Self::StorageRecoveries,
+        Self::StorageRecoveryDuration,
+        Self::StorageWalBytes,
+        Self::StorageReplayedTransactions,
+        Self::StorageTransactions,
+        Self::StorageTransactionDuration,
+        Self::StorageSnapshots,
+        Self::StorageSnapshotDuration,
+        Self::StorageSnapshotRecords,
+        Self::StorageSnapshotBytes,
+        Self::StorageSnapshotPresent,
+        Self::StorageSnapshotAge,
+        Self::StorageSynchronizations,
+        Self::StorageSynchronizationDuration,
+        Self::EngineValidations,
+        Self::EngineValidationDuration,
+        Self::ValidationIssues,
+        Self::StoreValidations,
+        Self::StoreValidationDuration,
+        Self::ValidationEngines,
+        Self::ValidationLiveIndexes,
+        Self::DerivedIndexRebuilds,
+        Self::DerivedIndexRebuildDuration,
+        Self::DerivedIndexEntries,
+        Self::ApproximateSearches,
+        Self::ApproximateSearchDuration,
+        Self::ApproximateSearchVisited,
+        Self::ApproximateSearchResults,
+        Self::ApproximateSearchRecallSamples,
+        Self::ApproximateSearchRecall,
+        Self::ActiveWork,
+        Self::ActiveWorkers,
+    ];
+
+    /// Returns the stable dotted metric name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SpanDuration => "moirai.span.duration",
+            Self::ServiceLifecycleTransitions => "moirai.service.lifecycle.transitions",
+            Self::NetworkRequests => "moirai.network.requests",
+            Self::NetworkRequestDuration => "moirai.network.request.duration",
+            Self::NetworkResponseBytes => "moirai.network.response.bytes",
+            Self::NetworkCancellations => "moirai.network.cancellations",
+            Self::RouterExecutions => "moirai.router.executions",
+            Self::RouterExecutionDuration => "moirai.router.execution.duration",
+            Self::StorageRecoveries => "moirai.storage.recoveries",
+            Self::StorageRecoveryDuration => "moirai.storage.recovery.duration",
+            Self::StorageWalBytes => "moirai.storage.wal.bytes",
+            Self::StorageReplayedTransactions => "moirai.storage.replayed.transactions",
+            Self::StorageTransactions => "moirai.storage.transactions",
+            Self::StorageTransactionDuration => "moirai.storage.transaction.duration",
+            Self::StorageSnapshots => "moirai.storage.snapshots",
+            Self::StorageSnapshotDuration => "moirai.storage.snapshot.duration",
+            Self::StorageSnapshotRecords => "moirai.storage.snapshot.records",
+            Self::StorageSnapshotBytes => "moirai.storage.snapshot.bytes",
+            Self::StorageSnapshotPresent => "moirai.storage.snapshot.present",
+            Self::StorageSnapshotAge => "moirai.storage.snapshot.age",
+            Self::StorageSynchronizations => "moirai.storage.synchronizations",
+            Self::StorageSynchronizationDuration => "moirai.storage.synchronization.duration",
+            Self::EngineValidations => "moirai.engine.validations",
+            Self::EngineValidationDuration => "moirai.engine.validation.duration",
+            Self::ValidationIssues => "moirai.validation.issues",
+            Self::StoreValidations => "moirai.store.validations",
+            Self::StoreValidationDuration => "moirai.store.validation.duration",
+            Self::ValidationEngines => "moirai.store.validation.engines",
+            Self::ValidationLiveIndexes => "moirai.store.validation.live_indexes",
+            Self::DerivedIndexRebuilds => "moirai.index.rebuilds",
+            Self::DerivedIndexRebuildDuration => "moirai.index.rebuild.duration",
+            Self::DerivedIndexEntries => "moirai.index.entries",
+            Self::ApproximateSearches => "moirai.index.approximate_searches",
+            Self::ApproximateSearchDuration => "moirai.index.approximate_search.duration",
+            Self::ApproximateSearchVisited => "moirai.index.approximate_search.visited",
+            Self::ApproximateSearchResults => "moirai.index.approximate_search.results",
+            Self::ApproximateSearchRecallSamples => {
+                "moirai.index.approximate_search.recall.samples"
+            }
+            Self::ApproximateSearchRecall => "moirai.index.approximate_search.recall",
+            Self::ActiveWork => "moirai.work.active",
+            Self::ActiveWorkers => "moirai.workers.active",
+        }
+    }
+
+    /// Returns the metric's fixed unit.
+    #[must_use]
+    pub const fn unit(self) -> Unit {
+        match self {
+            Self::SpanDuration
+            | Self::NetworkRequestDuration
+            | Self::RouterExecutionDuration
+            | Self::StorageRecoveryDuration
+            | Self::StorageTransactionDuration
+            | Self::StorageSnapshotDuration
+            | Self::StorageSynchronizationDuration
+            | Self::EngineValidationDuration
+            | Self::StoreValidationDuration
+            | Self::DerivedIndexRebuildDuration
+            | Self::ApproximateSearchDuration => Unit::Microseconds,
+            Self::StorageSnapshotAge => Unit::Seconds,
+            Self::NetworkResponseBytes | Self::StorageWalBytes | Self::StorageSnapshotBytes => {
+                Unit::Bytes
+            }
+            Self::StorageReplayedTransactions => Unit::Transactions,
+            Self::ServiceLifecycleTransitions
+            | Self::NetworkRequests
+            | Self::NetworkCancellations
+            | Self::RouterExecutions
+            | Self::StorageRecoveries
+            | Self::StorageTransactions
+            | Self::StorageSnapshots
+            | Self::StorageSnapshotRecords
+            | Self::StorageSnapshotPresent
+            | Self::StorageSynchronizations
+            | Self::EngineValidations
+            | Self::ValidationIssues
+            | Self::StoreValidations
+            | Self::ValidationEngines
+            | Self::ValidationLiveIndexes
+            | Self::DerivedIndexRebuilds
+            | Self::DerivedIndexEntries
+            | Self::ApproximateSearches
+            | Self::ApproximateSearchVisited
+            | Self::ApproximateSearchResults
+            | Self::ApproximateSearchRecallSamples
+            | Self::ActiveWork
+            | Self::ActiveWorkers => Unit::Count,
+            Self::ApproximateSearchRecall => Unit::BasisPoints,
+        }
+    }
+}
+
+/// A closed metric unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unit {
+    /// Dimensionless count.
+    Count,
+    /// Microseconds.
+    Microseconds,
+    /// Bytes.
+    Bytes,
+    /// Transaction count.
+    Transactions,
+    /// Whole seconds.
+    Seconds,
+    /// One ten-thousandth of a unit interval.
+    BasisPoints,
+}
+
+impl Unit {
+    /// Complete stable unit catalog.
+    pub const ALL: &'static [Self] = &[
+        Self::Count,
+        Self::Microseconds,
+        Self::Bytes,
+        Self::Transactions,
+        Self::Seconds,
+        Self::BasisPoints,
+    ];
+
+    /// Returns the stable unit spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Count => "1",
+            Self::Microseconds => "us",
+            Self::Bytes => "By",
+            Self::Transactions => "transactions",
+            Self::Seconds => "s",
+            Self::BasisPoints => "bp",
+        }
+    }
+}
+
 /// Component that emitted an observation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Layer {
