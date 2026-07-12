@@ -15,6 +15,7 @@ use std::{
     time::Duration,
 };
 
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 /// A stable event name.
@@ -657,6 +658,10 @@ macro_rules! correlation_id {
         pub struct $name([u8; 32]);
 
         impl $name {
+            fn from_digest(digest: [u8; 32]) -> Self {
+                Self(digest)
+            }
+
             /// Returns the digest bytes.
             #[must_use]
             pub const fn as_bytes(&self) -> &[u8; 32] {
@@ -934,6 +939,8 @@ pub enum Delivery {
 pub struct Observer {
     sink: Arc<dyn ObservationSink>,
     dropped: Arc<AtomicU64>,
+    namespace: [u8; 32],
+    next_request: Arc<AtomicU64>,
 }
 
 impl fmt::Debug for Observer {
@@ -950,11 +957,60 @@ impl Default for Observer {
         Self {
             sink: Arc::new(NoopSink),
             dropped: Arc::new(AtomicU64::new(0)),
+            namespace: [0; 32],
+            next_request: Arc::new(AtomicU64::new(0)),
         }
     }
 }
 
 impl Observer {
+    /// Creates an observer over a process-selected sink and a fresh opaque
+    /// correlation namespace.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ObserverError::EntropyUnavailable`] when the operating system
+    /// cannot provide a namespace. No predictable fallback is used.
+    pub fn new(sink: Arc<dyn ObservationSink>) -> Result<Self, ObserverError> {
+        let mut namespace = [0_u8; 32];
+        getrandom::fill(&mut namespace).map_err(|_| ObserverError::EntropyUnavailable)?;
+        Ok(Self {
+            sink,
+            dropped: Arc::new(AtomicU64::new(0)),
+            namespace,
+            next_request: Arc::new(AtomicU64::new(0)),
+        })
+    }
+
+    /// Allocates an opaque correlation for one request attempt.
+    #[must_use]
+    pub fn next_request_correlation(&self) -> RequestCorrelation {
+        let sequence = self
+            .next_request
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                Some(value.saturating_add(1))
+            })
+            .unwrap_or(u64::MAX);
+        RequestCorrelation::from_digest(self.digest(b"request-v1\0", &sequence.to_le_bytes()))
+    }
+
+    /// Derives an opaque transaction correlation within this observer's
+    /// namespace.
+    #[must_use]
+    pub fn transaction_correlation(&self, transaction_id: u64) -> TransactionCorrelation {
+        TransactionCorrelation::from_digest(
+            self.digest(b"transaction-v1\0", &transaction_id.to_le_bytes()),
+        )
+    }
+
+    fn digest(&self, domain: &[u8], value: &[u8]) -> [u8; 32] {
+        let mut digest = Sha256::new();
+        digest.update(self.namespace);
+        digest.update(domain);
+        digest.update(value);
+        digest.finalize().into()
+    }
+
     /// Attempts to record an observation without propagating sink failure.
     #[must_use]
     pub fn record(&self, observation: Observation) -> Delivery {
@@ -976,6 +1032,14 @@ impl Observer {
     pub fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
     }
+}
+
+/// Observer initialization failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum ObserverError {
+    /// The operating system could not provide an opaque namespace.
+    #[error("observer correlation entropy is unavailable")]
+    EntropyUnavailable,
 }
 
 /// A deterministic, bounded sink for tests and embedded consumers.
@@ -1114,6 +1178,7 @@ mod stage_observer_delivery {
         let observer = Observer {
             sink: sink.clone(),
             dropped: Arc::new(AtomicU64::new(0)),
+            ..Observer::default()
         };
         assert_eq!(observer.record(observation()), Delivery::Recorded);
         let clone = observer.clone();
@@ -1144,6 +1209,7 @@ mod stage_observer_delivery {
         let observer = Observer {
             sink: Arc::new(InMemorySink::new(NonZeroUsize::new(1).expect("nonzero"))),
             dropped: Arc::new(AtomicU64::new(0)),
+            ..Observer::default()
         };
         assert_eq!(observer.record(observation()), Delivery::Recorded);
         let barrier = Arc::new(std::sync::Barrier::new(5));
@@ -1162,5 +1228,55 @@ mod stage_observer_delivery {
             barrier.wait();
         });
         assert_eq!(observer.dropped(), 4);
+    }
+}
+
+#[cfg(test)]
+mod stage_observer_identity {
+    use super::*;
+
+    #[test]
+    fn zero_namespace_request_matches_independent_sha256_bytes() {
+        let observer = Observer::default();
+        assert_eq!(
+            observer.next_request_correlation().to_string(),
+            "5ca03fdc77f5825c3deacd4547a89c25688af5b20edfd40a4b7b5f3d03b3a567"
+        );
+        let clone = observer.clone();
+        let second = clone.next_request_correlation();
+        let third = observer.next_request_correlation();
+        assert_ne!(second, third);
+        assert_eq!(observer.next_request.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn entropy_namespace_and_typed_domains_separate_correlations() {
+        let sink = Arc::new(InMemorySink::new(NonZeroUsize::new(1).expect("nonzero")));
+        let observer = Observer::new(sink.clone()).expect("OS namespace");
+        let other = Observer::new(Arc::new(NoopSink)).expect("OS namespace");
+        let request = observer.next_request_correlation();
+        let transaction = observer.transaction_correlation(0);
+        assert_ne!(request.as_bytes(), transaction.as_bytes());
+        assert_eq!(observer.clone().transaction_correlation(0), transaction);
+        assert_ne!(observer.transaction_correlation(1), transaction);
+        assert_ne!(other.transaction_correlation(0), transaction);
+        let event = Observation::new(
+            EventName::StorageTransaction,
+            Labels::new(Layer::Storage, Operation::Commit, Outcome::Success),
+            Correlation::request(request).with_transaction(transaction),
+        );
+        assert_eq!(observer.record(event.clone()), Delivery::Recorded);
+        assert_eq!(sink.observations().expect("snapshot"), vec![event]);
+    }
+
+    #[test]
+    fn request_sequence_saturates_without_wrapping() {
+        let observer = Observer::default();
+        observer.next_request.store(u64::MAX - 1, Ordering::Relaxed);
+        let penultimate = observer.next_request_correlation();
+        let last = observer.next_request_correlation();
+        assert_ne!(penultimate, last);
+        assert_eq!(observer.next_request_correlation(), last);
+        assert_eq!(observer.next_request.load(Ordering::Relaxed), u64::MAX);
     }
 }
