@@ -8,7 +8,8 @@ mod openmetrics;
 
 #[cfg(test)]
 pub use openmetrics::{
-    OpenMetricsConfig, OpenMetricsHealth, OpenMetricsSnapshot, OpenMetricsSnapshotError,
+    OpenMetricsConfig, OpenMetricsHealth, OpenMetricsSink, OpenMetricsSnapshot,
+    OpenMetricsSnapshotError,
 };
 
 pub use exporter::{

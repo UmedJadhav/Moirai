@@ -2,14 +2,20 @@
 
 use std::{
     cmp::Ordering as CmpOrdering,
+    collections::BTreeMap,
     fmt::{self, Write as _},
     num::NonZeroUsize,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Mutex, TryLockError,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use thiserror::Error;
 
-use crate::{Labels, MetricName, Unit};
+use crate::{
+    ExporterHealthProvider, Labels, MetricName, Observation, ObservationSink, SinkError, Unit,
+};
 
 /// Validated resource bounds for an `OpenMetrics` accumulator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -274,6 +280,117 @@ impl SeriesValue {
     }
 }
 
+/// Thread-safe bounded accumulator for the repository's closed metric schema.
+///
+/// Correlation and span identifiers are deliberately ignored. Only the five
+/// closed labels from [`Labels`] can distinguish retained series.
+#[derive(Debug)]
+pub struct OpenMetricsSink {
+    config: OpenMetricsConfig,
+    series: Mutex<BTreeMap<SeriesKey, SeriesValue>>,
+    health: HealthCounters,
+    exporter_health: Option<ExporterHealthProvider>,
+}
+
+impl OpenMetricsSink {
+    /// Creates an empty bounded accumulator.
+    #[must_use]
+    pub fn new(config: OpenMetricsConfig) -> Self {
+        Self {
+            config,
+            series: Mutex::new(BTreeMap::new()),
+            health: HealthCounters::default(),
+            exporter_health: None,
+        }
+    }
+
+    /// Creates an accumulator that includes one JSON-lines exporter's live
+    /// health in every pull snapshot.
+    ///
+    /// The bridge contributes only fixed, unlabeled families and uses one
+    /// nonblocking coherent-state read without contacting the exporter worker
+    /// or destination.
+    #[must_use]
+    pub fn with_exporter_health(
+        config: OpenMetricsConfig,
+        exporter_health: ExporterHealthProvider,
+    ) -> Self {
+        Self {
+            config,
+            series: Mutex::new(BTreeMap::new()),
+            health: HealthCounters::default(),
+            exporter_health: Some(exporter_health),
+        }
+    }
+
+    /// Returns point-in-time adapter health.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SinkError::Synchronization`] after mutex poisoning.
+    pub fn health(&self) -> Result<OpenMetricsHealth, SinkError> {
+        let series = self.series.try_lock().map_err(|error| match error {
+            TryLockError::WouldBlock => SinkError::CapacityExhausted,
+            TryLockError::Poisoned(_) => {
+                increment(&self.health.synchronization_failures);
+                SinkError::Synchronization
+            }
+        })?;
+        Ok(self.health.snapshot(series.len()))
+    }
+}
+
+impl ObservationSink for OpenMetricsSink {
+    fn record(&self, observation: Observation) -> Result<(), SinkError> {
+        let mut series = self.series.try_lock().map_err(|error| {
+            increment(&self.health.observations_dropped);
+            match error {
+                TryLockError::WouldBlock => {
+                    increment(&self.health.lock_contention);
+                    SinkError::CapacityExhausted
+                }
+                TryLockError::Poisoned(_) => {
+                    increment(&self.health.synchronization_failures);
+                    SinkError::Synchronization
+                }
+            }
+        })?;
+        let labels = observation.labels();
+        let mut new_keys = Vec::with_capacity(observation.measurements().len());
+        for measurement in observation.measurements() {
+            let key = SeriesKey {
+                metric: measurement.name(),
+                labels,
+            };
+            if !series.contains_key(&key) && !new_keys.contains(&key) {
+                new_keys.push(key);
+            }
+        }
+        if series.len().saturating_add(new_keys.len()) > self.config.max_series.get() {
+            increment(&self.health.series_overflow);
+            increment(&self.health.observations_dropped);
+            return Err(SinkError::CapacityExhausted);
+        }
+        for measurement in observation.measurements() {
+            let key = SeriesKey {
+                metric: measurement.name(),
+                labels,
+            };
+            series.entry(key).or_default().update(
+                metric_kind(measurement.name()),
+                measurement.value(),
+                &self.health,
+            );
+        }
+        increment(&self.health.observations_accepted);
+        add(
+            &self.health.measurements_recorded,
+            observation.measurements().len(),
+        );
+        Ok(())
+    }
+}
+
 /// Complete `OpenMetrics` text returned by a successful bounded snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenMetricsSnapshot(Box<str>);
@@ -468,7 +585,138 @@ fn write_bucket(
 mod tests {
 
     use super::*;
+    use crate::{Correlation, EventName, Measurement};
     use crate::{Layer, Operation, Outcome, Unit};
+
+    fn nonzero(value: usize) -> NonZeroUsize {
+        NonZeroUsize::new(value).expect("test bound is nonzero")
+    }
+
+    fn sink(max_series: usize, max_bytes: usize) -> OpenMetricsSink {
+        OpenMetricsSink::new(OpenMetricsConfig::new(
+            nonzero(max_series),
+            nonzero(max_bytes),
+        ))
+    }
+
+    fn observation(labels: Labels, measurements: &[Measurement]) -> Observation {
+        Observation::with_measurements(
+            EventName::NetworkRequest,
+            labels,
+            Correlation::none(),
+            measurements.to_vec(),
+        )
+        .expect("bounded test observation")
+    }
+
+    #[test]
+    fn series_limit_rejects_an_observation_atomically() {
+        let sink = sink(1, 16 * 1024);
+        let labels = Labels::new(Layer::Network, Operation::Execute, Outcome::Success);
+        let error = sink
+            .record(observation(
+                labels,
+                &[
+                    Measurement::new(MetricName::NetworkRequests, 1),
+                    Measurement::new(MetricName::NetworkResponseBytes, 9),
+                ],
+            ))
+            .expect_err("two new series exceed the limit");
+        assert_eq!(error, SinkError::CapacityExhausted);
+        let health = sink.health().expect("health");
+        assert_eq!(health.series, 0);
+        assert_eq!(health.observations_accepted, 0);
+        assert_eq!(health.observations_dropped, 1);
+        assert_eq!(health.series_overflow, 1);
+        assert_eq!(health.measurements_recorded, 0);
+    }
+
+    #[test]
+    fn held_accumulator_never_blocks_observation_admission() {
+        let sink = sink(1, 16 * 1024);
+        let guard = sink.series.lock().expect("hold accumulator");
+        let error = sink
+            .record(observation(
+                Labels::new(Layer::Network, Operation::Execute, Outcome::Success),
+                &[Measurement::new(MetricName::NetworkRequests, 1)],
+            ))
+            .expect_err("contention rejects immediately");
+        assert_eq!(error, SinkError::CapacityExhausted);
+        drop(guard);
+
+        let health = sink.health().expect("health");
+        assert_eq!(health.observations_dropped, 1);
+        assert_eq!(health.lock_contention, 1);
+        assert_eq!(health.series, 0);
+    }
+
+    #[test]
+    fn stage_admission_accumulates_existing_series_and_rejects_atomically() {
+        let sink = sink(2, 16 * 1024);
+        let labels = Labels::new(Layer::Network, Operation::Execute, Outcome::Success);
+        sink.record(observation(
+            labels,
+            &[
+                Measurement::new(MetricName::NetworkRequests, 1),
+                Measurement::new(MetricName::NetworkRequests, 2),
+            ],
+        ))
+        .unwrap();
+        assert_eq!(sink.health().unwrap().series, 1);
+        let before = sink.series.lock().unwrap().clone();
+        assert_eq!(
+            sink.record(observation(
+                labels,
+                &[
+                    Measurement::new(MetricName::NetworkRequests, 10),
+                    Measurement::new(MetricName::NetworkResponseBytes, 7),
+                    Measurement::new(MetricName::ActiveWork, 1),
+                ]
+            )),
+            Err(SinkError::CapacityExhausted)
+        );
+        assert_eq!(*sink.series.lock().unwrap(), before);
+        let health = sink.health().unwrap();
+        assert_eq!(health.observations_accepted, 1);
+        assert_eq!(health.observations_dropped, 1);
+        assert_eq!(health.measurements_recorded, 2);
+        assert_eq!(before.values().next().unwrap().value, 3);
+    }
+
+    #[test]
+    fn stage_exporter_bridge_retains_provider_without_contacting_worker() {
+        let directory = tempfile::tempdir().unwrap();
+        let exporter = crate::JsonLinesExporter::start(crate::ExporterConfig::new(
+            crate::JsonLinesDestination::File(directory.path().join("observations")),
+            nonzero(1),
+        ))
+        .unwrap();
+        let sink = OpenMetricsSink::with_exporter_health(
+            OpenMetricsConfig::new(nonzero(1), nonzero(4096)),
+            exporter.health_provider(),
+        );
+        assert!(
+            sink.exporter_health
+                .as_ref()
+                .unwrap()
+                .snapshot()
+                .unwrap()
+                .worker_running
+        );
+        assert_eq!(sink.health().unwrap().series, 0);
+        exporter
+            .shutdown(std::time::Duration::from_secs(1))
+            .unwrap();
+        assert!(
+            !sink
+                .exporter_health
+                .as_ref()
+                .unwrap()
+                .snapshot()
+                .unwrap()
+                .worker_running
+        );
+    }
 
     #[test]
     fn stage_text_limit_preserves_bytes_and_typed_failure() {
