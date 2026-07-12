@@ -3,6 +3,11 @@
 #![forbid(unsafe_code)]
 
 mod exporter;
+#[cfg(test)]
+mod openmetrics;
+
+#[cfg(test)]
+pub use openmetrics::{OpenMetricsConfig, OpenMetricsHealth};
 
 pub use exporter::{
     ExporterConfig, ExporterControlError, ExporterHealth, ExporterHealthProvider,
