@@ -6,11 +6,12 @@
 
 use std::{fmt, str::FromStr};
 
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 use thiserror::Error;
 
 const SHA256_BYTES: usize = 32;
 const SHA256_HEX_BYTES: usize = SHA256_BYTES * 2;
+const MAX_TARGET_ID_BYTES: usize = 64;
 
 /// A field rejected while constructing a bounded audit value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,6 +185,184 @@ const fn decode_lower_hex(byte: u8) -> Option<u8> {
     }
 }
 
+/// A trusted process component responsible for an audit event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemActor {
+    /// The service runtime.
+    Runtime,
+    /// The backup subsystem.
+    Backup,
+    /// The restore subsystem.
+    Restore,
+}
+
+/// The authenticated or internal actor responsible for an action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", content = "id", rename_all = "snake_case")]
+pub enum Actor {
+    /// A client identified by a validated certificate.
+    Certificate(CertificateFingerprint),
+    /// A trusted internal component.
+    System(SystemActor),
+}
+
+/// A security-relevant operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    /// Validate request authentication evidence after transport identity is known.
+    Authentication,
+    /// Validate the bounded request protocol contract.
+    ProtocolValidation,
+    /// Probe process health or readiness.
+    Probe,
+    /// Read the bounded operational metrics snapshot.
+    Monitor,
+    /// Read data.
+    Read,
+    /// Write data.
+    Write,
+    /// Cancel admitted work.
+    Cancel,
+    /// Begin or observe draining.
+    Drain,
+    /// Shut down the service.
+    Shutdown,
+    /// Create a backup.
+    Backup,
+    /// Restore a backup.
+    Restore,
+    /// Reload serving identity or trust roots.
+    IdentityReload,
+    /// Inspect or replace the runtime authorization policy.
+    AuthorizationPolicy,
+    /// Revoke one certificate principal from runtime authorization.
+    PrincipalRevocation,
+}
+
+/// The security or execution result of an audited operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    /// Policy admitted the operation.
+    Allowed,
+    /// Policy rejected the operation.
+    Denied,
+    /// Execution completed successfully.
+    Succeeded,
+    /// Execution failed.
+    Failed,
+    /// A bounded resource prevented admission or completion.
+    ResourceExhausted,
+}
+
+/// A fixed, non-sensitive resource category.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetKind {
+    /// The service as a whole.
+    Service,
+    /// A request execution.
+    Request,
+    /// A stored database.
+    Database,
+    /// A backup artifact.
+    Backup,
+    /// The serving identity and trust configuration.
+    Identity,
+    /// The runtime authorization policy.
+    AuthorizationPolicy,
+}
+
+/// A bounded opaque resource identifier.
+#[derive(Clone, PartialEq, Eq, Hash, Serialize)]
+#[serde(transparent)]
+pub struct TargetId(String);
+
+impl TargetId {
+    /// Parses a target identifier.
+    ///
+    /// Accepted identifiers contain 1 to 64 lowercase ASCII letters, digits,
+    /// `.`, `_`, or `-`. Callers must use opaque identifiers, never query text,
+    /// credentials, filesystem paths, or other sensitive values.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the value is empty, too long, or outside the
+    /// allow-list. The error never contains the rejected value.
+    pub fn new(value: impl AsRef<str>) -> Result<Self, ValidationError> {
+        let value = value.as_ref();
+        validate_identifier(value, MAX_TARGET_ID_BYTES, InvalidField::TargetId)?;
+        Ok(Self(value.to_owned()))
+    }
+
+    /// Returns the validated identifier.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for TargetId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_tuple("TargetId").field(&self.0).finish()
+    }
+}
+
+impl fmt::Display for TargetId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+/// A categorized, bounded audit target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Target {
+    kind: TargetKind,
+    id: TargetId,
+}
+
+impl Target {
+    /// Constructs a target from a fixed category and validated identifier.
+    #[must_use]
+    pub const fn new(kind: TargetKind, id: TargetId) -> Self {
+        Self { kind, id }
+    }
+
+    /// Returns the target category.
+    #[must_use]
+    pub const fn kind(&self) -> TargetKind {
+        self.kind
+    }
+
+    /// Returns the target identifier.
+    #[must_use]
+    pub const fn id(&self) -> &TargetId {
+        &self.id
+    }
+}
+
+fn validate_identifier(
+    value: &str,
+    maximum: usize,
+    field: InvalidField,
+) -> Result<(), ValidationError> {
+    if value.is_empty() {
+        return Err(ValidationError::new(field, InvalidReason::Empty));
+    }
+    if value.len() > maximum {
+        return Err(ValidationError::new(field, InvalidReason::TooLong));
+    }
+    if !value
+        .bytes()
+        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"._-".contains(&byte))
+    {
+        return Err(ValidationError::new(field, InvalidReason::InvalidCharacter));
+    }
+    Ok(())
+}
+
 fn write_digest_hex(digest: &[u8], formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
     for byte in digest {
         write!(formatter, "{byte:02x}")?;
@@ -194,6 +373,112 @@ fn write_digest_hex(digest: &[u8], formatter: &mut fmt::Formatter<'_>) -> fmt::R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schema_names_cover_every_action_and_outcome() {
+        let actions = [
+            Action::Authentication,
+            Action::ProtocolValidation,
+            Action::Probe,
+            Action::Monitor,
+            Action::Read,
+            Action::Write,
+            Action::Cancel,
+            Action::Drain,
+            Action::Shutdown,
+            Action::Backup,
+            Action::Restore,
+            Action::IdentityReload,
+            Action::AuthorizationPolicy,
+            Action::PrincipalRevocation,
+        ];
+        let outcomes = [
+            Outcome::Allowed,
+            Outcome::Denied,
+            Outcome::Succeeded,
+            Outcome::Failed,
+            Outcome::ResourceExhausted,
+        ];
+        assert_eq!(
+            serde_json::to_string(&actions).expect("actions encode"),
+            "[\"authentication\",\"protocol_validation\",\"probe\",\"monitor\",\"read\",\"write\",\"cancel\",\"drain\",\"shutdown\",\"backup\",\"restore\",\"identity_reload\",\"authorization_policy\",\"principal_revocation\"]"
+        );
+        assert_eq!(
+            serde_json::to_string(&outcomes).expect("outcomes encode"),
+            "[\"allowed\",\"denied\",\"succeeded\",\"failed\",\"resource_exhausted\"]"
+        );
+
+        let system_actors = [
+            SystemActor::Runtime,
+            SystemActor::Backup,
+            SystemActor::Restore,
+        ];
+        let target_kinds = [
+            TargetKind::Service,
+            TargetKind::Request,
+            TargetKind::Database,
+            TargetKind::Backup,
+            TargetKind::Identity,
+        ];
+        assert_eq!(
+            serde_json::to_string(&system_actors).expect("system actors encode"),
+            "[\"runtime\",\"backup\",\"restore\"]"
+        );
+        assert_eq!(
+            serde_json::to_string(&target_kinds).expect("target kinds encode"),
+            "[\"service\",\"request\",\"database\",\"backup\",\"identity\"]"
+        );
+    }
+
+    #[test]
+    fn stage_targets_enforce_bounds_and_character_allow_list() {
+        for input in ["a", "database-7", "a.b_c-9"] {
+            let id = TargetId::new(input).expect("valid id");
+            assert_eq!(id.as_str(), input);
+            assert_eq!(id.to_string(), input);
+        }
+        assert!(TargetId::new("a".repeat(64)).is_ok());
+        for (input, reason) in [
+            (String::new(), InvalidReason::Empty),
+            ("a".repeat(65), InvalidReason::TooLong),
+            ("Upper".to_owned(), InvalidReason::InvalidCharacter),
+            ("a/b".to_owned(), InvalidReason::InvalidCharacter),
+            ("query text".to_owned(), InvalidReason::InvalidCharacter),
+            ("é".to_owned(), InvalidReason::InvalidCharacter),
+        ] {
+            let error = TargetId::new(&input).expect_err("invalid id");
+            assert_eq!(error.field(), InvalidField::TargetId);
+            assert_eq!(error.reason(), reason);
+        }
+    }
+
+    #[test]
+    fn stage_actor_and_target_tags_are_exact() {
+        let target = Target::new(
+            TargetKind::AuthorizationPolicy,
+            TargetId::new("policy-1").expect("valid id"),
+        );
+        assert_eq!(target.kind(), TargetKind::AuthorizationPolicy);
+        assert_eq!(target.id().as_str(), "policy-1");
+        assert_eq!(
+            serde_json::to_string(&target).expect("encodes"),
+            r#"{"kind":"authorization_policy","id":"policy-1"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&Actor::System(SystemActor::Runtime)).expect("encodes"),
+            r#"{"kind":"system","id":"runtime"}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<Action>(r#""principal_revocation""#).expect("decodes"),
+            Action::PrincipalRevocation
+        );
+        assert_eq!(
+            serde_json::from_str::<Outcome>(r#""resource_exhausted""#).expect("decodes"),
+            Outcome::ResourceExhausted
+        );
+        assert!(serde_json::from_str::<Action>(r#""custom""#).is_err());
+        assert!(serde_json::from_str::<Outcome>(r#""unknown""#).is_err());
+    }
 
     #[test]
     fn fingerprint_hex_round_trip_is_stable() {
