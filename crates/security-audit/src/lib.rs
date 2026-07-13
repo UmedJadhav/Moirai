@@ -11,6 +11,8 @@ use thiserror::Error;
 
 const SHA256_BYTES: usize = 32;
 const SHA256_HEX_BYTES: usize = SHA256_BYTES * 2;
+const CORRELATION_ID_BYTES: usize = 16;
+const CORRELATION_ID_HEX_BYTES: usize = CORRELATION_ID_BYTES * 2;
 const MAX_TARGET_ID_BYTES: usize = 64;
 
 /// A field rejected while constructing a bounded audit value.
@@ -343,6 +345,239 @@ impl Target {
     }
 }
 
+/// A SHA-256 correlation digest derived from a request identifier.
+///
+/// The original caller-supplied identifier is deliberately not retained.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RequestId([u8; SHA256_BYTES]);
+
+impl RequestId {
+    /// Constructs a correlation identifier from an already-computed SHA-256 digest.
+    #[must_use]
+    pub const fn from_sha256(digest: [u8; SHA256_BYTES]) -> Self {
+        Self(digest)
+    }
+
+    /// Returns the correlation digest.
+    #[must_use]
+    pub const fn as_sha256(&self) -> &[u8; SHA256_BYTES] {
+        &self.0
+    }
+
+    fn write_hex(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_digest_hex(&self.0, formatter)
+    }
+}
+
+impl fmt::Debug for RequestId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("RequestId(")?;
+        self.write_hex(formatter)?;
+        formatter.write_str(")")
+    }
+}
+
+impl fmt::Display for RequestId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.write_hex(formatter)
+    }
+}
+
+fn write_digest_hex(digest: &[u8], formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    for byte in digest {
+        write!(formatter, "{byte:02x}")?;
+    }
+    Ok(())
+}
+
+impl Serialize for RequestId {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.collect_str(self)
+    }
+}
+
+impl FromStr for RequestId {
+    type Err = ValidationError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if value.len() != SHA256_HEX_BYTES {
+            return Err(ValidationError::new(
+                InvalidField::RequestId,
+                InvalidReason::InvalidLength,
+            ));
+        }
+        let mut digest = [0_u8; SHA256_BYTES];
+        for (output, pair) in digest.iter_mut().zip(value.as_bytes().chunks_exact(2)) {
+            let high = decode_lower_hex(pair[0]).ok_or_else(|| {
+                ValidationError::new(InvalidField::RequestId, InvalidReason::InvalidCharacter)
+            })?;
+            let low = decode_lower_hex(pair[1]).ok_or_else(|| {
+                ValidationError::new(InvalidField::RequestId, InvalidReason::InvalidCharacter)
+            })?;
+            *output = (high << 4) | low;
+        }
+        Ok(Self(digest))
+    }
+}
+
+impl<'de> Deserialize<'de> for RequestId {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// A fixed-width, non-sensitive correlation for one administrative attempt.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct OperationId([u8; CORRELATION_ID_BYTES]);
+
+impl OperationId {
+    /// Constructs an identifier from 128 bits produced by the owning boundary.
+    ///
+    /// Local administration uses secure random bytes. Authenticated network
+    /// administration may use a bounded domain-separated derivation.
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; CORRELATION_ID_BYTES]) -> Self {
+        Self(bytes)
+    }
+
+    /// Returns the fixed-width identifier bytes.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; CORRELATION_ID_BYTES] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for OperationId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("OperationId(")?;
+        write_digest_hex(&self.0, formatter)?;
+        formatter.write_str(")")
+    }
+}
+
+impl fmt::Display for OperationId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_digest_hex(&self.0, formatter)
+    }
+}
+
+impl FromStr for OperationId {
+    type Err = ValidationError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        decode_correlation_id(value, InvalidField::OperationId).map(Self)
+    }
+}
+
+impl Serialize for OperationId {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for OperationId {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// A fixed-width, non-sensitive correlation for an administrative artifact.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ArtifactId([u8; CORRELATION_ID_BYTES]);
+
+impl ArtifactId {
+    /// Constructs an identifier from 128 bits produced by the artifact owner.
+    ///
+    /// The backup implementation derives this value from canonical validated
+    /// manifest bytes without storing it in the manifest.
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; CORRELATION_ID_BYTES]) -> Self {
+        Self(bytes)
+    }
+
+    /// Returns the fixed-width identifier bytes.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; CORRELATION_ID_BYTES] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for ArtifactId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("ArtifactId(")?;
+        write_digest_hex(&self.0, formatter)?;
+        formatter.write_str(")")
+    }
+}
+
+impl fmt::Display for ArtifactId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_digest_hex(&self.0, formatter)
+    }
+}
+
+impl FromStr for ArtifactId {
+    type Err = ValidationError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        decode_correlation_id(value, InvalidField::ArtifactId).map(Self)
+    }
+}
+
+impl Serialize for ArtifactId {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ArtifactId {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+fn decode_correlation_id(
+    value: &str,
+    field: InvalidField,
+) -> Result<[u8; CORRELATION_ID_BYTES], ValidationError> {
+    if value.len() != CORRELATION_ID_HEX_BYTES {
+        return Err(ValidationError::new(field, InvalidReason::InvalidLength));
+    }
+    let mut decoded = [0_u8; CORRELATION_ID_BYTES];
+    for (output, pair) in decoded.iter_mut().zip(value.as_bytes().chunks_exact(2)) {
+        let high = decode_lower_hex(pair[0])
+            .ok_or_else(|| ValidationError::new(field, InvalidReason::InvalidCharacter))?;
+        let low = decode_lower_hex(pair[1])
+            .ok_or_else(|| ValidationError::new(field, InvalidReason::InvalidCharacter))?;
+        *output = (high << 4) | low;
+    }
+    Ok(decoded)
+}
+
 fn validate_identifier(
     value: &str,
     maximum: usize,
@@ -363,16 +598,96 @@ fn validate_identifier(
     Ok(())
 }
 
-fn write_digest_hex(digest: &[u8], formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-    for byte in digest {
-        write!(formatter, "{byte:02x}")?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage_correlation_types_encode_fixed_width_and_round_trip() {
+        let request = RequestId::from_sha256([0xab; 32]);
+        let operation = OperationId::from_bytes([0x12; 16]);
+        let artifact = ArtifactId::from_bytes([0x34; 16]);
+        assert_eq!(request.as_sha256(), &[0xab; 32]);
+        assert_eq!(operation.as_bytes(), &[0x12; 16]);
+        assert_eq!(artifact.as_bytes(), &[0x34; 16]);
+        assert_eq!(request.to_string(), "ab".repeat(32));
+        assert_eq!(operation.to_string(), "12".repeat(16));
+        assert_eq!(artifact.to_string(), "34".repeat(16));
+        assert_eq!(request.to_string().parse(), Ok(request));
+        assert_eq!(operation.to_string().parse(), Ok(operation));
+        assert_eq!(artifact.to_string().parse(), Ok(artifact));
+        let encoded = serde_json::to_string(&request).expect("encodes");
+        assert_eq!(encoded, format!("\"{}\"", "ab".repeat(32)));
+        assert_eq!(
+            serde_json::from_str::<RequestId>(&encoded).expect("decodes"),
+            request
+        );
+        let encoded = serde_json::to_string(&operation).expect("encodes");
+        assert_eq!(encoded, format!("\"{}\"", "12".repeat(16)));
+        assert_eq!(
+            serde_json::from_str::<OperationId>(&encoded).expect("decodes"),
+            operation
+        );
+        let encoded = serde_json::to_string(&artifact).expect("encodes");
+        assert_eq!(encoded, format!("\"{}\"", "34".repeat(16)));
+        assert_eq!(
+            serde_json::from_str::<ArtifactId>(&encoded).expect("decodes"),
+            artifact
+        );
+    }
+
+    #[test]
+    fn stage_correlation_decoding_rejects_noncanonical_and_redacts_input() {
+        for input in [
+            String::new(),
+            "a".repeat(31),
+            "f".repeat(33),
+            "A".repeat(32),
+            "é".repeat(16),
+        ] {
+            for error in [
+                input
+                    .parse::<OperationId>()
+                    .expect_err("operation rejected"),
+                input.parse::<ArtifactId>().expect_err("artifact rejected"),
+            ] {
+                let reason = if input.len() == 32 {
+                    InvalidReason::InvalidCharacter
+                } else {
+                    InvalidReason::InvalidLength
+                };
+                assert_eq!(error.reason(), reason);
+            }
+            let json = serde_json::to_string(&input).expect("encodes");
+            assert!(serde_json::from_str::<OperationId>(&json).is_err());
+            assert!(serde_json::from_str::<ArtifactId>(&json).is_err());
+        }
+        for input in [
+            String::new(),
+            "a".repeat(63),
+            "f".repeat(65),
+            "A".repeat(64),
+            "é".repeat(32),
+        ] {
+            let error = input.parse::<RequestId>().expect_err("request rejected");
+            assert_eq!(error.field(), InvalidField::RequestId);
+            let json = serde_json::to_string(&input).expect("encodes");
+            assert!(serde_json::from_str::<RequestId>(&json).is_err());
+        }
+        let rejected = "PRIVATE-CORRELATION-MATERIAL";
+        for error in [
+            rejected.parse::<RequestId>().expect_err("request rejected"),
+            rejected
+                .parse::<OperationId>()
+                .expect_err("operation rejected"),
+            rejected
+                .parse::<ArtifactId>()
+                .expect_err("artifact rejected"),
+        ] {
+            assert!(!error.to_string().contains(rejected));
+            assert!(!format!("{error:?}").contains(rejected));
+        }
+    }
 
     #[test]
     fn schema_names_cover_every_action_and_outcome() {
