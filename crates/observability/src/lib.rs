@@ -3,10 +3,8 @@
 #![forbid(unsafe_code)]
 
 mod exporter;
-#[cfg(test)]
 mod openmetrics;
 
-#[cfg(test)]
 pub use openmetrics::{
     OpenMetricsConfig, OpenMetricsHealth, OpenMetricsSink, OpenMetricsSnapshot,
     OpenMetricsSnapshotError,

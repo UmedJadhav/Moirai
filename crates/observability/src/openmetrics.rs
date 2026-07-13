@@ -14,7 +14,8 @@ use std::{
 use thiserror::Error;
 
 use crate::{
-    ExporterHealthProvider, Labels, MetricName, Observation, ObservationSink, SinkError, Unit,
+    ExporterHealth, ExporterHealthProvider, Labels, MetricName, Observation, ObservationSink,
+    SinkError, Unit,
 };
 
 /// Validated resource bounds for an `OpenMetrics` accumulator.
@@ -338,6 +339,62 @@ impl OpenMetricsSink {
         })?;
         Ok(self.health.snapshot(series.len()))
     }
+
+    /// Encodes a deterministic bounded `OpenMetrics` text snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error after mutex poisoning or when the configured output
+    /// limit cannot contain the complete snapshot. Partial output is never
+    /// returned.
+    pub fn snapshot(&self) -> Result<OpenMetricsSnapshot, OpenMetricsSnapshotError> {
+        increment(&self.health.snapshot_attempts);
+        let result = self.encode_snapshot();
+        if result.is_err() {
+            increment(&self.health.snapshot_failures);
+        }
+        result
+    }
+
+    fn encode_snapshot(&self) -> Result<OpenMetricsSnapshot, OpenMetricsSnapshotError> {
+        let (series, health) = {
+            let series = self.series.lock().map_err(|_| {
+                increment(&self.health.synchronization_failures);
+                OpenMetricsSnapshotError::Synchronization
+            })?;
+            let health = self.health.snapshot(series.len());
+            (series.clone(), health)
+        };
+        let mut output = BoundedText::new(self.config.max_snapshot_bytes.get());
+        let mut preceding_metric = None;
+        for (key, value) in &series {
+            if preceding_metric != Some(key.metric) {
+                let name = openmetrics_name(key.metric);
+                writeln!(
+                    output,
+                    "# TYPE {name} {}",
+                    kind_name(metric_kind(key.metric))
+                )?;
+                if let Some(unit) = openmetrics_unit(key.metric) {
+                    writeln!(output, "# UNIT {name} {unit}")?;
+                }
+                writeln!(output, "# HELP {name} Moirai bounded observation metric.")?;
+                preceding_metric = Some(key.metric);
+            }
+            write_series(&mut output, *key, *value)?;
+        }
+        write_health(&mut output, health)?;
+        if let Some(provider) = &self.exporter_health {
+            write_exporter_health(
+                &mut output,
+                provider
+                    .snapshot()
+                    .map_err(|_| OpenMetricsSnapshotError::ExporterHealthUnavailable)?,
+            )?;
+        }
+        output.write_str("# EOF\n")?;
+        Ok(OpenMetricsSnapshot(output.finish().into_boxed_str()))
+    }
 }
 
 impl ObservationSink for OpenMetricsSink {
@@ -581,12 +638,121 @@ fn write_bucket(
     )
 }
 
+fn write_health(output: &mut BoundedText, health: OpenMetricsHealth) -> fmt::Result {
+    write_health_counter(
+        output,
+        "moirai_openmetrics_observations_accepted",
+        health.observations_accepted,
+    )?;
+    write_health_counter(
+        output,
+        "moirai_openmetrics_observations_dropped",
+        health.observations_dropped,
+    )?;
+    write_health_counter(
+        output,
+        "moirai_openmetrics_measurements_recorded",
+        health.measurements_recorded,
+    )?;
+    write_health_counter(
+        output,
+        "moirai_openmetrics_series_overflow",
+        health.series_overflow,
+    )?;
+    write_health_counter(
+        output,
+        "moirai_openmetrics_lock_contention",
+        health.lock_contention,
+    )?;
+    write_health_counter(
+        output,
+        "moirai_openmetrics_synchronization_failures",
+        health.synchronization_failures,
+    )?;
+    write_health_counter(
+        output,
+        "moirai_openmetrics_arithmetic_saturations",
+        health.arithmetic_saturations,
+    )?;
+    write_health_counter(
+        output,
+        "moirai_openmetrics_snapshot_failures",
+        health.snapshot_failures,
+    )?;
+    write_health_gauge(output, "moirai_openmetrics_series", health.series)?;
+    write_health_gauge(
+        output,
+        "moirai_openmetrics_healthy",
+        usize::from(health.healthy()),
+    )
+}
+
+fn write_exporter_health(output: &mut BoundedText, health: ExporterHealth) -> fmt::Result {
+    write_health_counter(output, "moirai_exporter_accepted", health.accepted)?;
+    write_health_counter(output, "moirai_exporter_delivered", health.delivered)?;
+    write_health_counter(output, "moirai_exporter_dropped", health.dropped)?;
+    write_health_counter(
+        output,
+        "moirai_exporter_queue_overflow",
+        health.queue_overflow,
+    )?;
+    write_health_counter(
+        output,
+        "moirai_exporter_destination_failures",
+        health.destination_failures,
+    )?;
+    write_health_counter(
+        output,
+        "moirai_exporter_rejected_after_close",
+        health.rejected_after_close,
+    )?;
+    write_health_counter(
+        output,
+        "moirai_exporter_shutdown_timeouts",
+        health.shutdown_timeouts,
+    )?;
+    write_health_gauge_u64(output, "moirai_exporter_pending", health.pending)?;
+    write_health_gauge(
+        output,
+        "moirai_exporter_destination_healthy",
+        usize::from(health.destination_healthy),
+    )?;
+    write_health_gauge(
+        output,
+        "moirai_exporter_worker_running",
+        usize::from(health.worker_running),
+    )?;
+    write_health_gauge(
+        output,
+        "moirai_exporter_healthy",
+        usize::from(health.healthy()),
+    )
+}
+
+fn write_health_counter(output: &mut BoundedText, name: &str, value: u64) -> fmt::Result {
+    writeln!(output, "# TYPE {name} counter")?;
+    writeln!(output, "# HELP {name} Moirai monitoring adapter health.")?;
+    writeln!(output, "{name}_total {value}")
+}
+
+fn write_health_gauge(output: &mut BoundedText, name: &str, value: usize) -> fmt::Result {
+    writeln!(output, "# TYPE {name} gauge")?;
+    writeln!(output, "# HELP {name} Moirai monitoring adapter health.")?;
+    writeln!(output, "{name} {value}")
+}
+
+fn write_health_gauge_u64(output: &mut BoundedText, name: &str, value: u64) -> fmt::Result {
+    writeln!(output, "# TYPE {name} gauge")?;
+    writeln!(output, "# HELP {name} Moirai monitoring adapter health.")?;
+    writeln!(output, "{name} {value}")
+}
+
 #[cfg(test)]
 mod tests {
 
     use super::*;
     use crate::{Correlation, EventName, Measurement};
-    use crate::{Layer, Operation, Outcome, Unit};
+    use crate::{Layer, Operation, Outcome, Subject, Unit};
 
     fn nonzero(value: usize) -> NonZeroUsize {
         NonZeroUsize::new(value).expect("test bound is nonzero")
@@ -648,6 +814,83 @@ mod tests {
         assert_eq!(health.observations_dropped, 1);
         assert_eq!(health.lock_contention, 1);
         assert_eq!(health.series, 0);
+    }
+
+    #[test]
+    fn counters_gauges_histograms_and_summaries_retain_exact_values() {
+        let sink = sink(16, 16 * 1024);
+        let labels = Labels::new(Layer::Network, Operation::Execute, Outcome::Success)
+            .with_subject(Subject::NetworkRequest);
+        sink.record(observation(
+            labels,
+            &[
+                Measurement::new(MetricName::NetworkRequests, 1),
+                Measurement::new(MetricName::NetworkRequestDuration, 7),
+                Measurement::new(MetricName::NetworkResponseBytes, 7),
+                Measurement::new(MetricName::ActiveWork, 3),
+            ],
+        ))
+        .expect("first observation");
+        sink.record(observation(
+            labels,
+            &[
+                Measurement::new(MetricName::NetworkRequests, 2),
+                Measurement::new(MetricName::NetworkRequestDuration, 11),
+                Measurement::new(MetricName::NetworkResponseBytes, 11),
+                Measurement::new(MetricName::ActiveWork, 1),
+            ],
+        ))
+        .expect("second observation");
+
+        let snapshot = sink.snapshot().expect("snapshot");
+        let text = snapshot.as_str();
+        assert!(text.contains("# TYPE moirai_network_requests counter\n"));
+        assert!(text.contains("# TYPE moirai_network_request_duration_microseconds histogram\n"));
+        assert!(text.contains("# TYPE moirai_network_response_bytes summary\n"));
+        assert!(text.contains("moirai_network_response_bytes_sum{layer=\"network\",operation=\"execute\",outcome=\"success\",durability=\"none\",subject=\"network_request\"} 18\n"));
+        assert!(text.contains("moirai_network_response_bytes_count{layer=\"network\",operation=\"execute\",outcome=\"success\",durability=\"none\",subject=\"network_request\"} 2\n"));
+        assert!(!text.contains("moirai_network_response_bytes_bucket"));
+        assert!(
+            text.contains("# UNIT moirai_network_request_duration_microseconds microseconds\n")
+        );
+        assert!(text.contains(
+            "# HELP moirai_network_request_duration_microseconds Moirai bounded observation metric.\n"
+        ));
+        assert!(text.contains("moirai_network_requests_total{layer=\"network\",operation=\"execute\",outcome=\"success\",durability=\"none\",subject=\"network_request\"} 3\n"));
+        assert!(text.contains("moirai_network_request_duration_microseconds_sum{layer=\"network\",operation=\"execute\",outcome=\"success\",durability=\"none\",subject=\"network_request\"} 18\n"));
+        assert!(text.contains("moirai_network_request_duration_microseconds_count{layer=\"network\",operation=\"execute\",outcome=\"success\",durability=\"none\",subject=\"network_request\"} 2\n"));
+        assert!(text.contains("moirai_work_active{layer=\"network\",operation=\"execute\",outcome=\"success\",durability=\"none\",subject=\"network_request\"} 1\n"));
+        assert!(text.ends_with("# EOF\n"));
+    }
+
+    #[test]
+    fn output_limit_never_returns_a_partial_snapshot() {
+        let sink = sink(1, 32);
+        assert_eq!(
+            sink.snapshot(),
+            Err(OpenMetricsSnapshotError::OutputLimitExceeded)
+        );
+        let health = sink.health().expect("health");
+        assert_eq!(health.snapshot_attempts, 1);
+        assert_eq!(health.snapshot_failures, 1);
+        assert!(!health.healthy());
+    }
+
+    #[test]
+    fn histogram_growth_respects_snapshot_bound_without_partial_output() {
+        let sink = sink(1, 2048);
+        sink.record(observation(
+            Labels::new(Layer::Network, Operation::Execute, Outcome::Success),
+            &[Measurement::new(MetricName::NetworkRequestDuration, 50_000)],
+        ))
+        .unwrap();
+        assert_eq!(
+            sink.snapshot(),
+            Err(OpenMetricsSnapshotError::OutputLimitExceeded)
+        );
+        let health = sink.health().unwrap();
+        assert_eq!(health.series, 1);
+        assert_eq!(health.snapshot_failures, 1);
     }
 
     #[test]
