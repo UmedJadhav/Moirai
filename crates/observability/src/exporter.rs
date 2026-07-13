@@ -658,7 +658,8 @@ mod tests {
 
     use crate::{
         Correlation, Delivery, EventName, Labels, Layer, Measurement, MetricName, Observer,
-        Operation, Outcome, SpanBoundary, SpanName, SpanOutcome, SpanSpec, Subject,
+        OpenMetricsConfig, OpenMetricsSink, OpenMetricsSnapshotError, Operation, Outcome,
+        SpanBoundary, SpanName, SpanOutcome, SpanSpec, Subject,
     };
 
     use super::*;
@@ -806,6 +807,47 @@ mod tests {
         assert!(!health.destination_healthy);
     }
 
+    #[test]
+    fn destination_failure_is_visible_in_live_pull_health_before_shutdown() {
+        let exporter = JsonLinesExporter::start_with_writer(capacity(8), Box::new(FailingWriter))
+            .expect("worker starts");
+        let metrics = OpenMetricsSink::with_exporter_health(
+            OpenMetricsConfig::new(capacity(8), capacity(32 * 1024)),
+            exporter.health_provider(),
+        );
+        let observer = Observer::new(exporter.sink()).expect("entropy is available");
+
+        assert_eq!(
+            observer.record(observation(Operation::Startup, 1)),
+            Delivery::Recorded
+        );
+        assert_eq!(
+            exporter.flush(Duration::from_secs(1)),
+            Err(ExporterControlError::DestinationUnavailable)
+        );
+
+        let snapshot = metrics.snapshot().expect("live health snapshot");
+        let text = snapshot.as_str();
+        assert!(text.contains("moirai_exporter_dropped_total 1\n"));
+        assert!(text.contains("moirai_exporter_destination_failures_total 1\n"));
+        assert!(text.contains("moirai_exporter_pending 0\n"));
+        assert!(text.contains("moirai_exporter_destination_healthy 0\n"));
+        assert!(text.contains("moirai_exporter_worker_running 1\n"));
+        assert!(text.contains("moirai_exporter_healthy 0\n"));
+
+        assert_eq!(
+            observer.record(observation(Operation::Ready, 2)),
+            Delivery::Recorded,
+            "asynchronous destination failure must not change application correctness"
+        );
+        assert_eq!(observer.dropped(), 0);
+        drop(observer);
+        assert!(matches!(
+            exporter.shutdown(Duration::from_secs(1)),
+            Err(ExporterShutdownError::DestinationUnavailable { .. })
+        ));
+    }
+
     #[derive(Default)]
     struct GateState {
         entered: bool,
@@ -852,11 +894,15 @@ mod tests {
     }
 
     #[test]
-    fn stage_saturation_is_bounded_without_the_pull_bridge() {
+    fn saturation_is_bounded_and_counted_without_blocking_recording() {
         let destination = BlockingWriter::default();
         let exporter =
             JsonLinesExporter::start_with_writer(capacity(1), Box::new(destination.clone()))
                 .expect("worker starts");
+        let metrics = OpenMetricsSink::with_exporter_health(
+            OpenMetricsConfig::new(capacity(8), capacity(32 * 1024)),
+            exporter.health_provider(),
+        );
         let observer = Observer::new(exporter.sink()).expect("entropy is available");
         assert_eq!(
             observer.record(observation(Operation::Startup, 1)),
@@ -878,6 +924,20 @@ mod tests {
         assert_eq!(health.queue_overflow, 1);
         assert_eq!(health.dropped, 1);
         assert_eq!(observer.dropped(), 1);
+        let snapshot = metrics.snapshot().expect("live backlog snapshot");
+        assert!(
+            snapshot
+                .as_str()
+                .contains("moirai_exporter_queue_overflow_total 1\n")
+        );
+        assert!(
+            snapshot
+                .as_str()
+                .contains("moirai_exporter_dropped_total 1\n")
+        );
+        assert!(snapshot.as_str().contains("moirai_exporter_pending 2\n"));
+        assert!(snapshot.as_str().contains("moirai_exporter_healthy 0\n"));
+
         destination.release();
         drop(observer);
         let report = exporter
@@ -942,6 +1002,35 @@ mod tests {
         assert_eq!(final_health.dropped, 0);
 
         drop(observer);
+        exporter
+            .shutdown(Duration::from_secs(1))
+            .expect("exporter shuts down");
+    }
+
+    #[test]
+    fn health_provider_returns_contention_without_waiting() {
+        let exporter =
+            JsonLinesExporter::start_with_writer(capacity(1), Box::new(SharedBytes::default()))
+                .expect("worker starts");
+        let provider = exporter.health_provider();
+        let metrics = OpenMetricsSink::with_exporter_health(
+            OpenMetricsConfig::new(capacity(1), capacity(32 * 1024)),
+            provider.clone(),
+        );
+        let guard = exporter.sink.health.state.lock().expect("health lock");
+
+        let started = Instant::now();
+        assert_eq!(
+            provider.snapshot(),
+            Err(ExporterHealthSnapshotError::Contended)
+        );
+        assert_eq!(
+            metrics.snapshot(),
+            Err(OpenMetricsSnapshotError::ExporterHealthUnavailable)
+        );
+        assert!(started.elapsed() < Duration::from_millis(100));
+
+        drop(guard);
         exporter
             .shutdown(Duration::from_secs(1))
             .expect("exporter shuts down");

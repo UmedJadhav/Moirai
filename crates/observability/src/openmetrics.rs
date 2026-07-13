@@ -749,10 +749,13 @@ fn write_health_gauge_u64(output: &mut BoundedText, name: &str, value: u64) -> f
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use crate::{
+        Correlation, EventName, Layer, Measurement, Observer, Operation, Outcome, Subject,
+    };
 
     use super::*;
-    use crate::{Correlation, EventName, Measurement};
-    use crate::{Layer, Operation, Outcome, Subject, Unit};
 
     fn nonzero(value: usize) -> NonZeroUsize {
         NonZeroUsize::new(value).expect("test bound is nonzero")
@@ -773,47 +776,6 @@ mod tests {
             measurements.to_vec(),
         )
         .expect("bounded test observation")
-    }
-
-    #[test]
-    fn series_limit_rejects_an_observation_atomically() {
-        let sink = sink(1, 16 * 1024);
-        let labels = Labels::new(Layer::Network, Operation::Execute, Outcome::Success);
-        let error = sink
-            .record(observation(
-                labels,
-                &[
-                    Measurement::new(MetricName::NetworkRequests, 1),
-                    Measurement::new(MetricName::NetworkResponseBytes, 9),
-                ],
-            ))
-            .expect_err("two new series exceed the limit");
-        assert_eq!(error, SinkError::CapacityExhausted);
-        let health = sink.health().expect("health");
-        assert_eq!(health.series, 0);
-        assert_eq!(health.observations_accepted, 0);
-        assert_eq!(health.observations_dropped, 1);
-        assert_eq!(health.series_overflow, 1);
-        assert_eq!(health.measurements_recorded, 0);
-    }
-
-    #[test]
-    fn held_accumulator_never_blocks_observation_admission() {
-        let sink = sink(1, 16 * 1024);
-        let guard = sink.series.lock().expect("hold accumulator");
-        let error = sink
-            .record(observation(
-                Labels::new(Layer::Network, Operation::Execute, Outcome::Success),
-                &[Measurement::new(MetricName::NetworkRequests, 1)],
-            ))
-            .expect_err("contention rejects immediately");
-        assert_eq!(error, SinkError::CapacityExhausted);
-        drop(guard);
-
-        let health = sink.health().expect("health");
-        assert_eq!(health.observations_dropped, 1);
-        assert_eq!(health.lock_contention, 1);
-        assert_eq!(health.series, 0);
     }
 
     #[test]
@@ -864,6 +826,50 @@ mod tests {
     }
 
     #[test]
+    fn snapshots_are_deterministic_and_exclude_correlation() {
+        let sink = Arc::new(sink(8, 16 * 1024));
+        let observer = Observer::new(Arc::clone(&sink) as Arc<dyn ObservationSink>)
+            .expect("entropy is available");
+        let correlation = Correlation::request(observer.next_request_correlation());
+        let record = Observation::with_measurements(
+            EventName::NetworkRequest,
+            Labels::new(Layer::Network, Operation::Execute, Outcome::Success),
+            correlation,
+            [Measurement::new(MetricName::NetworkRequests, 1)],
+        )
+        .expect("bounded observation");
+        sink.record(record).expect("record accepted");
+
+        let first = sink.snapshot().expect("first snapshot");
+        let second = sink.snapshot().expect("second snapshot");
+        assert_eq!(first, second);
+        assert!(!first.as_str().contains("request_correlation"));
+        assert!(!first.as_str().contains("span_id"));
+    }
+
+    #[test]
+    fn series_limit_rejects_an_observation_atomically() {
+        let sink = sink(1, 16 * 1024);
+        let labels = Labels::new(Layer::Network, Operation::Execute, Outcome::Success);
+        let error = sink
+            .record(observation(
+                labels,
+                &[
+                    Measurement::new(MetricName::NetworkRequests, 1),
+                    Measurement::new(MetricName::NetworkResponseBytes, 9),
+                ],
+            ))
+            .expect_err("two new series exceed the limit");
+        assert_eq!(error, SinkError::CapacityExhausted);
+        let health = sink.health().expect("health");
+        assert_eq!(health.series, 0);
+        assert_eq!(health.observations_accepted, 0);
+        assert_eq!(health.observations_dropped, 1);
+        assert_eq!(health.series_overflow, 1);
+        assert_eq!(health.measurements_recorded, 0);
+    }
+
+    #[test]
     fn output_limit_never_returns_a_partial_snapshot() {
         let sink = sink(1, 32);
         assert_eq!(
@@ -877,160 +883,20 @@ mod tests {
     }
 
     #[test]
-    fn histogram_growth_respects_snapshot_bound_without_partial_output() {
-        let sink = sink(1, 2048);
-        sink.record(observation(
-            Labels::new(Layer::Network, Operation::Execute, Outcome::Success),
-            &[Measurement::new(MetricName::NetworkRequestDuration, 50_000)],
-        ))
-        .unwrap();
+    fn ordering_is_independent_of_arrival_order() {
+        let left = sink(8, 16 * 1024);
+        let right = sink(8, 16 * 1024);
+        let success = Labels::new(Layer::Network, Operation::Execute, Outcome::Success);
+        let error = Labels::new(Layer::Network, Operation::Execute, Outcome::Error);
+        let a = observation(success, &[Measurement::new(MetricName::NetworkRequests, 1)]);
+        let b = observation(error, &[Measurement::new(MetricName::NetworkRequests, 2)]);
+        left.record(a.clone()).expect("left a");
+        left.record(b.clone()).expect("left b");
+        right.record(b).expect("right b");
+        right.record(a).expect("right a");
         assert_eq!(
-            sink.snapshot(),
-            Err(OpenMetricsSnapshotError::OutputLimitExceeded)
-        );
-        let health = sink.health().unwrap();
-        assert_eq!(health.series, 1);
-        assert_eq!(health.snapshot_failures, 1);
-    }
-
-    #[test]
-    fn stage_admission_accumulates_existing_series_and_rejects_atomically() {
-        let sink = sink(2, 16 * 1024);
-        let labels = Labels::new(Layer::Network, Operation::Execute, Outcome::Success);
-        sink.record(observation(
-            labels,
-            &[
-                Measurement::new(MetricName::NetworkRequests, 1),
-                Measurement::new(MetricName::NetworkRequests, 2),
-            ],
-        ))
-        .unwrap();
-        assert_eq!(sink.health().unwrap().series, 1);
-        let before = sink.series.lock().unwrap().clone();
-        assert_eq!(
-            sink.record(observation(
-                labels,
-                &[
-                    Measurement::new(MetricName::NetworkRequests, 10),
-                    Measurement::new(MetricName::NetworkResponseBytes, 7),
-                    Measurement::new(MetricName::ActiveWork, 1),
-                ]
-            )),
-            Err(SinkError::CapacityExhausted)
-        );
-        assert_eq!(*sink.series.lock().unwrap(), before);
-        let health = sink.health().unwrap();
-        assert_eq!(health.observations_accepted, 1);
-        assert_eq!(health.observations_dropped, 1);
-        assert_eq!(health.measurements_recorded, 2);
-        assert_eq!(before.values().next().unwrap().value, 3);
-    }
-
-    #[test]
-    fn stage_exporter_bridge_retains_provider_without_contacting_worker() {
-        let directory = tempfile::tempdir().unwrap();
-        let exporter = crate::JsonLinesExporter::start(crate::ExporterConfig::new(
-            crate::JsonLinesDestination::File(directory.path().join("observations")),
-            nonzero(1),
-        ))
-        .unwrap();
-        let sink = OpenMetricsSink::with_exporter_health(
-            OpenMetricsConfig::new(nonzero(1), nonzero(4096)),
-            exporter.health_provider(),
-        );
-        assert!(
-            sink.exporter_health
-                .as_ref()
-                .unwrap()
-                .snapshot()
-                .unwrap()
-                .worker_running
-        );
-        assert_eq!(sink.health().unwrap().series, 0);
-        exporter
-            .shutdown(std::time::Duration::from_secs(1))
-            .unwrap();
-        assert!(
-            !sink
-                .exporter_health
-                .as_ref()
-                .unwrap()
-                .snapshot()
-                .unwrap()
-                .worker_running
-        );
-    }
-
-    #[test]
-    fn stage_text_limit_preserves_bytes_and_typed_failure() {
-        let mut output = BoundedText::new(6);
-        output.write_str("# EOF\n").unwrap();
-        assert!(output.write_str("x").is_err());
-        let snapshot = OpenMetricsSnapshot(output.finish().into_boxed_str());
-        assert_eq!(snapshot.as_str(), "# EOF\n");
-        assert_eq!(&*snapshot.into_boxed_str(), "# EOF\n");
-        assert_eq!(
-            OpenMetricsSnapshotError::from(fmt::Error),
-            OpenMetricsSnapshotError::OutputLimitExceeded
-        );
-        for (kind, name) in [
-            (MetricKind::Counter, "counter"),
-            (MetricKind::Gauge, "gauge"),
-            (MetricKind::Summary, "summary"),
-            (MetricKind::Histogram, "histogram"),
-        ] {
-            assert_eq!(kind_name(kind), name);
-        }
-        for metric in MetricName::ALL {
-            assert_eq!(
-                openmetrics_unit(*metric).is_none(),
-                metric.unit() == Unit::Count
-            );
-        }
-    }
-
-    #[test]
-    fn stage_series_encoder_has_exact_closed_labels_and_samples() {
-        let labels = Labels::new(Layer::Network, Operation::Execute, Outcome::Success);
-        let mut output = BoundedText::new(16 * 1024);
-        let health = HealthCounters::default();
-        for metric in [
-            MetricName::NetworkRequests,
-            MetricName::ActiveWork,
-            MetricName::NetworkResponseBytes,
-            MetricName::NetworkRequestDuration,
-        ] {
-            let mut value = SeriesValue::default();
-            for sample in [7, 11] {
-                value.update(metric_kind(metric), sample, &health);
-            }
-            write_series(&mut output, SeriesKey { metric, labels }, value).unwrap();
-        }
-        let text = output.finish();
-        let labels = "{layer=\"network\",operation=\"execute\",outcome=\"success\",durability=\"none\",subject=\"none\"}";
-        for (name, value) in [
-            ("moirai_network_requests_total", 18),
-            ("moirai_work_active", 11),
-            ("moirai_network_response_bytes_sum", 18),
-            ("moirai_network_response_bytes_count", 2),
-        ] {
-            assert!(text.contains(&format!("{name}{labels} {value}\n")));
-        }
-        assert!(text.contains("le=\"0\"} 0\n"));
-        assert!(text.contains("le=\"100\"} 2\n"));
-        assert!(text.contains("le=\"+Inf\"} 2\n"));
-        assert_eq!(text.lines().count(), 31);
-        let mut tiny = BoundedText::new(32);
-        assert!(
-            write_series(
-                &mut tiny,
-                SeriesKey {
-                    metric: MetricName::NetworkRequests,
-                    labels: Labels::new(Layer::Network, Operation::Execute, Outcome::Success),
-                },
-                SeriesValue::default()
-            )
-            .is_err()
+            left.snapshot().expect("left snapshot"),
+            right.snapshot().expect("right snapshot")
         );
     }
 
@@ -1051,66 +917,7 @@ mod tests {
     }
 
     #[test]
-    fn stage_bounds_health_and_ordered_keys_are_explicit() {
-        let config = OpenMetricsConfig::new(
-            NonZeroUsize::new(8).unwrap(),
-            NonZeroUsize::new(4096).unwrap(),
-        );
-        assert_eq!(config.max_series().get(), 8);
-        assert_eq!(config.max_snapshot_bytes().get(), 4096);
-        let health = HealthCounters::default();
-        increment(&health.observations_accepted);
-        add(&health.measurements_recorded, 2);
-        let snapshot = health.snapshot(2);
-        assert_eq!(snapshot.observations_accepted, 1);
-        assert_eq!(snapshot.measurements_recorded, 2);
-        assert_eq!(snapshot.series, 2);
-        assert!(snapshot.healthy());
-        increment(&health.observations_dropped);
-        assert!(!health.snapshot(2).healthy());
-        let labels = Labels::new(Layer::Network, Operation::Execute, Outcome::Success);
-        let left = SeriesKey {
-            metric: MetricName::NetworkRequests,
-            labels,
-        };
-        let right = SeriesKey {
-            metric: MetricName::NetworkResponseBytes,
-            labels,
-        };
-        assert!(left < right);
-        assert_eq!(left.partial_cmp(&right), Some(left.cmp(&right)));
-        for metric in MetricName::ALL {
-            assert_eq!(
-                metric_kind(*metric) == MetricKind::Histogram,
-                metric.unit() == Unit::Microseconds
-            );
-        }
-    }
-
-    #[test]
-    fn stage_metric_kinds_preserve_independent_expected_values() {
-        let health = HealthCounters::default();
-        let mut counter = SeriesValue::default();
-        let mut gauge = SeriesValue::default();
-        let mut summary = SeriesValue::default();
-        let mut histogram = SeriesValue::default();
-        for value in [7, 11] {
-            counter.update(MetricKind::Counter, value, &health);
-            gauge.update(MetricKind::Gauge, value, &health);
-            summary.update(MetricKind::Summary, value, &health);
-            histogram.update(MetricKind::Histogram, value, &health);
-        }
-        assert_eq!((counter.value, counter.count), (18, 0));
-        assert_eq!((gauge.value, gauge.count), (11, 0));
-        assert_eq!((summary.value, summary.count), (18, 2));
-        assert_eq!((histogram.value, histogram.count), (18, 2));
-        assert_eq!(histogram.buckets[0], 0);
-        assert!(histogram.buckets[1..].iter().all(|count| *count == 2));
-        assert!(health.snapshot(4).healthy());
-    }
-
-    #[test]
-    fn stage_histogram_boundaries_match_exhaustive_counts() {
+    fn histogram_boundaries_are_inclusive_and_match_exhaustive_counts() {
         assert_eq!(std::mem::size_of::<SeriesValue>(), 208);
         assert!(DURATION_BUCKETS.windows(2).all(|pair| pair[0] < pair[1]));
         let health = HealthCounters::default();
@@ -1131,6 +938,19 @@ mod tests {
         }
         assert_eq!(aggregate.value, u64::MAX);
         assert!(!health.snapshot(1).healthy());
+
+        let key = SeriesKey {
+            metric: MetricName::NetworkRequestDuration,
+            labels: Labels::new(Layer::Network, Operation::Execute, Outcome::Success),
+        };
+        let mut output = BoundedText::new(16 * 1024);
+        write_series(&mut output, key, aggregate).unwrap();
+        let text = output.finish();
+        for (bound, count) in DURATION_BUCKETS.iter().zip(aggregate.buckets) {
+            assert!(text.contains(&format!("le=\"{bound}\"}} {count}\n")));
+        }
+        assert!(text.contains(&format!("le=\"+Inf\"}} {}\n", aggregate.count)));
+        assert_eq!(text.lines().count(), DURATION_BUCKETS.len() + 3);
     }
 
     #[test]
@@ -1147,5 +967,124 @@ mod tests {
         assert_eq!(aggregate.count, u64::MAX);
         assert_eq!(aggregate.buckets, [u64::MAX; DURATION_BUCKETS.len()]);
         assert_eq!(health.snapshot(1).arithmetic_saturations, 25);
+    }
+
+    #[test]
+    fn histogram_growth_respects_snapshot_bound_without_partial_output() {
+        let sink = sink(1, 2048);
+        sink.record(observation(
+            Labels::new(Layer::Network, Operation::Execute, Outcome::Success),
+            &[Measurement::new(MetricName::NetworkRequestDuration, 50_000)],
+        ))
+        .unwrap();
+        assert_eq!(
+            sink.snapshot(),
+            Err(OpenMetricsSnapshotError::OutputLimitExceeded)
+        );
+        let health = sink.health().unwrap();
+        assert_eq!(health.series, 1);
+        assert_eq!(health.snapshot_failures, 1);
+    }
+
+    #[test]
+    fn concurrent_recording_is_bounded_and_fully_accounted() {
+        let sink = Arc::new(sink(2, 16 * 1024));
+        let labels = Labels::new(Layer::Network, Operation::Execute, Outcome::Success);
+        let mut workers = Vec::new();
+        for _ in 0..8 {
+            let sink = Arc::clone(&sink);
+            workers.push(std::thread::spawn(move || {
+                let mut accepted = 0_u64;
+                for _ in 0..100 {
+                    if sink
+                        .record(observation(
+                            labels,
+                            &[
+                                Measurement::new(MetricName::NetworkRequests, 1),
+                                Measurement::new(MetricName::NetworkRequestDuration, 50_000),
+                            ],
+                        ))
+                        .is_ok()
+                    {
+                        accepted += 1;
+                    }
+                }
+                accepted
+            }));
+        }
+        let mut accepted = 0_u64;
+        for worker in workers {
+            accepted += worker.join().expect("worker finishes");
+        }
+
+        let snapshot = sink.snapshot().expect("snapshot");
+        assert!(snapshot.as_str().contains(&format!(
+            "moirai_network_requests_total{{layer=\"network\",operation=\"execute\",outcome=\"success\",durability=\"none\",subject=\"none\"}} {accepted}\n"
+        )));
+        let health = sink.health().expect("health");
+        assert_eq!(health.series, 2);
+        assert_eq!(health.observations_accepted, accepted);
+        assert_eq!(health.measurements_recorded, accepted * 2);
+        assert!(
+            snapshot
+                .as_str()
+                .contains(&format!("le=\"50000\"}} {accepted}\n"))
+        );
+        assert!(
+            snapshot
+                .as_str()
+                .contains(&format!("le=\"+Inf\"}} {accepted}\n"))
+        );
+        assert_eq!(
+            health.observations_accepted + health.observations_dropped,
+            800
+        );
+        assert_eq!(health.observations_dropped, health.lock_contention);
+    }
+
+    #[test]
+    fn held_accumulator_never_blocks_observation_admission() {
+        let sink = sink(1, 16 * 1024);
+        let guard = sink.series.lock().expect("hold accumulator");
+        let error = sink
+            .record(observation(
+                Labels::new(Layer::Network, Operation::Execute, Outcome::Success),
+                &[Measurement::new(MetricName::NetworkRequests, 1)],
+            ))
+            .expect_err("contention rejects immediately");
+        assert_eq!(error, SinkError::CapacityExhausted);
+        drop(guard);
+
+        let health = sink.health().expect("health");
+        assert_eq!(health.observations_dropped, 1);
+        assert_eq!(health.lock_contention, 1);
+        assert_eq!(health.series, 0);
+    }
+
+    #[test]
+    fn arithmetic_saturation_is_sticky_and_exported() {
+        let sink = sink(1, 16 * 1024);
+        let labels = Labels::new(Layer::Network, Operation::Execute, Outcome::Success);
+        sink.record(observation(
+            labels,
+            &[Measurement::new(MetricName::NetworkRequests, u64::MAX)],
+        ))
+        .expect("maximum value is representable");
+        sink.record(observation(
+            labels,
+            &[Measurement::new(MetricName::NetworkRequests, 1)],
+        ))
+        .expect("overflow saturates");
+
+        let snapshot = sink.snapshot().expect("snapshot");
+        assert!(snapshot.as_str().contains(
+            "moirai_network_requests_total{layer=\"network\",operation=\"execute\",outcome=\"success\",durability=\"none\",subject=\"none\"} 18446744073709551615\n"
+        ));
+        assert!(
+            snapshot
+                .as_str()
+                .contains("moirai_openmetrics_arithmetic_saturations_total 1\n")
+        );
+        assert!(snapshot.as_str().contains("moirai_openmetrics_healthy 0\n"));
     }
 }
