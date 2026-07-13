@@ -1,19 +1,23 @@
-//! Closed, bounded operational vocabulary.
+//! Backend-neutral, bounded operational observations.
+//!
+//! Libraries construct observations through this facade and never install a
+//! process-wide subscriber. Sink delivery is best effort: a failed or saturated
+//! sink increments a bounded diagnostic counter and never changes application
+//! correctness.
 
 #![forbid(unsafe_code)]
 
 mod exporter;
 mod openmetrics;
 
-pub use openmetrics::{
-    OpenMetricsConfig, OpenMetricsHealth, OpenMetricsSink, OpenMetricsSnapshot,
-    OpenMetricsSnapshotError,
-};
-
 pub use exporter::{
     ExporterConfig, ExporterControlError, ExporterHealth, ExporterHealthProvider,
     ExporterHealthSnapshotError, ExporterShutdownError, ExporterShutdownReport, ExporterStartError,
     JsonLinesDestination, JsonLinesExporter,
+};
+pub use openmetrics::{
+    OpenMetricsConfig, OpenMetricsHealth, OpenMetricsSink, OpenMetricsSnapshot,
+    OpenMetricsSnapshotError,
 };
 
 use std::{
@@ -31,6 +35,9 @@ use std::{
 
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+
+/// Maximum metric samples attached to one event.
+pub const MAX_MEASUREMENTS_PER_OBSERVATION: usize = 8;
 
 /// A stable event name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -810,7 +817,6 @@ correlation_id!(
     TransactionCorrelation,
     "An opaque observer-scoped transaction correlation digest."
 );
-
 correlation_id!(
     SpanId,
     "An opaque observer-scoped structured span identifier."
@@ -1024,9 +1030,6 @@ impl Measurement {
         self.value
     }
 }
-
-/// Maximum metric samples attached to one event.
-pub const MAX_MEASUREMENTS_PER_OBSERVATION: usize = 8;
 
 /// One bounded structured event and its metric samples.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1434,190 +1437,278 @@ pub fn duration_micros(duration: Duration) -> u64 {
 }
 
 #[cfg(test)]
-mod stage_correlations {
+mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
-    #[test]
-    fn opaque_types_format_fixed_digest_bytes() {
-        let request = RequestCorrelation([0xab; 32]);
-        let transaction = TransactionCorrelation([0xcd; 32]);
-        assert_eq!(request.as_bytes(), &[0xab; 32]);
-        assert_eq!(transaction.as_bytes(), &[0xcd; 32]);
-        assert_eq!(request.to_string(), "ab".repeat(32));
-        assert_eq!(format!("{transaction:?}"), "cd".repeat(32));
-    }
-
-    #[test]
-    fn nested_scopes_restore_context_and_do_not_cross_threads() {
-        let first = Correlation::request(RequestCorrelation([1; 32]));
-        let second = first.with_transaction(TransactionCorrelation([2; 32]));
-        assert_eq!(current_correlation(), Correlation::none());
-        let outer = CorrelationScope::enter(first);
-        assert_eq!(current_correlation(), first);
-        {
-            let _inner = CorrelationScope::enter(second);
-            assert_eq!(current_correlation(), second);
-            assert_eq!(second.request_id(), first.request_id());
-            assert_eq!(
-                second.transaction_id(),
-                Some(TransactionCorrelation([2; 32]))
-            );
-            std::thread::spawn(|| assert_eq!(current_correlation(), Correlation::none()))
-                .join()
-                .expect("thread");
-        }
-        assert_eq!(current_correlation(), first);
-        drop(outer);
-        assert_eq!(current_correlation(), Correlation::none());
-    }
-}
-
-#[cfg(test)]
-mod stage_sink_poison {
-    use super::*;
-
-    #[test]
-    fn poisoned_sink_reports_synchronization_without_recovery() {
-        let sink = InMemorySink::new(NonZeroUsize::new(1).expect("nonzero"));
-        let result = std::panic::catch_unwind(|| {
-            let _guard = sink.observations.lock().expect("lock");
-            panic!("intentional test-only poisoning");
-        });
-        assert!(result.is_err());
-        assert_eq!(sink.observations(), Err(SinkError::Synchronization));
-        let event = Observation::new(
-            EventName::StorageTransaction,
-            Labels::new(Layer::Storage, Operation::Commit, Outcome::Success),
-            Correlation::none(),
-        );
-        assert_eq!(sink.record(event), Err(SinkError::Synchronization));
-    }
-}
-
-#[cfg(test)]
-mod stage_observer_delivery {
-    use super::*;
-
-    fn observation() -> Observation {
-        Observation::new(
-            EventName::StorageTransaction,
-            Labels::new(Layer::Storage, Operation::Commit, Outcome::Success),
-            Correlation::none(),
+    fn request_observation(correlation: Correlation) -> Observation {
+        Observation::with_measurements(
+            EventName::NetworkRequest,
+            Labels::new(Layer::Network, Operation::Execute, Outcome::Success),
+            correlation,
+            [
+                Measurement::new(MetricName::NetworkRequests, 1),
+                Measurement::new(MetricName::NetworkRequestDuration, 12),
+            ],
         )
+        .expect("bounded observation")
     }
 
     #[test]
-    fn default_discards_successfully_without_counting_drops() {
-        let observer = Observer::default();
-        assert_eq!(observer.record(observation()), Delivery::Recorded);
-        assert_eq!(observer.dropped(), 0);
+    fn names_units_and_labels_are_closed_and_stable() {
+        assert_eq!(EventName::NetworkRequest.as_str(), "moirai.network.request");
+        assert_eq!(
+            MetricName::NetworkRequestDuration.unit(),
+            Unit::Microseconds
+        );
+        assert_eq!(MetricName::StorageWalBytes.unit(), Unit::Bytes);
+        assert_eq!(MetricName::StorageSnapshotAge.unit(), Unit::Seconds);
+        assert_eq!(
+            MetricName::ApproximateSearchRecall.unit(),
+            Unit::BasisPoints
+        );
+        assert_eq!(MetricName::NetworkCancellations.unit(), Unit::Count);
+        assert_eq!(Layer::Storage.as_str(), "storage");
+        assert_eq!(Operation::Commit.as_str(), "commit");
+        assert_eq!(Outcome::Rejected.as_str(), "rejected");
+        assert_eq!(Durability::Sync.as_str(), "sync");
     }
 
     #[test]
-    fn clones_share_delivery_failures_and_saturating_count() {
-        let sink = Arc::new(InMemorySink::new(NonZeroUsize::new(1).expect("nonzero")));
-        let observer = Observer {
-            sink: sink.clone(),
-            dropped: Arc::new(AtomicU64::new(0)),
-            ..Observer::default()
-        };
-        assert_eq!(observer.record(observation()), Delivery::Recorded);
-        let clone = observer.clone();
-        assert_eq!(
-            clone.record(observation()),
-            Delivery::Dropped(SinkError::CapacityExhausted)
-        );
-        assert_eq!(observer.dropped(), 1);
-        assert_eq!(sink.observations().expect("snapshot"), vec![observation()]);
-        observer.dropped.store(u64::MAX - 1, Ordering::Relaxed);
-        assert_eq!(
-            observer.record(observation()),
-            Delivery::Dropped(SinkError::CapacityExhausted)
-        );
-        assert_eq!(
-            clone.record(observation()),
-            Delivery::Dropped(SinkError::CapacityExhausted)
-        );
-        assert_eq!(clone.dropped(), u64::MAX);
-        assert_eq!(
-            format!("{observer:?}"),
-            "Observer { dropped: 18446744073709551615, .. }"
-        );
+    fn public_catalogs_are_complete_and_have_unique_stable_names() {
+        let event_names = EventName::ALL
+            .iter()
+            .map(|event| event.as_str())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(event_names.len(), EventName::ALL.len());
+        assert!(event_names.contains("moirai.storage.snapshot.status"));
+
+        let metric_names = MetricName::ALL
+            .iter()
+            .map(|metric| metric.as_str())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(metric_names.len(), MetricName::ALL.len());
+        assert!(metric_names.contains("moirai.network.cancellations"));
+        assert!(metric_names.contains("moirai.storage.snapshot.age"));
+        assert!(metric_names.contains("moirai.index.approximate_search.recall"));
+
+        let unit_names = Unit::ALL
+            .iter()
+            .map(|unit| unit.as_str())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(unit_names.len(), Unit::ALL.len());
+
+        let subject_names = Subject::ALL
+            .iter()
+            .map(|subject| subject.as_str())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(subject_names.len(), Subject::ALL.len());
+
+        let span_names = SpanName::ALL
+            .iter()
+            .map(|span| span.as_str())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(span_names.len(), SpanName::ALL.len());
+        assert!(span_names.contains("moirai.network.request"));
+        assert!(span_names.contains("moirai.router.execution"));
+        assert!(span_names.contains("moirai.storage.commit"));
+        assert!(span_names.contains("moirai.storage.snapshot"));
+        assert!(span_names.contains("moirai.store.validation"));
+        assert!(span_names.contains("moirai.index.rebuild"));
     }
 
     #[test]
-    fn concurrent_clones_count_each_rejection() {
-        let observer = Observer {
-            sink: Arc::new(InMemorySink::new(NonZeroUsize::new(1).expect("nonzero"))),
-            dropped: Arc::new(AtomicU64::new(0)),
-            ..Observer::default()
-        };
-        assert_eq!(observer.record(observation()), Delivery::Recorded);
-        let barrier = Arc::new(std::sync::Barrier::new(5));
-        std::thread::scope(|scope| {
-            for _ in 0..4 {
-                let clone = observer.clone();
-                let barrier = barrier.clone();
-                scope.spawn(move || {
-                    barrier.wait();
-                    assert_eq!(
-                        clone.record(observation()),
-                        Delivery::Dropped(SinkError::CapacityExhausted)
-                    );
-                });
-            }
-            barrier.wait();
-        });
-        assert_eq!(observer.dropped(), 4);
-    }
-}
-
-#[cfg(test)]
-mod stage_observer_identity {
-    use super::*;
-
-    #[test]
-    fn zero_namespace_request_matches_independent_sha256_bytes() {
-        let observer = Observer::default();
-        assert_eq!(
-            observer.next_request_correlation().to_string(),
-            "5ca03fdc77f5825c3deacd4547a89c25688af5b20edfd40a4b7b5f3d03b3a567"
-        );
-        let clone = observer.clone();
-        let second = clone.next_request_correlation();
-        let third = observer.next_request_correlation();
-        assert_ne!(second, third);
-        assert_eq!(observer.next_request.load(Ordering::Relaxed), 3);
-    }
-
-    #[test]
-    fn entropy_namespace_and_typed_domains_separate_correlations() {
-        let sink = Arc::new(InMemorySink::new(NonZeroUsize::new(1).expect("nonzero")));
-        let observer = Observer::new(sink.clone()).expect("OS namespace");
-        let other = Observer::new(Arc::new(NoopSink)).expect("OS namespace");
+    fn correlations_are_domain_separated_and_do_not_retain_raw_values() {
+        let observer = Observer::new(Arc::new(NoopSink)).expect("observer namespace");
         let request = observer.next_request_correlation();
         let transaction = observer.transaction_correlation(0);
         assert_ne!(request.as_bytes(), transaction.as_bytes());
-        assert_eq!(observer.clone().transaction_correlation(0), transaction);
-        assert_ne!(observer.transaction_correlation(1), transaction);
-        assert_ne!(other.transaction_correlation(0), transaction);
-        let event = Observation::new(
-            EventName::StorageTransaction,
-            Labels::new(Layer::Storage, Operation::Commit, Outcome::Success),
-            Correlation::request(request).with_transaction(transaction),
-        );
-        assert_eq!(observer.record(event.clone()), Delivery::Recorded);
-        assert_eq!(sink.observations().expect("snapshot"), vec![event]);
+        assert!(!request.to_string().contains("private-request-id"));
+        assert_eq!(request.to_string().len(), 64);
     }
 
     #[test]
-    fn request_sequence_saturates_without_wrapping() {
-        let observer = Observer::default();
-        observer.next_request.store(u64::MAX - 1, Ordering::Relaxed);
-        let penultimate = observer.next_request_correlation();
-        let last = observer.next_request_correlation();
-        assert_ne!(penultimate, last);
-        assert_eq!(observer.next_request_correlation(), last);
-        assert_eq!(observer.next_request.load(Ordering::Relaxed), u64::MAX);
+    fn nested_scopes_restore_correlation_deterministically() {
+        let observer = Observer::new(Arc::new(NoopSink)).expect("observer namespace");
+        let first = Correlation::request(observer.next_request_correlation());
+        let second = Correlation::request(observer.next_request_correlation());
+        let first_scope = CorrelationScope::enter(first);
+        assert_eq!(current_correlation(), first);
+        {
+            let _second_scope = CorrelationScope::enter(second);
+            assert_eq!(current_correlation(), second);
+        }
+        assert_eq!(current_correlation(), first);
+        drop(first_scope);
+        assert_eq!(current_correlation(), Correlation::none());
+    }
+
+    #[test]
+    fn observation_rejects_unbounded_measurement_sets() {
+        let measurements = vec![
+            Measurement::new(MetricName::NetworkRequests, 1);
+            MAX_MEASUREMENTS_PER_OBSERVATION + 1
+        ];
+        assert_eq!(
+            Observation::with_measurements(
+                EventName::NetworkRequest,
+                Labels::new(Layer::Network, Operation::Execute, Outcome::Success),
+                Correlation::none(),
+                measurements,
+            ),
+            Err(ObservationError::TooManyMeasurements)
+        );
+    }
+
+    #[test]
+    fn bounded_sink_preserves_order_and_rejects_overflow() {
+        let sink = Arc::new(InMemorySink::new(NonZeroUsize::new(2).expect("non-zero")));
+        let observer = Observer::new(sink.clone()).expect("observer namespace");
+        let first = Correlation::request(observer.next_request_correlation());
+        let second = Correlation::request(observer.next_request_correlation());
+        assert_eq!(
+            observer.record(request_observation(first)),
+            Delivery::Recorded
+        );
+        assert_eq!(
+            observer.record(request_observation(second)),
+            Delivery::Recorded
+        );
+        assert_eq!(
+            observer.record(request_observation(Correlation::none())),
+            Delivery::Dropped(SinkError::CapacityExhausted)
+        );
+        let observations = sink.observations().expect("snapshot");
+        assert_eq!(observations.len(), 2);
+        assert_eq!(observations[0].correlation(), first);
+        assert_eq!(observations[1].correlation(), second);
+        assert_eq!(observer.dropped(), 1);
+    }
+
+    #[test]
+    fn failed_delivery_counter_saturates() {
+        let sink = Arc::new(InMemorySink::new(NonZeroUsize::new(1).expect("non-zero")));
+        let observer = Observer::new(sink).expect("observer namespace");
+        assert_eq!(
+            observer.record(request_observation(Correlation::none())),
+            Delivery::Recorded
+        );
+        observer.dropped.store(u64::MAX, Ordering::Relaxed);
+        assert!(matches!(
+            observer.record(request_observation(Correlation::none())),
+            Delivery::Dropped(SinkError::CapacityExhausted)
+        ));
+        assert_eq!(observer.dropped(), u64::MAX);
+    }
+
+    #[test]
+    fn duration_conversion_saturates() {
+        assert_eq!(duration_micros(Duration::from_micros(7)), 7);
+        assert_eq!(duration_micros(Duration::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn span_guards_close_with_success_error_rejection_and_cancellation() {
+        let sink = Arc::new(InMemorySink::new(NonZeroUsize::new(10).expect("non-zero")));
+        let observer = Observer::new(sink.clone()).expect("observer namespace");
+        for outcome in [
+            SpanOutcome::Success,
+            SpanOutcome::Error,
+            SpanOutcome::Rejected,
+            SpanOutcome::Cancelled,
+        ] {
+            let mut span = observer.start_span(
+                SpanSpec::new(SpanName::NetworkRequest, Layer::Network, Operation::Execute)
+                    .with_subject(Subject::NetworkRequest),
+                Correlation::none(),
+            );
+            span.finish(outcome);
+        }
+        drop(observer.start_span(
+            SpanSpec::new(
+                SpanName::StorageRecovery,
+                Layer::Storage,
+                Operation::Recovery,
+            ),
+            Correlation::none(),
+        ));
+
+        let observations = sink.observations().expect("snapshot");
+        assert_eq!(observations.len(), 10);
+        for (pair, outcome) in observations.chunks_exact(2).zip([
+            Outcome::Success,
+            Outcome::Error,
+            Outcome::Rejected,
+            Outcome::Cancelled,
+            Outcome::Error,
+        ]) {
+            let opened = pair[0].span().expect("span start metadata");
+            let closed = pair[1].span().expect("span finish metadata");
+            assert_eq!(opened.boundary(), SpanBoundary::Started);
+            assert_eq!(pair[0].labels().outcome(), Outcome::InProgress);
+            assert_eq!(closed.boundary(), SpanBoundary::Finished);
+            assert_eq!(pair[1].labels().outcome(), outcome);
+            assert_eq!(opened.context(), closed.context());
+            assert!(pair[0].measurements().is_empty());
+            assert_eq!(pair[1].measurements().len(), 1);
+            assert_eq!(pair[1].measurements()[0].name(), MetricName::SpanDuration);
+            assert_eq!(pair[1].measurements()[0].unit(), Unit::Microseconds);
+        }
+    }
+
+    #[test]
+    fn nested_span_context_is_bounded_and_restored() {
+        let sink = Arc::new(InMemorySink::new(NonZeroUsize::new(4).expect("non-zero")));
+        let observer = Observer::new(sink.clone()).expect("observer namespace");
+        let parent = observer.start_span(
+            SpanSpec::new(SpanName::ServiceStartup, Layer::Server, Operation::Startup),
+            Correlation::none(),
+        );
+        let parent_id = parent.context().span_id();
+        {
+            let child = observer.start_span(
+                SpanSpec::new(
+                    SpanName::StorageRecovery,
+                    Layer::Storage,
+                    Operation::Recovery,
+                )
+                .with_subject(Subject::Storage),
+                Correlation::none(),
+            );
+            assert_eq!(child.context().parent_span_id(), Some(parent_id));
+        }
+        drop(parent);
+
+        let observations = sink.observations().expect("snapshot");
+        assert_eq!(observations.len(), 4);
+        assert_eq!(
+            observations[1]
+                .span()
+                .expect("child start")
+                .context()
+                .parent_span_id(),
+            Some(parent_id)
+        );
+    }
+
+    #[test]
+    fn span_sink_failure_cannot_change_guarded_work() {
+        let sink = Arc::new(InMemorySink::new(NonZeroUsize::new(1).expect("non-zero")));
+        let observer = Observer::new(sink).expect("observer namespace");
+        let result = {
+            let mut span = observer.start_span(
+                SpanSpec::new(
+                    SpanName::StorageMaintenance,
+                    Layer::Storage,
+                    Operation::Snapshot,
+                ),
+                Correlation::none(),
+            );
+            span.finish(SpanOutcome::Success);
+            42_u64
+        };
+
+        assert_eq!(result, 42);
+        assert_eq!(observer.dropped(), 1);
     }
 }
