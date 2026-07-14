@@ -598,9 +598,273 @@ fn validate_identifier(
     Ok(())
 }
 
+/// An explicitly supplied Unix timestamp in milliseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct EventTimestamp(u64);
+
+impl EventTimestamp {
+    /// Constructs a timestamp from milliseconds since the Unix epoch.
+    #[must_use]
+    pub const fn from_unix_millis(milliseconds: u64) -> Self {
+        Self(milliseconds)
+    }
+
+    /// Returns milliseconds since the Unix epoch.
+    #[must_use]
+    pub const fn as_unix_millis(self) -> u64 {
+        self.0
+    }
+}
+
+/// A complete structured security audit event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AuditEvent {
+    timestamp_unix_ms: EventTimestamp,
+    actor: Actor,
+    action: Action,
+    target: Target,
+    outcome: Outcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    operation_id: Option<OperationId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    artifact_id: Option<ArtifactId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request_id: Option<RequestId>,
+}
+
+impl AuditEvent {
+    /// Constructs a complete audit event.
+    #[must_use]
+    pub const fn new(
+        timestamp: EventTimestamp,
+        actor: Actor,
+        action: Action,
+        target: Target,
+        outcome: Outcome,
+        request_id: Option<RequestId>,
+    ) -> Self {
+        Self {
+            timestamp_unix_ms: timestamp,
+            actor,
+            action,
+            target,
+            outcome,
+            operation_id: None,
+            artifact_id: None,
+            request_id,
+        }
+    }
+
+    /// Adds stable, non-sensitive administrative correlations.
+    #[must_use]
+    pub const fn with_correlations(
+        mut self,
+        operation_id: OperationId,
+        artifact_id: Option<ArtifactId>,
+    ) -> Self {
+        self.operation_id = Some(operation_id);
+        self.artifact_id = artifact_id;
+        self
+    }
+
+    /// Returns the explicitly supplied timestamp.
+    #[must_use]
+    pub const fn timestamp(&self) -> EventTimestamp {
+        self.timestamp_unix_ms
+    }
+
+    /// Returns the actor.
+    #[must_use]
+    pub const fn actor(&self) -> Actor {
+        self.actor
+    }
+
+    /// Returns the action.
+    #[must_use]
+    pub const fn action(&self) -> Action {
+        self.action
+    }
+
+    /// Returns the target.
+    #[must_use]
+    pub const fn target(&self) -> &Target {
+        &self.target
+    }
+
+    /// Returns the outcome.
+    #[must_use]
+    pub const fn outcome(&self) -> Outcome {
+        self.outcome
+    }
+
+    /// Returns the administrative attempt correlation, when present.
+    #[must_use]
+    pub const fn operation_id(&self) -> Option<OperationId> {
+        self.operation_id
+    }
+
+    /// Returns the affected artifact correlation, when present.
+    #[must_use]
+    pub const fn artifact_id(&self) -> Option<ArtifactId> {
+        self.artifact_id
+    }
+
+    /// Returns the optional request correlation identifier.
+    #[must_use]
+    pub const fn request_id(&self) -> Option<&RequestId> {
+        self.request_id.as_ref()
+    }
+
+    /// Encodes this event as one deterministic JSON line.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if JSON serialization unexpectedly fails.
+    pub fn to_json_line(&self) -> Result<Vec<u8>, EncodeError> {
+        let mut encoded = serde_json::to_vec(self)?;
+        encoded.push(b'\n');
+        Ok(encoded)
+    }
+}
+
+/// An audit event could not be encoded.
+#[derive(Debug, Error)]
+#[error("could not encode security audit event")]
+pub struct EncodeError {
+    #[from]
+    source: serde_json::Error,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn event(sequence: u64) -> AuditEvent {
+        AuditEvent::new(
+            EventTimestamp::from_unix_millis(1_700_000_000_000 + sequence),
+            Actor::Certificate(CertificateFingerprint::from_sha256([0xab; 32])),
+            Action::Read,
+            Target::new(
+                TargetKind::Database,
+                TargetId::new(format!("database-{sequence}")).expect("valid target id"),
+            ),
+            Outcome::Succeeded,
+            Some(RequestId::from_sha256(
+                [u8::try_from(sequence).expect("test sequence fits in one byte"); SHA256_BYTES],
+            )),
+        )
+    }
+
+    #[test]
+    fn event_schema_serializes_every_field_deterministically() {
+        let event = event(7);
+        let first = event.to_json_line().expect("event encodes");
+        let second = event.to_json_line().expect("event encodes again");
+
+        assert_eq!(first, second);
+        assert_eq!(
+            String::from_utf8(first).expect("JSON is UTF-8"),
+            concat!(
+                "{\"timestamp_unix_ms\":1700000000007,",
+                "\"actor\":{\"kind\":\"certificate\",",
+                "\"id\":\"abababababababababababababababababababababababababababababababab\"},",
+                "\"action\":\"read\",\"target\":{\"kind\":\"database\",",
+                "\"id\":\"database-7\"},\"outcome\":\"succeeded\",",
+                "\"request_id\":\"0707070707070707070707070707070707070707070707070707070707070707\"}\n"
+            )
+        );
+    }
+
+    #[test]
+    fn administrative_correlations_are_fixed_width_and_deterministic() {
+        let operation = OperationId::from_bytes([0x12; CORRELATION_ID_BYTES]);
+        let artifact = ArtifactId::from_bytes([0x34; CORRELATION_ID_BYTES]);
+        let correlated = event(7).with_correlations(operation, Some(artifact));
+        let encoded = String::from_utf8(correlated.to_json_line().expect("event encodes"))
+            .expect("JSON is UTF-8");
+
+        assert!(encoded.contains(&format!("\"operation_id\":\"{operation}\"")));
+        assert!(encoded.contains(&format!("\"artifact_id\":\"{artifact}\"")));
+        assert_eq!(correlated.operation_id(), Some(operation));
+        assert_eq!(correlated.artifact_id(), Some(artifact));
+        assert_eq!(operation.to_string().parse(), Ok(operation));
+        assert_eq!(artifact.to_string().parse(), Ok(artifact));
+    }
+
+    #[test]
+    fn administrative_correlations_reject_noncanonical_input_without_disclosure() {
+        let secret = "SECRET-CORRELATION-MATERIAL";
+        for error in [
+            secret
+                .parse::<OperationId>()
+                .expect_err("operation id rejected"),
+            secret
+                .parse::<ArtifactId>()
+                .expect_err("artifact id rejected"),
+        ] {
+            assert!(!error.to_string().contains(secret));
+            assert!(!format!("{error:?}").contains(secret));
+        }
+        assert!(
+            "00".repeat(CORRELATION_ID_BYTES)
+                .parse::<OperationId>()
+                .is_ok()
+        );
+        assert!(
+            "ff".repeat(CORRELATION_ID_BYTES)
+                .parse::<ArtifactId>()
+                .is_ok()
+        );
+        assert!(
+            "FF".repeat(CORRELATION_ID_BYTES)
+                .parse::<ArtifactId>()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn optional_request_id_is_absent_instead_of_null() {
+        let without_request = AuditEvent::new(
+            EventTimestamp::from_unix_millis(5),
+            Actor::System(SystemActor::Runtime),
+            Action::Shutdown,
+            Target::new(
+                TargetKind::Service,
+                TargetId::new("server").expect("valid id"),
+            ),
+            Outcome::Allowed,
+            None,
+        );
+        let encoded = String::from_utf8(without_request.to_json_line().expect("event encodes"))
+            .expect("JSON is UTF-8");
+        assert!(!encoded.contains("request_id"));
+        assert_eq!(encoded.as_bytes().last(), Some(&b'\n'));
+    }
+
+    #[test]
+    fn stage_event_getters_and_optional_correlations_are_consistent() {
+        let event = event(7);
+        assert_eq!(event.timestamp().as_unix_millis(), 1_700_000_000_007);
+        assert_eq!(
+            event.actor(),
+            Actor::Certificate(CertificateFingerprint::from_sha256([0xab; 32]))
+        );
+        assert_eq!(event.action(), Action::Read);
+        assert_eq!(event.target().id().as_str(), "database-7");
+        assert_eq!(event.outcome(), Outcome::Succeeded);
+        assert_eq!(event.request_id(), Some(&RequestId::from_sha256([7; 32])));
+        assert_eq!(event.operation_id(), None);
+        assert_eq!(event.artifact_id(), None);
+        let encoded = String::from_utf8(event.to_json_line().expect("encodes")).expect("UTF-8");
+        assert!(!encoded.contains("operation_id"));
+        assert!(!encoded.contains("artifact_id"));
+        let correlated = event.with_correlations(OperationId::from_bytes([1; 16]), None);
+        let encoded =
+            String::from_utf8(correlated.to_json_line().expect("encodes")).expect("UTF-8");
+        assert!(encoded.contains("operation_id"));
+        assert!(!encoded.contains("artifact_id"));
+    }
 
     #[test]
     fn stage_correlation_types_encode_fixed_width_and_round_trip() {
