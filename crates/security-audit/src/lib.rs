@@ -5,6 +5,11 @@
 //! the schema; identifiers accept only a deliberately narrow character set.
 
 use std::{collections::VecDeque, fmt, io, num::NonZeroUsize, str::FromStr, sync::Mutex};
+#[cfg(test)]
+use std::{
+    fs::File,
+    io::{Read, Seek, SeekFrom},
+};
 
 use serde::{Deserialize, Serialize, Serializer};
 #[cfg(test)]
@@ -17,6 +22,40 @@ const CORRELATION_ID_BYTES: usize = 16;
 const CORRELATION_ID_HEX_BYTES: usize = CORRELATION_ID_BYTES * 2;
 const MAX_TARGET_ID_BYTES: usize = 64;
 const MAX_RETENTION: usize = 1_000_000;
+
+/// Result of opening and validating a durable audit ledger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuditLedgerRecovery {
+    entries: u64,
+    valid_bytes: u64,
+    truncated_tail: bool,
+}
+
+impl AuditLedgerRecovery {
+    /// Returns the number of complete verified entries.
+    #[must_use]
+    pub const fn entries(self) -> u64 {
+        self.entries
+    }
+
+    /// Returns the byte position after the last complete verified entry.
+    #[must_use]
+    pub const fn valid_bytes(self) -> u64 {
+        self.valid_bytes
+    }
+
+    /// Reports whether an incomplete final write was removed during recovery.
+    #[must_use]
+    pub const fn truncated_tail(self) -> bool {
+        self.truncated_tail
+    }
+}
+
+impl From<io::Error> for AuditLedgerError {
+    fn from(source: io::Error) -> Self {
+        Self::Io(source)
+    }
+}
 
 /// Failure while opening or validating a durable audit ledger.
 #[derive(Debug, Error)]
@@ -69,6 +108,11 @@ const LEDGER_HEADER_BYTES: usize = 4 + 2 + 4;
 const LEDGER_SEQUENCE_BYTES: usize = 8;
 #[cfg(test)]
 const LEDGER_HASH_BYTES: usize = 32;
+
+#[cfg(test)]
+const LEDGER_MIN_BODY_BYTES: usize = LEDGER_SEQUENCE_BYTES + LEDGER_HASH_BYTES * 2;
+/// Maximum encoded event bytes accepted by the durable audit ledger.
+pub const MAX_AUDIT_EVENT_BYTES: usize = 4 * 1_024;
 
 /// A field rejected while constructing a bounded audit value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1022,7 +1066,260 @@ fn frame_hash(frame: &[u8]) -> Option<[u8; LEDGER_HASH_BYTES]> {
 }
 
 #[cfg(test)]
+fn scan_ledger(
+    file: &mut File,
+) -> Result<(AuditLedgerRecovery, u64, [u8; LEDGER_HASH_BYTES]), AuditLedgerError> {
+    scan_journal(file, LEDGER_MAGIC)
+}
+
+#[cfg(test)]
+fn scan_journal(
+    file: &mut File,
+    magic: [u8; 4],
+) -> Result<(AuditLedgerRecovery, u64, [u8; LEDGER_HASH_BYTES]), AuditLedgerError> {
+    scan_ledger_with(file, magic, |_sequence, encoded, offset| {
+        serde_json::from_slice::<serde_json::Value>(encoded)
+            .map(|_| ())
+            .map_err(|_| AuditLedgerError::Corrupt { offset })
+    })
+}
+
+#[cfg(test)]
+fn scan_ledger_with(
+    file: &mut File,
+    magic: [u8; 4],
+    mut inspect: impl FnMut(u64, &[u8], u64) -> Result<(), AuditLedgerError>,
+) -> Result<(AuditLedgerRecovery, u64, [u8; LEDGER_HASH_BYTES]), AuditLedgerError> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut offset = 0_u64;
+    let mut expected_sequence = 1_u64;
+    let mut previous_hash = [0_u8; LEDGER_HASH_BYTES];
+    loop {
+        let mut header = [0_u8; LEDGER_HEADER_BYTES];
+        match read_exact_status(file, &mut header)? {
+            ReadStatus::Complete => {}
+            ReadStatus::CleanEnd => {
+                return Ok((
+                    AuditLedgerRecovery {
+                        entries: expected_sequence.saturating_sub(1),
+                        valid_bytes: offset,
+                        truncated_tail: false,
+                    },
+                    expected_sequence,
+                    previous_hash,
+                ));
+            }
+            ReadStatus::Partial => {
+                return Ok((
+                    AuditLedgerRecovery {
+                        entries: expected_sequence.saturating_sub(1),
+                        valid_bytes: offset,
+                        truncated_tail: true,
+                    },
+                    expected_sequence,
+                    previous_hash,
+                ));
+            }
+        }
+        if header[..4] != magic {
+            return Err(AuditLedgerError::Corrupt { offset });
+        }
+        let found = u16::from_le_bytes([header[4], header[5]]);
+        if found != LEDGER_VERSION {
+            return Err(AuditLedgerError::UnsupportedVersion {
+                found,
+                supported: LEDGER_VERSION,
+            });
+        }
+        let body_length = u32::from_le_bytes([header[6], header[7], header[8], header[9]]) as usize;
+        if !(LEDGER_MIN_BODY_BYTES..=LEDGER_MIN_BODY_BYTES + MAX_AUDIT_EVENT_BYTES)
+            .contains(&body_length)
+        {
+            return Err(AuditLedgerError::Corrupt { offset });
+        }
+        let mut body = vec![0_u8; body_length];
+        if read_exact_status(file, &mut body)? != ReadStatus::Complete {
+            return Ok((
+                AuditLedgerRecovery {
+                    entries: expected_sequence.saturating_sub(1),
+                    valid_bytes: offset,
+                    truncated_tail: true,
+                },
+                expected_sequence,
+                previous_hash,
+            ));
+        }
+        let sequence = u64::from_le_bytes(
+            body[..LEDGER_SEQUENCE_BYTES]
+                .try_into()
+                .map_err(|_| AuditLedgerError::Corrupt { offset })?,
+        );
+        if sequence != expected_sequence
+            || body[LEDGER_SEQUENCE_BYTES..LEDGER_SEQUENCE_BYTES + LEDGER_HASH_BYTES]
+                != previous_hash
+        {
+            return Err(AuditLedgerError::Corrupt { offset });
+        }
+        let event_end = body_length - LEDGER_HASH_BYTES;
+        let event_start = LEDGER_SEQUENCE_BYTES + LEDGER_HASH_BYTES;
+        inspect(sequence, &body[event_start..event_end], offset)?;
+        let mut verified = Vec::with_capacity(LEDGER_HEADER_BYTES + event_end);
+        verified.extend_from_slice(&header);
+        verified.extend_from_slice(&body[..event_end]);
+        let expected_hash = Sha256::digest(&verified);
+        if expected_hash.as_slice() != &body[event_end..] {
+            return Err(AuditLedgerError::Corrupt { offset });
+        }
+        previous_hash.copy_from_slice(&body[event_end..]);
+        let frame_length = LEDGER_HEADER_BYTES
+            .checked_add(body_length)
+            .ok_or(AuditLedgerError::TooLarge)?;
+        offset = offset
+            .checked_add(u64::try_from(frame_length).map_err(|_| AuditLedgerError::TooLarge)?)
+            .ok_or(AuditLedgerError::TooLarge)?;
+        expected_sequence = expected_sequence
+            .checked_add(1)
+            .ok_or(AuditLedgerError::TooLarge)?;
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadStatus {
+    Complete,
+    CleanEnd,
+    Partial,
+}
+
+#[cfg(test)]
+fn read_exact_status(reader: &mut File, buffer: &mut [u8]) -> io::Result<ReadStatus> {
+    let mut filled = 0;
+    while filled < buffer.len() {
+        match reader.read(&mut buffer[filled..])? {
+            0 if filled == 0 => return Ok(ReadStatus::CleanEnd),
+            0 => return Ok(ReadStatus::Partial),
+            read => filled = filled.saturating_add(read),
+        }
+    }
+    Ok(ReadStatus::Complete)
+}
+
+#[cfg(test)]
 mod tests {
+    fn stage_scan_bytes(
+        bytes: &[u8],
+    ) -> Result<(AuditLedgerRecovery, u64, [u8; LEDGER_HASH_BYTES]), AuditLedgerError> {
+        let mut file = tempfile::tempfile().expect("temporary ledger");
+        std::io::Write::write_all(&mut file, bytes).expect("write fixture");
+        let result = scan_ledger(&mut file);
+        assert_eq!(
+            file.metadata().expect("metadata").len(),
+            u64::try_from(bytes.len()).expect("length fits")
+        );
+        result
+    }
+
+    #[test]
+    fn stage_scan_recovers_only_complete_chained_entries() {
+        let first = encode_ledger_frame(LEDGER_MAGIC, 1, &[0; 32], b"{}\n").expect("first frame");
+        let first_hash = frame_hash(&first).expect("first hash");
+        let second =
+            encode_ledger_frame(LEDGER_MAGIC, 2, &first_hash, b"[]\n").expect("second frame");
+        for cut in 0..=second.len() {
+            let mut bytes = first.clone();
+            bytes.extend_from_slice(&second[..cut]);
+            let (recovery, sequence, hash) = stage_scan_bytes(&bytes).expect("scan");
+            let complete = cut == second.len();
+            assert_eq!(recovery.entries(), if complete { 2 } else { 1 });
+            assert_eq!(sequence, if complete { 3 } else { 2 });
+            assert_eq!(recovery.valid_bytes(), if complete { 170 } else { 85 });
+            assert_eq!(recovery.truncated_tail(), cut > 0 && !complete);
+            assert_eq!(
+                hash,
+                if complete {
+                    frame_hash(&second).expect("hash")
+                } else {
+                    first_hash
+                }
+            );
+        }
+        let (empty, sequence, hash) = stage_scan_bytes(&[]).expect("empty scan");
+        assert_eq!(empty.entries(), 0);
+        assert_eq!(empty.valid_bytes(), 0);
+        assert!(!empty.truncated_tail());
+        assert_eq!(sequence, 1);
+        assert_eq!(hash, [0; 32]);
+    }
+
+    #[test]
+    fn stage_scan_rejects_complete_corruption_and_wrong_versions() {
+        let first = encode_ledger_frame(LEDGER_MAGIC, 1, &[0; 32], b"{}\n").expect("frame");
+        for index in [0, 6, 10, 18, 50, 53, 84] {
+            let mut bytes = first.clone();
+            bytes[index] ^= 1;
+            assert!(
+                matches!(
+                    stage_scan_bytes(&bytes),
+                    Err(AuditLedgerError::Corrupt { offset: 0 })
+                ),
+                "index {index}"
+            );
+        }
+        let mut future = first.clone();
+        future[4..6].copy_from_slice(&2_u16.to_le_bytes());
+        assert!(matches!(
+            stage_scan_bytes(&future),
+            Err(AuditLedgerError::UnsupportedVersion {
+                found: 2,
+                supported: 1
+            })
+        ));
+        let ancestor = frame_hash(&first).expect("hash");
+        for (sequence, previous, payload) in [
+            (3, ancestor, b"{}\n".as_slice()),
+            (2, [9; 32], b"{}\n".as_slice()),
+            (2, ancestor, b"xxx".as_slice()),
+        ] {
+            let second =
+                encode_ledger_frame(LEDGER_MAGIC, sequence, &previous, payload).expect("frame");
+            let mut bytes = first.clone();
+            bytes.extend_from_slice(&second);
+            assert!(matches!(
+                stage_scan_bytes(&bytes),
+                Err(AuditLedgerError::Corrupt { offset: 85 })
+            ));
+        }
+    }
+
+    #[test]
+    fn stage_scan_bounds_body_allocation_before_reading() {
+        for declared in [0_u32, 71, 4169, u32::MAX] {
+            let mut header = b"MRAU".to_vec();
+            header.extend_from_slice(&1_u16.to_le_bytes());
+            header.extend_from_slice(&declared.to_le_bytes());
+            assert!(matches!(
+                stage_scan_bytes(&header),
+                Err(AuditLedgerError::Corrupt { offset: 0 })
+            ));
+        }
+        let payload = format!("\"{}\"", "x".repeat(MAX_AUDIT_EVENT_BYTES - 2));
+        let frame = encode_ledger_frame(LEDGER_MAGIC, 1, &[0; 32], payload.as_bytes())
+            .expect("maximum frame");
+        let (recovery, _, _) = stage_scan_bytes(&frame).expect("bounded JSON");
+        assert_eq!(recovery.entries(), 1);
+        let oversized = encode_ledger_frame(
+            LEDGER_MAGIC,
+            1,
+            &[0; 32],
+            &vec![b' '; MAX_AUDIT_EVENT_BYTES + 1],
+        )
+        .expect("raw encoding");
+        assert!(matches!(
+            stage_scan_bytes(&oversized),
+            Err(AuditLedgerError::Corrupt { offset: 0 })
+        ));
+    }
+
     #[test]
     fn stage_ledger_frame_matches_independent_wire_oracle() {
         let frame =
