@@ -4,15 +4,21 @@
 //! and testable. Free-form query text, credentials, and secrets have no place in
 //! the schema; identifiers accept only a deliberately narrow character set.
 
-use std::{collections::VecDeque, fmt, io, num::NonZeroUsize, str::FromStr, sync::Mutex};
-#[cfg(test)]
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::{
+    collections::VecDeque,
+    fmt,
     fs::File,
-    io::{Read, Seek, SeekFrom},
+    io::{self, Read, Seek, SeekFrom, Write},
+    num::NonZeroUsize,
+    path::{Path, PathBuf},
+    str::FromStr,
+    sync::Mutex,
 };
 
+use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
 use serde::{Deserialize, Serialize, Serializer};
-#[cfg(test)]
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
@@ -22,98 +28,19 @@ const CORRELATION_ID_BYTES: usize = 16;
 const CORRELATION_ID_HEX_BYTES: usize = CORRELATION_ID_BYTES * 2;
 const MAX_TARGET_ID_BYTES: usize = 64;
 const MAX_RETENTION: usize = 1_000_000;
-
-/// Result of opening and validating a durable audit ledger.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AuditLedgerRecovery {
-    entries: u64,
-    valid_bytes: u64,
-    truncated_tail: bool,
-}
-
-impl AuditLedgerRecovery {
-    /// Returns the number of complete verified entries.
-    #[must_use]
-    pub const fn entries(self) -> u64 {
-        self.entries
-    }
-
-    /// Returns the byte position after the last complete verified entry.
-    #[must_use]
-    pub const fn valid_bytes(self) -> u64 {
-        self.valid_bytes
-    }
-
-    /// Reports whether an incomplete final write was removed during recovery.
-    #[must_use]
-    pub const fn truncated_tail(self) -> bool {
-        self.truncated_tail
-    }
-}
-
-impl From<io::Error> for AuditLedgerError {
-    fn from(source: io::Error) -> Self {
-        Self::Io(source)
-    }
-}
-
-/// Failure while opening or validating a durable audit ledger.
-#[derive(Debug, Error)]
-#[non_exhaustive]
-pub enum AuditLedgerError {
-    /// The configured byte ceiling is zero or above the supported maximum.
-    #[error("audit ledger byte limit is outside the supported range")]
-    InvalidLimit,
-    /// Another process or sink instance already owns the ledger.
-    #[error("audit ledger is already open")]
-    AlreadyOpen,
-    /// The existing ledger exceeds its configured byte ceiling.
-    #[error("audit ledger exceeds its configured byte limit")]
-    TooLarge,
-    /// A reconciliation read requested an invalid page size.
-    #[error("audit reconciliation read limit is outside the supported range")]
-    InvalidReadLimit,
-    /// More matching records exist after a full requested page.
-    #[error("audit reconciliation read requires another page")]
-    MoreRecords,
-    /// An existing ledger is readable or writable by another account.
-    #[error("audit ledger permissions are not owner-only")]
-    UnsafePermissions,
-    /// A complete frame is structurally invalid or breaks sequence continuity.
-    #[error("audit ledger is corrupt at byte {offset}")]
-    Corrupt {
-        /// Byte offset of the first invalid frame.
-        offset: u64,
-    },
-    /// A complete frame declares an unsupported format version.
-    #[error("unsupported audit ledger version {found}; supported version is {supported}")]
-    UnsupportedVersion {
-        /// Version found in the ledger.
-        found: u16,
-        /// Version understood by this build.
-        supported: u16,
-    },
-    /// Filesystem access failed.
-    #[error("audit ledger filesystem operation failed")]
-    Io(#[source] io::Error),
-}
-
-#[cfg(test)]
 const LEDGER_MAGIC: [u8; 4] = *b"MRAU";
-#[cfg(test)]
+const RECONCILIATION_MAGIC: [u8; 4] = *b"MRRC";
 const LEDGER_VERSION: u16 = 1;
-#[cfg(test)]
 const LEDGER_HEADER_BYTES: usize = 4 + 2 + 4;
-#[cfg(test)]
 const LEDGER_SEQUENCE_BYTES: usize = 8;
-#[cfg(test)]
 const LEDGER_HASH_BYTES: usize = 32;
-
-#[cfg(test)]
 const LEDGER_MIN_BODY_BYTES: usize = LEDGER_SEQUENCE_BYTES + LEDGER_HASH_BYTES * 2;
 /// Maximum encoded event bytes accepted by the durable audit ledger.
 pub const MAX_AUDIT_EVENT_BYTES: usize = 4 * 1_024;
-
+/// Maximum supported durable audit ledger size.
+pub const MAX_AUDIT_LEDGER_BYTES: u64 = 1024 * 1024 * 1024;
+/// Maximum size of the durable uncertain-outcome reconciliation journal.
+pub const MAX_RECONCILIATION_JOURNAL_BYTES: u64 = 64 * 1024 * 1024;
 /// A field rejected while constructing a bounded audit value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -924,6 +851,12 @@ impl ReconciliationRecord {
     pub const fn artifact_id(&self) -> Option<ArtifactId> {
         self.artifact_id
     }
+
+    fn to_json_line(&self) -> Result<Vec<u8>, EncodeError> {
+        let mut encoded = serde_json::to_vec(self)?;
+        encoded.push(b'\n');
+        Ok(encoded)
+    }
 }
 
 /// A structured event destination.
@@ -1030,7 +963,369 @@ impl AuditSink for InMemoryAuditSink {
     }
 }
 
-#[cfg(test)]
+/// Result of opening and validating a durable audit ledger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuditLedgerRecovery {
+    entries: u64,
+    valid_bytes: u64,
+    truncated_tail: bool,
+}
+
+impl AuditLedgerRecovery {
+    /// Returns the number of complete verified entries.
+    #[must_use]
+    pub const fn entries(self) -> u64 {
+        self.entries
+    }
+
+    /// Returns the byte position after the last complete verified entry.
+    #[must_use]
+    pub const fn valid_bytes(self) -> u64 {
+        self.valid_bytes
+    }
+
+    /// Reports whether an incomplete final write was removed during recovery.
+    #[must_use]
+    pub const fn truncated_tail(self) -> bool {
+        self.truncated_tail
+    }
+}
+
+/// Failure while opening or validating a durable audit ledger.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum AuditLedgerError {
+    /// The configured byte ceiling is zero or above the supported maximum.
+    #[error("audit ledger byte limit is outside the supported range")]
+    InvalidLimit,
+    /// Another process or sink instance already owns the ledger.
+    #[error("audit ledger is already open")]
+    AlreadyOpen,
+    /// The existing ledger exceeds its configured byte ceiling.
+    #[error("audit ledger exceeds its configured byte limit")]
+    TooLarge,
+    /// A reconciliation read requested an invalid page size.
+    #[error("audit reconciliation read limit is outside the supported range")]
+    InvalidReadLimit,
+    /// More matching records exist after a full requested page.
+    #[error("audit reconciliation read requires another page")]
+    MoreRecords,
+    /// An existing ledger is readable or writable by another account.
+    #[error("audit ledger permissions are not owner-only")]
+    UnsafePermissions,
+    /// A complete frame is structurally invalid or breaks sequence continuity.
+    #[error("audit ledger is corrupt at byte {offset}")]
+    Corrupt {
+        /// Byte offset of the first invalid frame.
+        offset: u64,
+    },
+    /// A complete frame declares an unsupported format version.
+    #[error("unsupported audit ledger version {found}; supported version is {supported}")]
+    UnsupportedVersion {
+        /// Version found in the ledger.
+        found: u16,
+        /// Version understood by this build.
+        supported: u16,
+    },
+    /// Filesystem access failed.
+    #[error("audit ledger filesystem operation failed")]
+    Io(#[source] io::Error),
+}
+
+impl From<io::Error> for AuditLedgerError {
+    fn from(source: io::Error) -> Self {
+        Self::Io(source)
+    }
+}
+
+#[derive(Debug)]
+struct AuditLedgerState {
+    file: File,
+    next_sequence: u64,
+    previous_hash: [u8; LEDGER_HASH_BYTES],
+    bytes: u64,
+    poisoned: bool,
+}
+
+/// Synchronous append-only audit destination with hash-chain continuity.
+///
+/// An event is acknowledged only after its complete frame is appended and
+/// synchronized. Reopening verifies every complete frame and removes only an
+/// incomplete final frame. Complete corruption is never repaired implicitly.
+#[derive(Debug)]
+pub struct DurableAuditSink {
+    maximum_bytes: u64,
+    state: Mutex<AuditLedgerState>,
+    reconciliation_state: Mutex<AuditLedgerState>,
+}
+
+impl DurableAuditSink {
+    /// Opens or creates an owner-only ledger and acquires its exclusive lease.
+    ///
+    /// `maximum_bytes` is a hard retention ceiling. Once reached, new events
+    /// fail closed until an operator archives the complete ledger and opens a
+    /// new destination.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid limit, unsafe file type, concurrent
+    /// owner, oversized input, complete corruption, unsupported version, or
+    /// filesystem failure.
+    pub fn open(
+        path: impl AsRef<Path>,
+        maximum_bytes: u64,
+    ) -> Result<(Self, AuditLedgerRecovery), AuditLedgerError> {
+        if maximum_bytes == 0 || maximum_bytes > MAX_AUDIT_LEDGER_BYTES {
+            return Err(AuditLedgerError::InvalidLimit);
+        }
+        let path = path.as_ref();
+        let descriptor = open(
+            path,
+            OFlags::RDWR | OFlags::CREATE | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(|error| AuditLedgerError::Io(io::Error::from(error)))?;
+        let mut file = File::from(descriptor);
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(AuditLedgerError::Io(io::Error::other(
+                "audit ledger is not a regular file",
+            )));
+        }
+        #[cfg(unix)]
+        if metadata.permissions().mode() & 0o777 != 0o600 {
+            return Err(AuditLedgerError::UnsafePermissions);
+        }
+        if flock(&file, FlockOperation::NonBlockingLockExclusive).is_err() {
+            return Err(AuditLedgerError::AlreadyOpen);
+        }
+        if metadata.len() > maximum_bytes {
+            return Err(AuditLedgerError::TooLarge);
+        }
+        let (recovery, next_sequence, previous_hash) = scan_ledger(&mut file)?;
+        if recovery.truncated_tail {
+            file.set_len(recovery.valid_bytes)?;
+            file.sync_all()?;
+        }
+        file.seek(SeekFrom::End(0))?;
+        let reconciliation_path = reconciliation_journal_path(path);
+        let (reconciliation_state, _) = open_journal_state(
+            &reconciliation_path,
+            MAX_RECONCILIATION_JOURNAL_BYTES,
+            RECONCILIATION_MAGIC,
+        )?;
+        Ok((
+            Self {
+                maximum_bytes,
+                state: Mutex::new(AuditLedgerState {
+                    file,
+                    next_sequence,
+                    previous_hash,
+                    bytes: recovery.valid_bytes,
+                    poisoned: false,
+                }),
+                reconciliation_state: Mutex::new(reconciliation_state),
+            },
+            recovery,
+        ))
+    }
+
+    /// Returns verified ledger progress held by this sink.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if sink synchronization was poisoned.
+    pub fn progress(&self) -> Result<AuditLedgerRecovery, AuditSinkError> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| AuditSinkError::Synchronization)?;
+        Ok(AuditLedgerRecovery {
+            entries: state.next_sequence.saturating_sub(1),
+            valid_bytes: state.bytes,
+            truncated_tail: false,
+        })
+    }
+
+    /// Returns verified progress for the independent reconciliation journal.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if journal synchronization was poisoned.
+    pub fn reconciliation_progress(&self) -> Result<AuditLedgerRecovery, AuditSinkError> {
+        let state = self
+            .reconciliation_state
+            .lock()
+            .map_err(|_| AuditSinkError::Synchronization)?;
+        Ok(AuditLedgerRecovery {
+            entries: state.next_sequence.saturating_sub(1),
+            valid_bytes: state.bytes,
+            truncated_tail: false,
+        })
+    }
+}
+
+impl AuditSink for DurableAuditSink {
+    fn record(&self, event: AuditEvent) -> Result<(), AuditSinkError> {
+        let encoded = event
+            .to_json_line()
+            .map_err(|_| AuditSinkError::Unavailable)?;
+        if encoded.len() > MAX_AUDIT_EVENT_BYTES {
+            return Err(AuditSinkError::CapacityExceeded);
+        }
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| AuditSinkError::Synchronization)?;
+        if state.poisoned {
+            return Err(AuditSinkError::RecoveryRequired);
+        }
+        let frame = encode_ledger_frame(
+            LEDGER_MAGIC,
+            state.next_sequence,
+            &state.previous_hash,
+            &encoded,
+        )
+        .map_err(|_| AuditSinkError::CapacityExceeded)?;
+        let frame_bytes =
+            u64::try_from(frame.len()).map_err(|_| AuditSinkError::CapacityExceeded)?;
+        let projected = state
+            .bytes
+            .checked_add(frame_bytes)
+            .ok_or(AuditSinkError::CapacityExceeded)?;
+        if projected > self.maximum_bytes {
+            return Err(AuditSinkError::CapacityExceeded);
+        }
+        if state.file.write_all(&frame).is_err() || state.file.sync_data().is_err() {
+            state.poisoned = true;
+            return Err(AuditSinkError::RecoveryRequired);
+        }
+        let hash = frame_hash(&frame).ok_or(AuditSinkError::RecoveryRequired)?;
+        state.previous_hash = hash;
+        state.next_sequence = state
+            .next_sequence
+            .checked_add(1)
+            .ok_or(AuditSinkError::CapacityExceeded)?;
+        state.bytes = projected;
+        drop(state);
+        Ok(())
+    }
+
+    fn record_reconciliation(&self, record: ReconciliationRecord) -> Result<(), AuditSinkError> {
+        let encoded = record
+            .to_json_line()
+            .map_err(|_| AuditSinkError::Unavailable)?;
+        let result = self
+            .reconciliation_state
+            .lock()
+            .map_err(|_| AuditSinkError::Synchronization)
+            .and_then(|mut state| {
+                append_frame(
+                    &mut state,
+                    RECONCILIATION_MAGIC,
+                    MAX_RECONCILIATION_JOURNAL_BYTES,
+                    &encoded,
+                )
+            });
+        if result.is_err() {
+            if let Ok(mut state) = self.state.lock() {
+                state.poisoned = true;
+            }
+        }
+        result
+    }
+}
+
+/// Returns the reconciliation journal path derived from an audit-ledger path.
+#[must_use]
+pub fn reconciliation_journal_path(audit_path: impl AsRef<Path>) -> PathBuf {
+    let audit_path = audit_path.as_ref();
+    let mut path = audit_path.as_os_str().to_os_string();
+    path.push(".reconciliation");
+    PathBuf::from(path)
+}
+
+fn open_journal_state(
+    path: &Path,
+    maximum_bytes: u64,
+    magic: [u8; 4],
+) -> Result<(AuditLedgerState, AuditLedgerRecovery), AuditLedgerError> {
+    let descriptor = open(
+        path,
+        OFlags::RDWR | OFlags::CREATE | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::RUSR | Mode::WUSR,
+    )
+    .map_err(|error| AuditLedgerError::Io(io::Error::from(error)))?;
+    let mut file = File::from(descriptor);
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(AuditLedgerError::Io(io::Error::other(
+            "audit reconciliation journal is not a regular file",
+        )));
+    }
+    #[cfg(unix)]
+    if metadata.permissions().mode() & 0o777 != 0o600 {
+        return Err(AuditLedgerError::UnsafePermissions);
+    }
+    if flock(&file, FlockOperation::NonBlockingLockExclusive).is_err() {
+        return Err(AuditLedgerError::AlreadyOpen);
+    }
+    if metadata.len() > maximum_bytes {
+        return Err(AuditLedgerError::TooLarge);
+    }
+    let (recovery, next_sequence, previous_hash) = scan_journal(&mut file, magic)?;
+    if recovery.truncated_tail {
+        file.set_len(recovery.valid_bytes)?;
+        file.sync_all()?;
+    }
+    file.seek(SeekFrom::End(0))?;
+    Ok((
+        AuditLedgerState {
+            file,
+            next_sequence,
+            previous_hash,
+            bytes: recovery.valid_bytes,
+            poisoned: false,
+        },
+        recovery,
+    ))
+}
+
+fn append_frame(
+    state: &mut AuditLedgerState,
+    magic: [u8; 4],
+    maximum_bytes: u64,
+    encoded: &[u8],
+) -> Result<(), AuditSinkError> {
+    if encoded.len() > MAX_AUDIT_EVENT_BYTES {
+        return Err(AuditSinkError::CapacityExceeded);
+    }
+    if state.poisoned {
+        return Err(AuditSinkError::RecoveryRequired);
+    }
+    let frame = encode_ledger_frame(magic, state.next_sequence, &state.previous_hash, encoded)
+        .map_err(|_| AuditSinkError::CapacityExceeded)?;
+    let frame_bytes = u64::try_from(frame.len()).map_err(|_| AuditSinkError::CapacityExceeded)?;
+    let projected = state
+        .bytes
+        .checked_add(frame_bytes)
+        .ok_or(AuditSinkError::CapacityExceeded)?;
+    if projected > maximum_bytes {
+        return Err(AuditSinkError::CapacityExceeded);
+    }
+    if state.file.write_all(&frame).is_err() || state.file.sync_data().is_err() {
+        state.poisoned = true;
+        return Err(AuditSinkError::RecoveryRequired);
+    }
+    state.previous_hash = frame_hash(&frame).ok_or(AuditSinkError::RecoveryRequired)?;
+    state.next_sequence = state
+        .next_sequence
+        .checked_add(1)
+        .ok_or(AuditSinkError::CapacityExceeded)?;
+    state.bytes = projected;
+    Ok(())
+}
+
 fn encode_ledger_frame(
     magic: [u8; 4],
     sequence: u64,
@@ -1059,20 +1354,17 @@ fn encode_ledger_frame(
     Ok(frame)
 }
 
-#[cfg(test)]
 fn frame_hash(frame: &[u8]) -> Option<[u8; LEDGER_HASH_BYTES]> {
     let start = frame.len().checked_sub(LEDGER_HASH_BYTES)?;
     frame.get(start..)?.try_into().ok()
 }
 
-#[cfg(test)]
 fn scan_ledger(
     file: &mut File,
 ) -> Result<(AuditLedgerRecovery, u64, [u8; LEDGER_HASH_BYTES]), AuditLedgerError> {
     scan_journal(file, LEDGER_MAGIC)
 }
 
-#[cfg(test)]
 fn scan_journal(
     file: &mut File,
     magic: [u8; 4],
@@ -1084,7 +1376,6 @@ fn scan_journal(
     })
 }
 
-#[cfg(test)]
 fn scan_ledger_with(
     file: &mut File,
     magic: [u8; 4],
@@ -1183,7 +1474,6 @@ fn scan_ledger_with(
     }
 }
 
-#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReadStatus {
     Complete,
@@ -1191,7 +1481,6 @@ enum ReadStatus {
     Partial,
 }
 
-#[cfg(test)]
 fn read_exact_status(reader: &mut File, buffer: &mut [u8]) -> io::Result<ReadStatus> {
     let mut filled = 0;
     while filled < buffer.len() {
@@ -1206,6 +1495,396 @@ fn read_exact_status(reader: &mut File, buffer: &mut [u8]) -> io::Result<ReadSta
 
 #[cfg(test)]
 mod tests {
+    use std::{fs, fs::OpenOptions};
+
+    use tempfile::tempdir;
+
+    use super::*;
+
+    fn event(sequence: u64) -> AuditEvent {
+        AuditEvent::new(
+            EventTimestamp::from_unix_millis(1_700_000_000_000 + sequence),
+            Actor::Certificate(CertificateFingerprint::from_sha256([0xab; 32])),
+            Action::Read,
+            Target::new(
+                TargetKind::Database,
+                TargetId::new(format!("database-{sequence}")).expect("valid target id"),
+            ),
+            Outcome::Succeeded,
+            Some(RequestId::from_sha256(
+                [u8::try_from(sequence).expect("test sequence fits in one byte"); SHA256_BYTES],
+            )),
+        )
+    }
+
+    fn reconciliation(sequence: u8, boundary: ReconciliationBoundary) -> ReconciliationRecord {
+        ReconciliationRecord::new(
+            EventTimestamp::from_unix_millis(1_700_000_100_000 + u64::from(sequence)),
+            boundary,
+            Action::Write,
+            Outcome::Succeeded,
+            RequestId::from_sha256([sequence; SHA256_BYTES]),
+            None,
+            None,
+        )
+    }
+
+    #[test]
+    fn event_schema_serializes_every_field_deterministically() {
+        let event = event(7);
+        let first = event.to_json_line().expect("event encodes");
+        let second = event.to_json_line().expect("event encodes again");
+
+        assert_eq!(first, second);
+        assert_eq!(
+            String::from_utf8(first).expect("JSON is UTF-8"),
+            concat!(
+                "{\"timestamp_unix_ms\":1700000000007,",
+                "\"actor\":{\"kind\":\"certificate\",",
+                "\"id\":\"abababababababababababababababababababababababababababababababab\"},",
+                "\"action\":\"read\",\"target\":{\"kind\":\"database\",",
+                "\"id\":\"database-7\"},\"outcome\":\"succeeded\",",
+                "\"request_id\":\"0707070707070707070707070707070707070707070707070707070707070707\"}\n"
+            )
+        );
+    }
+
+    #[test]
+    fn administrative_correlations_are_fixed_width_and_deterministic() {
+        let operation = OperationId::from_bytes([0x12; CORRELATION_ID_BYTES]);
+        let artifact = ArtifactId::from_bytes([0x34; CORRELATION_ID_BYTES]);
+        let correlated = event(7).with_correlations(operation, Some(artifact));
+        let encoded = String::from_utf8(correlated.to_json_line().expect("event encodes"))
+            .expect("JSON is UTF-8");
+
+        assert!(encoded.contains(&format!("\"operation_id\":\"{operation}\"")));
+        assert!(encoded.contains(&format!("\"artifact_id\":\"{artifact}\"")));
+        assert_eq!(correlated.operation_id(), Some(operation));
+        assert_eq!(correlated.artifact_id(), Some(artifact));
+        assert_eq!(operation.to_string().parse(), Ok(operation));
+        assert_eq!(artifact.to_string().parse(), Ok(artifact));
+    }
+
+    #[test]
+    fn administrative_correlations_reject_noncanonical_input_without_disclosure() {
+        let secret = "SECRET-CORRELATION-MATERIAL";
+        for error in [
+            secret
+                .parse::<OperationId>()
+                .expect_err("operation id rejected"),
+            secret
+                .parse::<ArtifactId>()
+                .expect_err("artifact id rejected"),
+        ] {
+            assert!(!error.to_string().contains(secret));
+            assert!(!format!("{error:?}").contains(secret));
+        }
+        assert!(
+            "00".repeat(CORRELATION_ID_BYTES)
+                .parse::<OperationId>()
+                .is_ok()
+        );
+        assert!(
+            "ff".repeat(CORRELATION_ID_BYTES)
+                .parse::<ArtifactId>()
+                .is_ok()
+        );
+        assert!(
+            "FF".repeat(CORRELATION_ID_BYTES)
+                .parse::<ArtifactId>()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn schema_names_cover_every_action_and_outcome() {
+        let actions = [
+            Action::Authentication,
+            Action::ProtocolValidation,
+            Action::Probe,
+            Action::Monitor,
+            Action::Read,
+            Action::Write,
+            Action::Cancel,
+            Action::Drain,
+            Action::Shutdown,
+            Action::Backup,
+            Action::Restore,
+            Action::IdentityReload,
+            Action::AuthorizationPolicy,
+            Action::PrincipalRevocation,
+        ];
+        let outcomes = [
+            Outcome::Allowed,
+            Outcome::Denied,
+            Outcome::Succeeded,
+            Outcome::Failed,
+            Outcome::ResourceExhausted,
+        ];
+        assert_eq!(
+            serde_json::to_string(&actions).expect("actions encode"),
+            "[\"authentication\",\"protocol_validation\",\"probe\",\"monitor\",\"read\",\"write\",\"cancel\",\"drain\",\"shutdown\",\"backup\",\"restore\",\"identity_reload\",\"authorization_policy\",\"principal_revocation\"]"
+        );
+        assert_eq!(
+            serde_json::to_string(&outcomes).expect("outcomes encode"),
+            "[\"allowed\",\"denied\",\"succeeded\",\"failed\",\"resource_exhausted\"]"
+        );
+
+        let system_actors = [
+            SystemActor::Runtime,
+            SystemActor::Backup,
+            SystemActor::Restore,
+        ];
+        let target_kinds = [
+            TargetKind::Service,
+            TargetKind::Request,
+            TargetKind::Database,
+            TargetKind::Backup,
+            TargetKind::Identity,
+        ];
+        assert_eq!(
+            serde_json::to_string(&system_actors).expect("system actors encode"),
+            "[\"runtime\",\"backup\",\"restore\"]"
+        );
+        assert_eq!(
+            serde_json::to_string(&target_kinds).expect("target kinds encode"),
+            "[\"service\",\"request\",\"database\",\"backup\",\"identity\"]"
+        );
+    }
+
+    #[test]
+    fn optional_request_id_is_absent_instead_of_null() {
+        let without_request = AuditEvent::new(
+            EventTimestamp::from_unix_millis(5),
+            Actor::System(SystemActor::Runtime),
+            Action::Shutdown,
+            Target::new(
+                TargetKind::Service,
+                TargetId::new("server").expect("valid id"),
+            ),
+            Outcome::Allowed,
+            None,
+        );
+        let encoded = String::from_utf8(without_request.to_json_line().expect("event encodes"))
+            .expect("JSON is UTF-8");
+        assert!(!encoded.contains("request_id"));
+        assert_eq!(encoded.as_bytes().last(), Some(&b'\n'));
+    }
+
+    #[test]
+    fn bounded_sink_discards_oldest_events() {
+        let sink = InMemoryAuditSink::new(2).expect("valid capacity");
+        sink.record(event(1)).expect("first event accepted");
+        sink.record(event(2)).expect("second event accepted");
+        sink.record(event(3)).expect("third event accepted");
+
+        let retained = sink.snapshot().expect("snapshot available");
+        assert_eq!(retained, vec![event(2), event(3)]);
+        assert_eq!(sink.capacity(), 2);
+    }
+
+    #[test]
+    fn durable_ledger_reopens_with_verified_sequence_continuity() {
+        let directory = tempdir().expect("temporary directory");
+        let path = directory.path().join("audit.ledger");
+        let (sink, recovery) =
+            DurableAuditSink::open(&path, 1024 * 1024).expect("open empty ledger");
+        assert_eq!(recovery.entries(), 0);
+        sink.record(event(1)).expect("record first event");
+        sink.record(event(2)).expect("record second event");
+        let progress = sink.progress().expect("read progress");
+        assert_eq!(progress.entries(), 2);
+        assert!(progress.valid_bytes() > 0);
+        drop(sink);
+
+        let (reopened, recovery) =
+            DurableAuditSink::open(&path, 1024 * 1024).expect("reopen verified ledger");
+        assert_eq!(recovery.entries(), 2);
+        assert!(!recovery.truncated_tail());
+        reopened.record(event(3)).expect("continue sequence");
+        assert_eq!(reopened.progress().expect("read progress").entries(), 3);
+    }
+
+    #[test]
+    fn reconciliation_journal_rejects_complete_corruption_and_capacity_overflow() {
+        let directory = tempdir().expect("temporary directory");
+        let path = directory.path().join("audit.ledger");
+        let (sink, _) = DurableAuditSink::open(&path, 1024 * 1024).expect("open ledger");
+        sink.record_reconciliation(reconciliation(
+            1,
+            ReconciliationBoundary::TerminalAuditDeliveryFailed,
+        ))
+        .expect("reconciliation");
+        drop(sink);
+        let journal = reconciliation_journal_path(&path);
+        let mut corrupt = fs::read(&journal).expect("read journal");
+        corrupt[LEDGER_HEADER_BYTES + LEDGER_SEQUENCE_BYTES + LEDGER_HASH_BYTES] ^= 1;
+        fs::write(&journal, &corrupt).expect("inject corruption");
+        assert!(matches!(
+            DurableAuditSink::open(&path, 1024 * 1024),
+            Err(AuditLedgerError::Corrupt { offset: 0 })
+        ));
+        assert_eq!(fs::read(&journal).expect("read rejected journal"), corrupt);
+
+        let capacity_path = directory.path().join("capacity.reconciliation");
+        let (mut state, _) = open_journal_state(&capacity_path, 1, RECONCILIATION_MAGIC)
+            .expect("open bounded journal");
+        let encoded = reconciliation(2, ReconciliationBoundary::ResponseDeliveryFailed)
+            .to_json_line()
+            .expect("encode");
+        assert_eq!(
+            append_frame(&mut state, RECONCILIATION_MAGIC, 1, &encoded),
+            Err(AuditSinkError::CapacityExceeded)
+        );
+    }
+
+    #[test]
+    fn durable_ledger_removes_only_an_incomplete_tail() {
+        let directory = tempdir().expect("temporary directory");
+        let path = directory.path().join("audit.ledger");
+        let (sink, _) = DurableAuditSink::open(&path, 1024 * 1024).expect("open ledger");
+        sink.record(event(1)).expect("record event");
+        let valid_bytes = sink.progress().expect("read progress").valid_bytes();
+        drop(sink);
+        OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("open append handle")
+            .write_all(b"MRA")
+            .expect("append incomplete header");
+
+        let (reopened, recovery) =
+            DurableAuditSink::open(&path, 1024 * 1024).expect("recover incomplete tail");
+        assert!(recovery.truncated_tail());
+        assert_eq!(recovery.entries(), 1);
+        assert_eq!(
+            fs::metadata(&path).expect("ledger metadata").len(),
+            valid_bytes
+        );
+        reopened.record(event(2)).expect("append after recovery");
+    }
+
+    #[test]
+    fn durable_ledger_rejects_complete_corruption_without_repair() {
+        let directory = tempdir().expect("temporary directory");
+        let path = directory.path().join("audit.ledger");
+        let (sink, _) = DurableAuditSink::open(&path, 1024 * 1024).expect("open ledger");
+        sink.record(event(1)).expect("record event");
+        drop(sink);
+        let mut corrupt = fs::read(&path).expect("read ledger");
+        corrupt[LEDGER_HEADER_BYTES + LEDGER_SEQUENCE_BYTES + LEDGER_HASH_BYTES] ^= 1;
+        fs::write(&path, &corrupt).expect("inject corruption");
+
+        assert!(matches!(
+            DurableAuditSink::open(&path, 1024 * 1024),
+            Err(AuditLedgerError::Corrupt { offset: 0 })
+        ));
+        assert_eq!(fs::read(&path).expect("read rejected ledger"), corrupt);
+    }
+
+    #[test]
+    fn durable_ledger_enforces_exclusive_ownership_and_capacity() {
+        let directory = tempdir().expect("temporary directory");
+        let path = directory.path().join("audit.ledger");
+        let (sink, _) = DurableAuditSink::open(&path, 1).expect("open bounded ledger");
+        assert!(matches!(
+            DurableAuditSink::open(&path, 1),
+            Err(AuditLedgerError::AlreadyOpen)
+        ));
+        assert_eq!(sink.record(event(1)), Err(AuditSinkError::CapacityExceeded));
+        assert_eq!(sink.progress().expect("read progress").entries(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn durable_ledger_refuses_symbolic_link_targets() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempdir().expect("temporary directory");
+        let target = directory.path().join("target");
+        fs::write(&target, []).expect("create target");
+        let link = directory.path().join("audit.ledger");
+        symlink(&target, &link).expect("create symbolic link");
+        assert!(matches!(
+            DurableAuditSink::open(&link, 1024),
+            Err(AuditLedgerError::Io(_))
+        ));
+        assert!(fs::read(&target).expect("read target").is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn durable_ledger_rejects_permissions_exposed_to_other_accounts() {
+        let directory = tempdir().expect("temporary directory");
+        let path = directory.path().join("audit.ledger");
+        fs::write(&path, []).expect("create ledger");
+        let mut permissions = fs::metadata(&path).expect("ledger metadata").permissions();
+        permissions.set_mode(0o640);
+        fs::set_permissions(&path, permissions).expect("expose ledger fixture");
+
+        assert!(matches!(
+            DurableAuditSink::open(&path, 1024),
+            Err(AuditLedgerError::UnsafePermissions)
+        ));
+    }
+
+    #[test]
+    fn rejected_values_are_absent_from_errors_and_debug_output() {
+        let secret = "SELECT-secret-token";
+        let error = TargetId::new(secret).expect_err("query-shaped input rejected");
+        assert!(!error.to_string().contains(secret));
+        assert!(!format!("{error:?}").contains(secret));
+
+        let request_digest = RequestId::from_sha256([0xcd; SHA256_BYTES]);
+        assert!(!request_digest.to_string().contains(secret));
+    }
+
+    #[test]
+    fn constructors_reject_unbounded_and_free_form_input() {
+        assert_eq!(
+            TargetId::new("").expect_err("empty id rejected").reason(),
+            InvalidReason::Empty
+        );
+        assert_eq!(
+            TargetId::new("a".repeat(MAX_TARGET_ID_BYTES + 1))
+                .expect_err("oversized id rejected")
+                .reason(),
+            InvalidReason::TooLong
+        );
+        assert_eq!(
+            TargetId::new("select * from records")
+                .expect_err("query text rejected")
+                .reason(),
+            InvalidReason::InvalidCharacter
+        );
+        assert_eq!(
+            CertificateFingerprint::from_str(&"a".repeat(63))
+                .expect_err("short digest rejected")
+                .field(),
+            InvalidField::CertificateFingerprint
+        );
+        assert!(CertificateFingerprint::from_str(&"A".repeat(64)).is_err());
+        assert!(InMemoryAuditSink::new(0).is_err());
+        assert!(InMemoryAuditSink::new(MAX_RETENTION + 1).is_err());
+    }
+
+    #[test]
+    fn fingerprint_hex_round_trip_is_stable() {
+        let fingerprint = CertificateFingerprint::from_sha256([0x0f; SHA256_BYTES]);
+        let encoded = fingerprint.to_string();
+        assert_eq!(encoded.len(), SHA256_HEX_BYTES);
+        assert_eq!(encoded.parse::<CertificateFingerprint>(), Ok(fingerprint));
+    }
+
+    #[test]
+    fn sink_trait_is_object_safe() {
+        fn use_sink(sink: &dyn AuditSink) {
+            sink.record(event(1)).expect("event accepted");
+        }
+
+        let sink = InMemoryAuditSink::new(1).expect("valid capacity");
+        use_sink(&sink);
+    }
     fn stage_scan_bytes(
         bytes: &[u8],
     ) -> Result<(AuditLedgerRecovery, u64, [u8; LEDGER_HASH_BYTES]), AuditLedgerError> {
@@ -1364,29 +2043,6 @@ mod tests {
         assert_eq!(frame_hash(&[0; 31]), None);
     }
 
-    use super::*;
-
-    #[test]
-    fn bounded_sink_discards_oldest_events() {
-        let sink = InMemoryAuditSink::new(2).expect("valid capacity");
-        sink.record(event(1)).expect("first event accepted");
-        sink.record(event(2)).expect("second event accepted");
-        sink.record(event(3)).expect("third event accepted");
-
-        let retained = sink.snapshot().expect("snapshot available");
-        assert_eq!(retained, vec![event(2), event(3)]);
-        assert_eq!(sink.capacity(), 2);
-    }
-
-    #[test]
-    fn sink_trait_is_object_safe() {
-        fn use_sink(sink: &dyn AuditSink) {
-            sink.record(event(1)).expect("event accepted");
-        }
-
-        let sink = InMemoryAuditSink::new(1).expect("valid capacity");
-        use_sink(&sink);
-    }
     #[test]
     fn stage_memory_sink_rejects_invalid_retention_and_reconciliation() {
         for capacity in [0, MAX_RETENTION + 1] {
@@ -1447,108 +2103,6 @@ mod tests {
         assert_eq!(snapshot, (0..8).map(event).collect::<Vec<_>>());
         snapshot.clear();
         assert_eq!(sink.snapshot().expect("independent snapshot").len(), 8);
-    }
-
-    fn event(sequence: u64) -> AuditEvent {
-        AuditEvent::new(
-            EventTimestamp::from_unix_millis(1_700_000_000_000 + sequence),
-            Actor::Certificate(CertificateFingerprint::from_sha256([0xab; 32])),
-            Action::Read,
-            Target::new(
-                TargetKind::Database,
-                TargetId::new(format!("database-{sequence}")).expect("valid target id"),
-            ),
-            Outcome::Succeeded,
-            Some(RequestId::from_sha256(
-                [u8::try_from(sequence).expect("test sequence fits in one byte"); SHA256_BYTES],
-            )),
-        )
-    }
-
-    #[test]
-    fn event_schema_serializes_every_field_deterministically() {
-        let event = event(7);
-        let first = event.to_json_line().expect("event encodes");
-        let second = event.to_json_line().expect("event encodes again");
-
-        assert_eq!(first, second);
-        assert_eq!(
-            String::from_utf8(first).expect("JSON is UTF-8"),
-            concat!(
-                "{\"timestamp_unix_ms\":1700000000007,",
-                "\"actor\":{\"kind\":\"certificate\",",
-                "\"id\":\"abababababababababababababababababababababababababababababababab\"},",
-                "\"action\":\"read\",\"target\":{\"kind\":\"database\",",
-                "\"id\":\"database-7\"},\"outcome\":\"succeeded\",",
-                "\"request_id\":\"0707070707070707070707070707070707070707070707070707070707070707\"}\n"
-            )
-        );
-    }
-
-    #[test]
-    fn administrative_correlations_are_fixed_width_and_deterministic() {
-        let operation = OperationId::from_bytes([0x12; CORRELATION_ID_BYTES]);
-        let artifact = ArtifactId::from_bytes([0x34; CORRELATION_ID_BYTES]);
-        let correlated = event(7).with_correlations(operation, Some(artifact));
-        let encoded = String::from_utf8(correlated.to_json_line().expect("event encodes"))
-            .expect("JSON is UTF-8");
-
-        assert!(encoded.contains(&format!("\"operation_id\":\"{operation}\"")));
-        assert!(encoded.contains(&format!("\"artifact_id\":\"{artifact}\"")));
-        assert_eq!(correlated.operation_id(), Some(operation));
-        assert_eq!(correlated.artifact_id(), Some(artifact));
-        assert_eq!(operation.to_string().parse(), Ok(operation));
-        assert_eq!(artifact.to_string().parse(), Ok(artifact));
-    }
-
-    #[test]
-    fn administrative_correlations_reject_noncanonical_input_without_disclosure() {
-        let secret = "SECRET-CORRELATION-MATERIAL";
-        for error in [
-            secret
-                .parse::<OperationId>()
-                .expect_err("operation id rejected"),
-            secret
-                .parse::<ArtifactId>()
-                .expect_err("artifact id rejected"),
-        ] {
-            assert!(!error.to_string().contains(secret));
-            assert!(!format!("{error:?}").contains(secret));
-        }
-        assert!(
-            "00".repeat(CORRELATION_ID_BYTES)
-                .parse::<OperationId>()
-                .is_ok()
-        );
-        assert!(
-            "ff".repeat(CORRELATION_ID_BYTES)
-                .parse::<ArtifactId>()
-                .is_ok()
-        );
-        assert!(
-            "FF".repeat(CORRELATION_ID_BYTES)
-                .parse::<ArtifactId>()
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn optional_request_id_is_absent_instead_of_null() {
-        let without_request = AuditEvent::new(
-            EventTimestamp::from_unix_millis(5),
-            Actor::System(SystemActor::Runtime),
-            Action::Shutdown,
-            Target::new(
-                TargetKind::Service,
-                TargetId::new("server").expect("valid id"),
-            ),
-            Outcome::Allowed,
-            None,
-        );
-        let encoded = String::from_utf8(without_request.to_json_line().expect("event encodes"))
-            .expect("JSON is UTF-8");
-        assert!(!encoded.contains("request_id"));
-        assert_eq!(encoded.as_bytes().last(), Some(&b'\n'));
     }
 
     #[test]
@@ -1663,62 +2217,6 @@ mod tests {
     }
 
     #[test]
-    fn schema_names_cover_every_action_and_outcome() {
-        let actions = [
-            Action::Authentication,
-            Action::ProtocolValidation,
-            Action::Probe,
-            Action::Monitor,
-            Action::Read,
-            Action::Write,
-            Action::Cancel,
-            Action::Drain,
-            Action::Shutdown,
-            Action::Backup,
-            Action::Restore,
-            Action::IdentityReload,
-            Action::AuthorizationPolicy,
-            Action::PrincipalRevocation,
-        ];
-        let outcomes = [
-            Outcome::Allowed,
-            Outcome::Denied,
-            Outcome::Succeeded,
-            Outcome::Failed,
-            Outcome::ResourceExhausted,
-        ];
-        assert_eq!(
-            serde_json::to_string(&actions).expect("actions encode"),
-            "[\"authentication\",\"protocol_validation\",\"probe\",\"monitor\",\"read\",\"write\",\"cancel\",\"drain\",\"shutdown\",\"backup\",\"restore\",\"identity_reload\",\"authorization_policy\",\"principal_revocation\"]"
-        );
-        assert_eq!(
-            serde_json::to_string(&outcomes).expect("outcomes encode"),
-            "[\"allowed\",\"denied\",\"succeeded\",\"failed\",\"resource_exhausted\"]"
-        );
-
-        let system_actors = [
-            SystemActor::Runtime,
-            SystemActor::Backup,
-            SystemActor::Restore,
-        ];
-        let target_kinds = [
-            TargetKind::Service,
-            TargetKind::Request,
-            TargetKind::Database,
-            TargetKind::Backup,
-            TargetKind::Identity,
-        ];
-        assert_eq!(
-            serde_json::to_string(&system_actors).expect("system actors encode"),
-            "[\"runtime\",\"backup\",\"restore\"]"
-        );
-        assert_eq!(
-            serde_json::to_string(&target_kinds).expect("target kinds encode"),
-            "[\"service\",\"request\",\"database\",\"backup\",\"identity\"]"
-        );
-    }
-
-    #[test]
     fn stage_targets_enforce_bounds_and_character_allow_list() {
         for input in ["a", "database-7", "a.b_c-9"] {
             let id = TargetId::new(input).expect("valid id");
@@ -1766,14 +2264,6 @@ mod tests {
         );
         assert!(serde_json::from_str::<Action>(r#""custom""#).is_err());
         assert!(serde_json::from_str::<Outcome>(r#""unknown""#).is_err());
-    }
-
-    #[test]
-    fn fingerprint_hex_round_trip_is_stable() {
-        let fingerprint = CertificateFingerprint::from_sha256([0x0f; SHA256_BYTES]);
-        let encoded = fingerprint.to_string();
-        assert_eq!(encoded.len(), SHA256_HEX_BYTES);
-        assert_eq!(encoded.parse::<CertificateFingerprint>(), Ok(fingerprint));
     }
 
     #[test]
