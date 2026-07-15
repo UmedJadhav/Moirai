@@ -4,7 +4,7 @@
 //! and testable. Free-form query text, credentials, and secrets have no place in
 //! the schema; identifiers accept only a deliberately narrow character set.
 
-use std::{fmt, str::FromStr};
+use std::{collections::VecDeque, fmt, num::NonZeroUsize, str::FromStr, sync::Mutex};
 
 use serde::{Deserialize, Serialize, Serializer};
 use thiserror::Error;
@@ -14,6 +14,7 @@ const SHA256_HEX_BYTES: usize = SHA256_BYTES * 2;
 const CORRELATION_ID_BYTES: usize = 16;
 const CORRELATION_ID_HEX_BYTES: usize = CORRELATION_ID_BYTES * 2;
 const MAX_TARGET_ID_BYTES: usize = 64;
+const MAX_RETENTION: usize = 1_000_000;
 
 /// A field rejected while constructing a bounded audit value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -736,9 +737,287 @@ pub struct EncodeError {
     source: serde_json::Error,
 }
 
+/// Delivery boundary that left a request outcome requiring reconciliation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReconciliationBoundary {
+    /// Execution reached an outcome but its terminal audit event was not acknowledged.
+    TerminalAuditDeliveryFailed,
+    /// The terminal audit event was acknowledged but response delivery failed.
+    ResponseDeliveryFailed,
+}
+
+/// Bounded, non-sensitive evidence for one uncertain request outcome.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReconciliationRecord {
+    timestamp_unix_ms: EventTimestamp,
+    boundary: ReconciliationBoundary,
+    action: Action,
+    outcome: Outcome,
+    request_id: RequestId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    operation_id: Option<OperationId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    artifact_id: Option<ArtifactId>,
+}
+
+impl ReconciliationRecord {
+    /// Constructs one reconciliation record from already-bounded correlations.
+    #[must_use]
+    pub const fn new(
+        timestamp: EventTimestamp,
+        boundary: ReconciliationBoundary,
+        action: Action,
+        outcome: Outcome,
+        request_id: RequestId,
+        operation_id: Option<OperationId>,
+        artifact_id: Option<ArtifactId>,
+    ) -> Self {
+        Self {
+            timestamp_unix_ms: timestamp,
+            boundary,
+            action,
+            outcome,
+            request_id,
+            operation_id,
+            artifact_id,
+        }
+    }
+
+    /// Returns the timestamp supplied at the failed delivery boundary.
+    #[must_use]
+    pub const fn timestamp(&self) -> EventTimestamp {
+        self.timestamp_unix_ms
+    }
+
+    /// Returns the recorded delivery boundary.
+    #[must_use]
+    pub const fn boundary(&self) -> ReconciliationBoundary {
+        self.boundary
+    }
+
+    /// Returns the operation class.
+    #[must_use]
+    pub const fn action(&self) -> Action {
+        self.action
+    }
+
+    /// Returns the terminal outcome that could not be observed consistently.
+    #[must_use]
+    pub const fn outcome(&self) -> Outcome {
+        self.outcome
+    }
+
+    /// Returns the hashed request correlation.
+    #[must_use]
+    pub const fn request_id(&self) -> &RequestId {
+        &self.request_id
+    }
+
+    /// Returns the administrative attempt correlation, when present.
+    #[must_use]
+    pub const fn operation_id(&self) -> Option<OperationId> {
+        self.operation_id
+    }
+
+    /// Returns the artifact correlation, when present.
+    #[must_use]
+    pub const fn artifact_id(&self) -> Option<ArtifactId> {
+        self.artifact_id
+    }
+}
+
+/// A structured event destination.
+pub trait AuditSink: Send + Sync {
+    /// Records one complete audit event.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the destination cannot accept the event.
+    fn record(&self, event: AuditEvent) -> Result<(), AuditSinkError>;
+
+    /// Records durable evidence for an uncertain terminal delivery boundary.
+    ///
+    /// Implementations without an independent reconciliation destination fail
+    /// closed. A durable implementation must not write this record through the
+    /// same state that rejected the terminal audit event.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when independent durable evidence cannot be accepted.
+    fn record_reconciliation(&self, _record: ReconciliationRecord) -> Result<(), AuditSinkError> {
+        Err(AuditSinkError::Unavailable)
+    }
+}
+
+/// An audit destination failure that does not disclose event contents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum AuditSinkError {
+    /// The destination is temporarily unavailable.
+    #[error("security audit destination is unavailable")]
+    Unavailable,
+    /// Sink synchronization was poisoned.
+    #[error("security audit destination synchronization failed")]
+    Synchronization,
+    /// The configured durable retention ceiling was reached.
+    #[error("security audit destination reached its retention limit")]
+    CapacityExceeded,
+    /// A prior uncertain write requires the destination to be reopened.
+    #[error("security audit destination requires recovery")]
+    RecoveryRequired,
+}
+
+/// A thread-safe audit sink retaining only the newest bounded set of events.
+#[derive(Debug)]
+pub struct InMemoryAuditSink {
+    capacity: NonZeroUsize,
+    events: Mutex<VecDeque<AuditEvent>>,
+}
+
+impl InMemoryAuditSink {
+    /// Constructs an in-memory sink with a fixed retention limit.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when capacity is zero or exceeds one million events.
+    pub fn new(capacity: usize) -> Result<Self, ValidationError> {
+        let capacity = NonZeroUsize::new(capacity).ok_or_else(|| {
+            ValidationError::new(InvalidField::RetentionLimit, InvalidReason::OutOfRange)
+        })?;
+        if capacity.get() > MAX_RETENTION {
+            return Err(ValidationError::new(
+                InvalidField::RetentionLimit,
+                InvalidReason::OutOfRange,
+            ));
+        }
+        Ok(Self {
+            capacity,
+            events: Mutex::new(VecDeque::new()),
+        })
+    }
+
+    /// Returns retained events from oldest to newest.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if sink synchronization was poisoned.
+    pub fn snapshot(&self) -> Result<Vec<AuditEvent>, AuditSinkError> {
+        self.events
+            .lock()
+            .map(|events| events.iter().cloned().collect())
+            .map_err(|_| AuditSinkError::Synchronization)
+    }
+
+    /// Returns the configured retention limit.
+    #[must_use]
+    pub const fn capacity(&self) -> usize {
+        self.capacity.get()
+    }
+}
+
+impl AuditSink for InMemoryAuditSink {
+    fn record(&self, event: AuditEvent) -> Result<(), AuditSinkError> {
+        let mut events = self
+            .events
+            .lock()
+            .map_err(|_| AuditSinkError::Synchronization)?;
+        if events.len() == self.capacity.get() {
+            let _discarded = events.pop_front();
+        }
+        events.push_back(event);
+        drop(events);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_sink_discards_oldest_events() {
+        let sink = InMemoryAuditSink::new(2).expect("valid capacity");
+        sink.record(event(1)).expect("first event accepted");
+        sink.record(event(2)).expect("second event accepted");
+        sink.record(event(3)).expect("third event accepted");
+
+        let retained = sink.snapshot().expect("snapshot available");
+        assert_eq!(retained, vec![event(2), event(3)]);
+        assert_eq!(sink.capacity(), 2);
+    }
+
+    #[test]
+    fn sink_trait_is_object_safe() {
+        fn use_sink(sink: &dyn AuditSink) {
+            sink.record(event(1)).expect("event accepted");
+        }
+
+        let sink = InMemoryAuditSink::new(1).expect("valid capacity");
+        use_sink(&sink);
+    }
+    #[test]
+    fn stage_memory_sink_rejects_invalid_retention_and_reconciliation() {
+        for capacity in [0, MAX_RETENTION + 1] {
+            let error = InMemoryAuditSink::new(capacity).expect_err("invalid retention");
+            assert_eq!(error.field(), InvalidField::RetentionLimit);
+            assert_eq!(error.reason(), InvalidReason::OutOfRange);
+        }
+        let sink = InMemoryAuditSink::new(1).expect("valid retention");
+        let record = ReconciliationRecord::new(
+            EventTimestamp::from_unix_millis(3),
+            ReconciliationBoundary::ResponseDeliveryFailed,
+            Action::Write,
+            Outcome::Succeeded,
+            RequestId::from_sha256([1; 32]),
+            None,
+            None,
+        );
+        assert_eq!(record.timestamp().as_unix_millis(), 3);
+        assert_eq!(
+            record.boundary(),
+            ReconciliationBoundary::ResponseDeliveryFailed
+        );
+        assert_eq!(record.action(), Action::Write);
+        assert_eq!(record.outcome(), Outcome::Succeeded);
+        assert_eq!(record.request_id(), &RequestId::from_sha256([1; 32]));
+        assert_eq!(record.operation_id(), None);
+        assert_eq!(record.artifact_id(), None);
+        let json = serde_json::to_string(&record).expect("encodes");
+        assert_eq!(
+            serde_json::from_str::<ReconciliationRecord>(&json).expect("decodes"),
+            record
+        );
+        let unknown = json.replacen('{', r#"{"unexpected":1,"#, 1);
+        assert!(serde_json::from_str::<ReconciliationRecord>(&unknown).is_err());
+        assert_eq!(
+            sink.record_reconciliation(record),
+            Err(AuditSinkError::Unavailable)
+        );
+        assert!(sink.snapshot().expect("snapshot").is_empty());
+    }
+
+    #[test]
+    fn stage_memory_sink_serializes_concurrent_delivery_and_isolates_snapshots() {
+        let sink = InMemoryAuditSink::new(8).expect("valid retention");
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for sequence in 0..8 {
+                let sink = &sink;
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    sink.record(event(sequence)).expect("accept event");
+                });
+            }
+        });
+        let mut snapshot = sink.snapshot().expect("snapshot");
+        snapshot.sort_by_key(AuditEvent::timestamp);
+        assert_eq!(snapshot, (0..8).map(event).collect::<Vec<_>>());
+        snapshot.clear();
+        assert_eq!(sink.snapshot().expect("independent snapshot").len(), 8);
+    }
 
     fn event(sequence: u64) -> AuditEvent {
         AuditEvent::new(
