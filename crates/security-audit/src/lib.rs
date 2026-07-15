@@ -4,6 +4,13 @@
 //! and testable. Free-form query text, credentials, and secrets have no place in
 //! the schema; identifiers accept only a deliberately narrow character set.
 
+mod archive;
+
+pub use archive::{
+    AUDIT_ARCHIVE_MANIFEST_VERSION, ArchiveCorrelation, AuditArchiveError, AuditArchiveInfo,
+    AuditArchiveRequest, create_audit_archive, verify_audit_archive,
+};
+
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::{
