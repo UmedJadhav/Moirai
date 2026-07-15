@@ -41,6 +41,9 @@ pub const MAX_AUDIT_EVENT_BYTES: usize = 4 * 1_024;
 pub const MAX_AUDIT_LEDGER_BYTES: u64 = 1024 * 1024 * 1024;
 /// Maximum size of the durable uncertain-outcome reconciliation journal.
 pub const MAX_RECONCILIATION_JOURNAL_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum records returned by one reconciliation journal read.
+pub const MAX_RECONCILIATION_READ_RECORDS: usize = 1_024;
+
 /// A field rejected while constructing a bounded audit value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -1032,6 +1035,55 @@ pub enum AuditLedgerError {
     Io(#[source] io::Error),
 }
 
+/// One verified reconciliation record with its journal sequence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconciliationEntry {
+    sequence: u64,
+    record: ReconciliationRecord,
+}
+
+impl ReconciliationEntry {
+    /// Returns the one-based journal sequence.
+    #[must_use]
+    pub const fn sequence(&self) -> u64 {
+        self.sequence
+    }
+
+    /// Returns the verified reconciliation record.
+    #[must_use]
+    pub const fn record(&self) -> &ReconciliationRecord {
+        &self.record
+    }
+}
+
+/// Strictly verified bounded page from a closed reconciliation journal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconciliationPage {
+    recovery: AuditLedgerRecovery,
+    records: Vec<ReconciliationEntry>,
+    has_more: bool,
+}
+
+impl ReconciliationPage {
+    /// Returns verified journal progress.
+    #[must_use]
+    pub const fn recovery(&self) -> AuditLedgerRecovery {
+        self.recovery
+    }
+
+    /// Returns matching records in journal order.
+    #[must_use]
+    pub fn records(&self) -> &[ReconciliationEntry] {
+        &self.records
+    }
+
+    /// Reports whether another matching page follows this one.
+    #[must_use]
+    pub const fn has_more(&self) -> bool {
+        self.has_more
+    }
+}
+
 impl From<io::Error> for AuditLedgerError {
     fn from(source: io::Error) -> Self {
         Self::Io(source)
@@ -1243,6 +1295,82 @@ pub fn reconciliation_journal_path(audit_path: impl AsRef<Path>) -> PathBuf {
     let mut path = audit_path.as_os_str().to_os_string();
     path.push(".reconciliation");
     PathBuf::from(path)
+}
+
+/// Verifies and reads one bounded page from a closed reconciliation journal.
+///
+/// `after_sequence` is exclusive. When `request_id` is present, only records
+/// with that hashed correlation are returned. The complete journal is still
+/// verified before any page is returned.
+///
+/// # Errors
+///
+/// Returns an error for an invalid page size, unsafe or live journal,
+/// oversized input, incomplete or corrupt frames, unsupported versions, or
+/// filesystem failure.
+pub fn read_reconciliation_records(
+    audit_path: impl AsRef<Path>,
+    request_id: Option<RequestId>,
+    after_sequence: u64,
+    maximum_records: usize,
+) -> Result<ReconciliationPage, AuditLedgerError> {
+    if maximum_records == 0 || maximum_records > MAX_RECONCILIATION_READ_RECORDS {
+        return Err(AuditLedgerError::InvalidReadLimit);
+    }
+    let path = reconciliation_journal_path(audit_path);
+    let descriptor = open(
+        &path,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )
+    .map_err(|error| AuditLedgerError::Io(io::Error::from(error)))?;
+    let mut file = File::from(descriptor);
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(AuditLedgerError::Io(io::Error::other(
+            "audit reconciliation journal is not a regular file",
+        )));
+    }
+    #[cfg(unix)]
+    if metadata.permissions().mode() & 0o777 != 0o600 {
+        return Err(AuditLedgerError::UnsafePermissions);
+    }
+    if metadata.len() > MAX_RECONCILIATION_JOURNAL_BYTES {
+        return Err(AuditLedgerError::TooLarge);
+    }
+    if flock(&file, FlockOperation::NonBlockingLockExclusive).is_err() {
+        return Err(AuditLedgerError::AlreadyOpen);
+    }
+    let mut records = Vec::with_capacity(maximum_records.min(64));
+    let (recovery, _, _) = scan_ledger_with(
+        &mut file,
+        RECONCILIATION_MAGIC,
+        |sequence, encoded, offset| {
+            let record: ReconciliationRecord = serde_json::from_slice(encoded)
+                .map_err(|_| AuditLedgerError::Corrupt { offset })?;
+            if sequence > after_sequence
+                && request_id
+                    .as_ref()
+                    .is_none_or(|expected| expected == record.request_id())
+                && records.len() <= maximum_records
+            {
+                records.push(ReconciliationEntry { sequence, record });
+            }
+            Ok(())
+        },
+    )?;
+    if recovery.truncated_tail {
+        return Err(AuditLedgerError::Corrupt {
+            offset: recovery.valid_bytes,
+        });
+    }
+    let has_more = records.len() > maximum_records;
+    records.truncate(maximum_records);
+    Ok(ReconciliationPage {
+        recovery,
+        records,
+        has_more,
+    })
 }
 
 fn open_journal_state(
@@ -1703,6 +1831,105 @@ mod tests {
         assert!(!recovery.truncated_tail());
         reopened.record(event(3)).expect("continue sequence");
         assert_eq!(reopened.progress().expect("read progress").entries(), 3);
+    }
+
+    #[test]
+    fn reconciliation_journal_restarts_and_supports_strict_bounded_lookup() {
+        let directory = tempdir().expect("temporary directory");
+        let path = directory.path().join("audit.ledger");
+        let (sink, _) = DurableAuditSink::open(&path, 1024 * 1024).expect("open ledger");
+        sink.record_reconciliation(reconciliation(
+            1,
+            ReconciliationBoundary::TerminalAuditDeliveryFailed,
+        ))
+        .expect("first reconciliation");
+        sink.record_reconciliation(reconciliation(
+            2,
+            ReconciliationBoundary::ResponseDeliveryFailed,
+        ))
+        .expect("second reconciliation");
+        assert_eq!(
+            sink.reconciliation_progress()
+                .expect("journal progress")
+                .entries(),
+            2
+        );
+        assert!(matches!(
+            read_reconciliation_records(&path, None, 0, 10),
+            Err(AuditLedgerError::AlreadyOpen)
+        ));
+        drop(sink);
+
+        let first = read_reconciliation_records(&path, None, 0, 1).expect("first page");
+        assert_eq!(first.records().len(), 1);
+        assert_eq!(first.records()[0].sequence(), 1);
+        assert!(first.has_more());
+        let second = read_reconciliation_records(&path, None, 1, 1).expect("second page");
+        assert_eq!(second.records().len(), 1);
+        assert_eq!(second.records()[0].sequence(), 2);
+        assert!(!second.has_more());
+
+        let correlation = RequestId::from_sha256([2; SHA256_BYTES]);
+        let filtered =
+            read_reconciliation_records(&path, Some(correlation), 0, 10).expect("filtered page");
+        assert_eq!(filtered.records().len(), 1);
+        assert_eq!(filtered.records()[0].record().request_id(), &correlation);
+        assert_eq!(
+            filtered.records()[0].record().timestamp(),
+            EventTimestamp::from_unix_millis(1_700_000_100_002)
+        );
+
+        let (reopened, _) =
+            DurableAuditSink::open(&path, 1024 * 1024).expect("restart with journal");
+        assert_eq!(
+            reopened
+                .reconciliation_progress()
+                .expect("reopened progress")
+                .entries(),
+            2
+        );
+    }
+
+    #[test]
+    fn reconciliation_journal_recovers_only_a_torn_tail() {
+        let directory = tempdir().expect("temporary directory");
+        let path = directory.path().join("audit.ledger");
+        let (sink, _) = DurableAuditSink::open(&path, 1024 * 1024).expect("open ledger");
+        sink.record_reconciliation(reconciliation(
+            1,
+            ReconciliationBoundary::ResponseDeliveryFailed,
+        ))
+        .expect("reconciliation");
+        drop(sink);
+        let journal = reconciliation_journal_path(&path);
+        OpenOptions::new()
+            .append(true)
+            .open(&journal)
+            .expect("open journal")
+            .write_all(b"MRR")
+            .expect("append torn header");
+        assert!(matches!(
+            read_reconciliation_records(&path, None, 0, 10),
+            Err(AuditLedgerError::Corrupt { .. })
+        ));
+
+        let (reopened, _) =
+            DurableAuditSink::open(&path, 1024 * 1024).expect("recover torn journal tail");
+        assert_eq!(
+            reopened
+                .reconciliation_progress()
+                .expect("progress")
+                .entries(),
+            1
+        );
+        drop(reopened);
+        assert_eq!(
+            read_reconciliation_records(&path, None, 0, 10)
+                .expect("strict read after recovery")
+                .records()
+                .len(),
+            1
+        );
     }
 
     #[test]
