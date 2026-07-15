@@ -4,9 +4,11 @@
 //! and testable. Free-form query text, credentials, and secrets have no place in
 //! the schema; identifiers accept only a deliberately narrow character set.
 
-use std::{collections::VecDeque, fmt, num::NonZeroUsize, str::FromStr, sync::Mutex};
+use std::{collections::VecDeque, fmt, io, num::NonZeroUsize, str::FromStr, sync::Mutex};
 
 use serde::{Deserialize, Serialize, Serializer};
+#[cfg(test)]
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 const SHA256_BYTES: usize = 32;
@@ -15,6 +17,58 @@ const CORRELATION_ID_BYTES: usize = 16;
 const CORRELATION_ID_HEX_BYTES: usize = CORRELATION_ID_BYTES * 2;
 const MAX_TARGET_ID_BYTES: usize = 64;
 const MAX_RETENTION: usize = 1_000_000;
+
+/// Failure while opening or validating a durable audit ledger.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum AuditLedgerError {
+    /// The configured byte ceiling is zero or above the supported maximum.
+    #[error("audit ledger byte limit is outside the supported range")]
+    InvalidLimit,
+    /// Another process or sink instance already owns the ledger.
+    #[error("audit ledger is already open")]
+    AlreadyOpen,
+    /// The existing ledger exceeds its configured byte ceiling.
+    #[error("audit ledger exceeds its configured byte limit")]
+    TooLarge,
+    /// A reconciliation read requested an invalid page size.
+    #[error("audit reconciliation read limit is outside the supported range")]
+    InvalidReadLimit,
+    /// More matching records exist after a full requested page.
+    #[error("audit reconciliation read requires another page")]
+    MoreRecords,
+    /// An existing ledger is readable or writable by another account.
+    #[error("audit ledger permissions are not owner-only")]
+    UnsafePermissions,
+    /// A complete frame is structurally invalid or breaks sequence continuity.
+    #[error("audit ledger is corrupt at byte {offset}")]
+    Corrupt {
+        /// Byte offset of the first invalid frame.
+        offset: u64,
+    },
+    /// A complete frame declares an unsupported format version.
+    #[error("unsupported audit ledger version {found}; supported version is {supported}")]
+    UnsupportedVersion {
+        /// Version found in the ledger.
+        found: u16,
+        /// Version understood by this build.
+        supported: u16,
+    },
+    /// Filesystem access failed.
+    #[error("audit ledger filesystem operation failed")]
+    Io(#[source] io::Error),
+}
+
+#[cfg(test)]
+const LEDGER_MAGIC: [u8; 4] = *b"MRAU";
+#[cfg(test)]
+const LEDGER_VERSION: u16 = 1;
+#[cfg(test)]
+const LEDGER_HEADER_BYTES: usize = 4 + 2 + 4;
+#[cfg(test)]
+const LEDGER_SEQUENCE_BYTES: usize = 8;
+#[cfg(test)]
+const LEDGER_HASH_BYTES: usize = 32;
 
 /// A field rejected while constructing a bounded audit value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -933,7 +987,86 @@ impl AuditSink for InMemoryAuditSink {
 }
 
 #[cfg(test)]
+fn encode_ledger_frame(
+    magic: [u8; 4],
+    sequence: u64,
+    previous_hash: &[u8; LEDGER_HASH_BYTES],
+    event: &[u8],
+) -> Result<Vec<u8>, AuditLedgerError> {
+    let body_length = LEDGER_SEQUENCE_BYTES
+        .checked_add(LEDGER_HASH_BYTES)
+        .and_then(|length| length.checked_add(event.len()))
+        .and_then(|length| length.checked_add(LEDGER_HASH_BYTES))
+        .ok_or(AuditLedgerError::TooLarge)?;
+    let body_length = u32::try_from(body_length).map_err(|_| AuditLedgerError::TooLarge)?;
+    let mut frame = Vec::with_capacity(
+        LEDGER_HEADER_BYTES
+            .checked_add(usize::try_from(body_length).map_err(|_| AuditLedgerError::TooLarge)?)
+            .ok_or(AuditLedgerError::TooLarge)?,
+    );
+    frame.extend_from_slice(&magic);
+    frame.extend_from_slice(&LEDGER_VERSION.to_le_bytes());
+    frame.extend_from_slice(&body_length.to_le_bytes());
+    frame.extend_from_slice(&sequence.to_le_bytes());
+    frame.extend_from_slice(previous_hash);
+    frame.extend_from_slice(event);
+    let digest = Sha256::digest(&frame);
+    frame.extend_from_slice(&digest);
+    Ok(frame)
+}
+
+#[cfg(test)]
+fn frame_hash(frame: &[u8]) -> Option<[u8; LEDGER_HASH_BYTES]> {
+    let start = frame.len().checked_sub(LEDGER_HASH_BYTES)?;
+    frame.get(start..)?.try_into().ok()
+}
+
+#[cfg(test)]
 mod tests {
+    #[test]
+    fn stage_ledger_frame_matches_independent_wire_oracle() {
+        let frame =
+            encode_ledger_frame(LEDGER_MAGIC, 7, &[0x11; 32], b"{}\n").expect("frame encodes");
+        assert_eq!(frame.len(), 85);
+        assert_eq!(&frame[..10], &[b'M', b'R', b'A', b'U', 1, 0, 75, 0, 0, 0]);
+        assert_eq!(&frame[10..18], &[7, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&frame[18..50], &[0x11; 32]);
+        assert_eq!(&frame[50..53], b"{}\n");
+        // Python hashlib over an independently packed header/body gives this.
+        let expected: CertificateFingerprint =
+            "f0560acf7358be30e94f76b003f2358178f3baee1001d7b3fbcde82453956b7e"
+                .parse()
+                .expect("canonical digest");
+        assert_eq!(&frame[53..], expected.as_sha256());
+        assert_eq!(frame_hash(&frame), Some(*expected.as_sha256()));
+    }
+
+    #[test]
+    fn stage_ledger_digest_binds_header_sequence_chain_and_payload() {
+        let baseline =
+            encode_ledger_frame(LEDGER_MAGIC, 1, &[0; 32], b"{}\n").expect("frame encodes");
+        for (magic, sequence, previous, payload) in [
+            (*b"MRRC", 1, [0; 32], b"{}\n".as_slice()),
+            (LEDGER_MAGIC, 2, [0; 32], b"{}\n".as_slice()),
+            (LEDGER_MAGIC, 1, [1; 32], b"{}\n".as_slice()),
+            (LEDGER_MAGIC, 1, [0; 32], b"[]\n".as_slice()),
+        ] {
+            let changed =
+                encode_ledger_frame(magic, sequence, &previous, payload).expect("frame encodes");
+            assert_ne!(frame_hash(&baseline), frame_hash(&changed));
+        }
+        let second = encode_ledger_frame(
+            LEDGER_MAGIC,
+            2,
+            &frame_hash(&baseline).expect("first digest"),
+            b"[]\n",
+        )
+        .expect("second frame encodes");
+        assert_eq!(&second[18..50], &baseline[baseline.len() - 32..]);
+        assert_eq!(frame_hash(&[]), None);
+        assert_eq!(frame_hash(&[0; 31]), None);
+    }
+
     use super::*;
 
     #[test]
