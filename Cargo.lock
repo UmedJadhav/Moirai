@@ -433,7 +433,9 @@ dependencies = [
 name = "moirai-spatial-index"
 version = "0.1.0"
 dependencies = [
+ "criterion",
  "moirai-core-types",
+ "moirai-tensor-store",
  "moirai-unified-engine",
  "thiserror",
 ]

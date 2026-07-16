@@ -9,8 +9,16 @@ description = "Spatial types and derived indexes for unified Moirai entities"
 
 [dependencies]
 moirai-core-types.workspace = true
+moirai-tensor-store.workspace = true
 moirai-unified-engine.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "spatial"
+harness = false
 
 [lints]
 workspace = true

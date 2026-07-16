@@ -1,8 +1,14 @@
 //! Deterministic spatial indexing over authoritative unified entities.
 
-use moirai_core_types::FiniteF64;
-use moirai_unified_engine::{EntityKey, UnifiedError};
+use std::cmp::Ordering;
+
+use moirai_core_types::{FiniteF64, ScalarValue};
+use moirai_tensor_store::KeyValueStore;
+use moirai_unified_engine::{Entity, EntityKey, UnifiedEngine, UnifiedError};
 use thiserror::Error;
+
+/// Maximum number of points in one spatial index.
+pub const MAX_SPATIAL_POINTS: usize = 250_000;
 
 /// A finite point in a two-dimensional Cartesian coordinate system.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -34,6 +40,10 @@ impl Point2 {
     #[must_use]
     pub const fn y(self) -> f64 {
         self.y.get()
+    }
+
+    fn distance(self, other: Self) -> f64 {
+        (self.x() - other.x()).hypot(self.y() - other.y())
     }
 }
 
@@ -100,6 +110,383 @@ pub enum SpatialGeometry {
     Bounds(BoundingBox),
 }
 
+/// One deterministic spatial result.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpatialMatch {
+    key: EntityKey,
+    point: Point2,
+    distance: f64,
+}
+
+impl SpatialMatch {
+    /// Returns the entity identifier.
+    #[must_use]
+    pub const fn key(&self) -> &EntityKey {
+        &self.key
+    }
+
+    /// Returns the indexed point.
+    #[must_use]
+    pub const fn point(&self) -> Point2 {
+        self.point
+    }
+
+    /// Returns Euclidean distance from the query point.
+    #[must_use]
+    pub const fn distance(&self) -> f64 {
+        self.distance
+    }
+}
+
+#[derive(Debug, Clone)]
+struct IndexedPoint {
+    key: EntityKey,
+    point: Point2,
+}
+
+#[derive(Debug, Clone)]
+struct IndexedBounds {
+    key: EntityKey,
+    bounds: BoundingBox,
+}
+
+/// A rebuildable x-ordered index sourced from unified entity properties.
+#[derive(Debug, Clone)]
+pub struct SpatialIndex {
+    x_field: String,
+    y_field: String,
+    bounds_fields: Option<[String; 4]>,
+    generation: u64,
+    points: Vec<IndexedPoint>,
+    bounds: Vec<IndexedBounds>,
+}
+
+impl SpatialIndex {
+    /// Creates an empty index for the two named numeric properties.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a field name is empty or both names are equal.
+    pub fn new(
+        x_field: impl Into<String>,
+        y_field: impl Into<String>,
+    ) -> Result<Self, SpatialError> {
+        let x_field = x_field.into();
+        let y_field = y_field.into();
+        if x_field.is_empty() || y_field.is_empty() || x_field == y_field {
+            return Err(SpatialError::InvalidFieldConfiguration);
+        }
+        Ok(Self {
+            x_field,
+            y_field,
+            bounds_fields: None,
+            generation: 0,
+            points: Vec::new(),
+            bounds: Vec::new(),
+        })
+    }
+
+    /// Rebuilds the complete derived index from authoritative entities.
+    ///
+    /// Entities missing both configured properties are ignored. Supplying only
+    /// one coordinate, or a non-numeric coordinate, is rejected.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed coordinates, exhausted point capacity,
+    /// or source engine failures. A failure preserves the previously published
+    /// index generation and points.
+    pub fn rebuild<S: KeyValueStore>(
+        &mut self,
+        engine: &UnifiedEngine<S>,
+        generation: u64,
+    ) -> Result<(), SpatialError> {
+        self.rebuild_with_cancellation(engine, generation, || false)
+    }
+
+    /// Rebuilds the complete derived index while observing cancellation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpatialError::ExecutionInterrupted`] on cancellation, or the
+    /// same errors as [`Self::rebuild`]. A failure preserves the published
+    /// generation and geometries.
+    pub fn rebuild_with_cancellation<S: KeyValueStore>(
+        &mut self,
+        engine: &UnifiedEngine<S>,
+        generation: u64,
+        mut should_cancel: impl FnMut() -> bool,
+    ) -> Result<(), SpatialError> {
+        let entities = engine
+            .entities_with_cancellation(&mut should_cancel)
+            .map_err(map_unified_rebuild_error)?;
+        let (points, bounds) = self.stage_entities(&entities, &mut should_cancel)?;
+        let verification = engine
+            .entities_with_cancellation(&mut should_cancel)
+            .map_err(map_unified_rebuild_error)?;
+        if entities != verification {
+            return Err(SpatialError::SourceChangedDuringRebuild);
+        }
+        self.publish(points, bounds, generation);
+        Ok(())
+    }
+
+    /// Rebuilds from one caller-owned authoritative entity snapshot.
+    ///
+    /// This entry point is intended for query paths that must materialize
+    /// entities and derived geometry from exactly the same source view.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpatialError::ExecutionInterrupted`] on cancellation, or a
+    /// typed geometry or capacity error. A failure preserves the previously
+    /// published generation and geometries.
+    pub fn rebuild_from_entities_with_cancellation(
+        &mut self,
+        entities: &[Entity],
+        generation: u64,
+        mut should_cancel: impl FnMut() -> bool,
+    ) -> Result<(), SpatialError> {
+        let (points, bounds) = self.stage_entities(entities, &mut should_cancel)?;
+        self.publish(points, bounds, generation);
+        Ok(())
+    }
+
+    fn stage_entities(
+        &self,
+        entities: &[Entity],
+        should_cancel: &mut impl FnMut() -> bool,
+    ) -> Result<(Vec<IndexedPoint>, Vec<IndexedBounds>), SpatialError> {
+        let mut points = Vec::new();
+        let mut bounds = Vec::new();
+        for entity in entities {
+            if should_cancel() {
+                return Err(SpatialError::ExecutionInterrupted);
+            }
+            if let Some(geometry) = self.geometry_from_entity(entity)? {
+                ensure_spatial_capacity(points.len().saturating_add(bounds.len()))?;
+                match geometry {
+                    SpatialGeometry::Point(point) => points.push(IndexedPoint {
+                        key: entity.key().clone(),
+                        point,
+                    }),
+                    SpatialGeometry::Bounds(entity_bounds) => bounds.push(IndexedBounds {
+                        key: entity.key().clone(),
+                        bounds: entity_bounds,
+                    }),
+                }
+            }
+        }
+        points.sort_by(compare_indexed_points);
+        bounds.sort_by(compare_indexed_bounds);
+        Ok((points, bounds))
+    }
+
+    fn publish(&mut self, points: Vec<IndexedPoint>, bounds: Vec<IndexedBounds>, generation: u64) {
+        self.points = points;
+        self.bounds = bounds;
+        self.generation = generation;
+    }
+
+    /// Returns the source generation represented by this index.
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Returns the number of indexed entities.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.points.len().saturating_add(self.bounds.len())
+    }
+
+    /// Reports whether the index contains no points.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.points.is_empty() && self.bounds.is_empty()
+    }
+
+    /// Finds points in an inclusive rectangle in canonical key order.
+    #[must_use]
+    pub fn within(&self, bounds: BoundingBox) -> Vec<(EntityKey, Point2)> {
+        let start = self
+            .points
+            .partition_point(|entry| entry.point.x() < bounds.minimum.x());
+        let end = self
+            .points
+            .partition_point(|entry| entry.point.x() <= bounds.maximum.x());
+        let mut matches = self.points[start..end]
+            .iter()
+            .filter(|entry| bounds.contains(entry.point))
+            .map(|entry| (entry.key.clone(), entry.point))
+            .collect::<Vec<_>>();
+        matches.sort_by(|left, right| left.0.cmp(&right.0));
+        matches
+    }
+
+    /// Finds points at most `radius` units from `center`.
+    ///
+    /// Results are ordered by distance and then canonical key.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the radius is negative or non-finite.
+    pub fn within_radius(
+        &self,
+        center: Point2,
+        radius: f64,
+    ) -> Result<Vec<SpatialMatch>, SpatialError> {
+        if !radius.is_finite() || radius < 0.0 {
+            return Err(SpatialError::InvalidRadius);
+        }
+        let bounds = BoundingBox::new(
+            saturated_lower(center.x(), radius),
+            saturated_lower(center.y(), radius),
+            saturated_upper(center.x(), radius),
+            saturated_upper(center.y(), radius),
+        )?;
+        let mut matches = self
+            .within(bounds)
+            .into_iter()
+            .filter_map(|(key, point)| {
+                let distance = point.distance(center);
+                (distance <= radius).then_some(SpatialMatch {
+                    key,
+                    point,
+                    distance,
+                })
+            })
+            .collect::<Vec<_>>();
+        matches.sort_by(compare_matches);
+        Ok(matches)
+    }
+
+    /// Returns at most `limit` nearest points with deterministic ties.
+    #[must_use]
+    pub fn nearest(&self, center: Point2, limit: usize) -> Vec<SpatialMatch> {
+        let mut matches = self
+            .points
+            .iter()
+            .map(|entry| SpatialMatch {
+                key: entry.key.clone(),
+                point: entry.point,
+                distance: entry.point.distance(center),
+            })
+            .collect::<Vec<_>>();
+        matches.sort_by(compare_matches);
+        matches.truncate(limit);
+        matches
+    }
+
+    fn geometry_from_entity(
+        &self,
+        entity: &Entity,
+    ) -> Result<Option<SpatialGeometry>, SpatialError> {
+        let x = entity.properties().get(&self.x_field);
+        let y = entity.properties().get(&self.y_field);
+        let point = match (x, y) {
+            (None, None) => Ok(None),
+            (Some(x), Some(y)) => Ok(Some(Point2::new(number(x)?, number(y)?)?)),
+            _ => Err(SpatialError::IncompleteCoordinates(entity.key().clone())),
+        }?;
+        let Some(fields) = &self.bounds_fields else {
+            return Ok(point.map(SpatialGeometry::Point));
+        };
+        let values = [
+            entity.properties().get(&fields[0]),
+            entity.properties().get(&fields[1]),
+            entity.properties().get(&fields[2]),
+            entity.properties().get(&fields[3]),
+        ];
+        let present = values.iter().filter(|value| value.is_some()).count();
+        let bounds = match present {
+            0 => None,
+            4 => Some(BoundingBox::new(
+                number(values[0].expect("all bounding fields are present"))?,
+                number(values[1].expect("all bounding fields are present"))?,
+                number(values[2].expect("all bounding fields are present"))?,
+                number(values[3].expect("all bounding fields are present"))?,
+            )?),
+            _ => return Err(SpatialError::IncompleteBounds(entity.key().clone())),
+        };
+        match (point, bounds) {
+            (None, None) => Ok(None),
+            (Some(point), None) => Ok(Some(SpatialGeometry::Point(point))),
+            (None, Some(bounds)) => Ok(Some(SpatialGeometry::Bounds(bounds))),
+            (Some(_), Some(_)) => Err(SpatialError::AmbiguousGeometry(entity.key().clone())),
+        }
+    }
+}
+
+fn ensure_spatial_capacity(current: usize) -> Result<(), SpatialError> {
+    if current >= MAX_SPATIAL_POINTS {
+        Err(SpatialError::PointLimitExceeded {
+            maximum: MAX_SPATIAL_POINTS,
+        })
+    } else {
+        Ok(())
+    }
+}
+
+fn saturated_lower(coordinate: f64, radius: f64) -> f64 {
+    let value = coordinate - radius;
+    if value.is_finite() { value } else { -f64::MAX }
+}
+
+fn saturated_upper(coordinate: f64, radius: f64) -> f64 {
+    let value = coordinate + radius;
+    if value.is_finite() { value } else { f64::MAX }
+}
+
+fn number(value: &ScalarValue) -> Result<f64, SpatialError> {
+    match value {
+        #[allow(clippy::cast_precision_loss)]
+        ScalarValue::Int(value) => Ok(*value as f64),
+        ScalarValue::Float(value) => Ok(value.get()),
+        _ => Err(SpatialError::NonNumericCoordinate),
+    }
+}
+
+fn compare_indexed_points(left: &IndexedPoint, right: &IndexedPoint) -> Ordering {
+    left.point
+        .x()
+        .total_cmp(&right.point.x())
+        .then_with(|| left.point.y().total_cmp(&right.point.y()))
+        .then_with(|| left.key.cmp(&right.key))
+}
+
+fn compare_indexed_bounds(left: &IndexedBounds, right: &IndexedBounds) -> Ordering {
+    left.bounds
+        .minimum()
+        .x()
+        .total_cmp(&right.bounds.minimum().x())
+        .then_with(|| {
+            left.bounds
+                .minimum()
+                .y()
+                .total_cmp(&right.bounds.minimum().y())
+        })
+        .then_with(|| {
+            left.bounds
+                .maximum()
+                .x()
+                .total_cmp(&right.bounds.maximum().x())
+        })
+        .then_with(|| {
+            left.bounds
+                .maximum()
+                .y()
+                .total_cmp(&right.bounds.maximum().y())
+        })
+        .then_with(|| left.key.cmp(&right.key))
+}
+
+fn compare_matches(left: &SpatialMatch, right: &SpatialMatch) -> Ordering {
+    left.distance
+        .total_cmp(&right.distance)
+        .then_with(|| left.key.cmp(&right.key))
+}
+
 /// Errors raised by spatial validation, rebuild, and queries.
 #[derive(Debug, Error)]
 pub enum SpatialError {
@@ -142,6 +529,14 @@ pub enum SpatialError {
     /// The authoritative entity engine failed.
     #[error(transparent)]
     Unified(#[from] UnifiedError),
+}
+
+fn map_unified_rebuild_error(error: UnifiedError) -> SpatialError {
+    if matches!(error, UnifiedError::ExecutionInterrupted) {
+        SpatialError::ExecutionInterrupted
+    } else {
+        SpatialError::Unified(error)
+    }
 }
 
 #[cfg(test)]
