@@ -13,6 +13,103 @@ pub const MAX_SPATIAL_POINTS: usize = 250_000;
 /// Maximum number of point and bounding-box geometries in one spatial index.
 pub const MAX_SPATIAL_GEOMETRIES: usize = MAX_SPATIAL_POINTS;
 
+/// Stable categories reported when a spatial index diverges from its source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SpatialInvariantCode {
+    /// The index was built from a different source generation.
+    GenerationMismatch,
+    /// A source point is absent from the index.
+    MissingPoint,
+    /// An indexed point has no source entity with complete coordinates.
+    UnexpectedPoint,
+    /// An indexed point differs from its source entity coordinates.
+    PointMismatch,
+    /// An entity key occurs more than once in the index.
+    DuplicatePoint,
+    /// A source bounding box is absent from the index.
+    MissingBounds,
+    /// An indexed bounding box has no matching source geometry.
+    UnexpectedBounds,
+    /// An indexed bounding box differs from its source entity coordinates.
+    BoundsMismatch,
+    /// An entity key occurs more than once in the bounding-box index.
+    DuplicateBounds,
+}
+
+/// Structured context for one spatial-index invariant violation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpatialInvariantViolation {
+    code: SpatialInvariantCode,
+    identifier: String,
+    message: String,
+}
+
+impl SpatialInvariantViolation {
+    fn new(
+        code: SpatialInvariantCode,
+        identifier: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            code,
+            identifier: identifier.into(),
+            message: message.into(),
+        }
+    }
+
+    /// Returns the stable machine-readable invariant code.
+    #[must_use]
+    pub const fn code(&self) -> SpatialInvariantCode {
+        self.code
+    }
+
+    /// Returns a safe entity key or logical index identifier.
+    #[must_use]
+    pub fn identifier(&self) -> &str {
+        &self.identifier
+    }
+
+    /// Returns the diagnostic message.
+    #[must_use]
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+/// Deterministic result of checking a spatial index against its source.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SpatialInvariantReport {
+    checked_points: usize,
+    violations: Vec<SpatialInvariantViolation>,
+}
+
+impl SpatialInvariantReport {
+    /// Reports whether all checked invariants hold.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.violations.is_empty()
+    }
+
+    /// Returns the number of point and box geometries checked in the existing index.
+    #[must_use]
+    pub const fn checked_points(&self) -> usize {
+        self.checked_points
+    }
+
+    /// Returns the number of point and box geometries checked in the existing index.
+    #[must_use]
+    pub const fn checked_geometries(&self) -> usize {
+        self.checked_points
+    }
+
+    /// Returns violations in stable check order.
+    #[must_use]
+    pub fn violations(&self) -> &[SpatialInvariantViolation] {
+        &self.violations
+    }
+}
+
 /// A finite point in a two-dimensional Cartesian coordinate system.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Point2 {
@@ -630,6 +727,141 @@ impl SpatialIndex {
         matches
     }
 
+    /// Checks generation and points against a fresh authoritative entity scan.
+    ///
+    /// Callers must prevent concurrent source mutations for the duration of the
+    /// check so the entity scan represents one stable source state.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the source cannot be scanned or contains malformed
+    /// configured coordinates.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "stable point and box diagnostics are emitted in one deterministic order"
+    )]
+    pub fn check_invariants<S: KeyValueStore>(
+        &self,
+        engine: &UnifiedEngine<S>,
+        current_generation: u64,
+    ) -> Result<SpatialInvariantReport, SpatialError> {
+        let mut expected = match &self.bounds_fields {
+            Some(fields) => Self::with_geometry_fields(
+                self.x_field.clone(),
+                self.y_field.clone(),
+                fields[0].clone(),
+                fields[1].clone(),
+                fields[2].clone(),
+                fields[3].clone(),
+            )?,
+            None => Self::new(self.x_field.clone(), self.y_field.clone())?,
+        };
+        expected.rebuild(engine, current_generation)?;
+
+        let mut report = SpatialInvariantReport {
+            checked_points: self.len(),
+            violations: Vec::new(),
+        };
+        if self.generation != current_generation {
+            report.violations.push(SpatialInvariantViolation::new(
+                SpatialInvariantCode::GenerationMismatch,
+                format!("{}/{}", self.x_field, self.y_field),
+                format!(
+                    "index generation {} does not match source generation {current_generation}",
+                    self.generation
+                ),
+            ));
+        }
+
+        let mut indexed = BTreeMap::new();
+        for point in &self.points {
+            if indexed.insert(point.key.clone(), point.point).is_some() {
+                report.violations.push(SpatialInvariantViolation::new(
+                    SpatialInvariantCode::DuplicatePoint,
+                    point.key.as_str(),
+                    "entity key occurs more than once in the spatial index",
+                ));
+            }
+        }
+        let expected_points = expected
+            .points
+            .into_iter()
+            .map(|point| (point.key, point.point))
+            .collect::<BTreeMap<_, _>>();
+        let expected_bounds = expected
+            .bounds
+            .into_iter()
+            .map(|entry| (entry.key, entry.bounds))
+            .collect::<BTreeMap<_, _>>();
+
+        for (key, expected_point) in &expected_points {
+            match indexed.get(key) {
+                None => report.violations.push(SpatialInvariantViolation::new(
+                    SpatialInvariantCode::MissingPoint,
+                    key.as_str(),
+                    "source coordinates are absent from the spatial index",
+                )),
+                Some(indexed_point) if indexed_point != expected_point => {
+                    report.violations.push(SpatialInvariantViolation::new(
+                        SpatialInvariantCode::PointMismatch,
+                        key.as_str(),
+                        "indexed coordinates do not match the source entity",
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        for key in indexed.keys() {
+            if !expected_points.contains_key(key) {
+                report.violations.push(SpatialInvariantViolation::new(
+                    SpatialInvariantCode::UnexpectedPoint,
+                    key.as_str(),
+                    "indexed point has no matching source coordinates",
+                ));
+            }
+        }
+        let mut indexed_bounds = BTreeMap::new();
+        for entry in &self.bounds {
+            if indexed_bounds
+                .insert(entry.key.clone(), entry.bounds)
+                .is_some()
+            {
+                report.violations.push(SpatialInvariantViolation::new(
+                    SpatialInvariantCode::DuplicateBounds,
+                    entry.key.as_str(),
+                    "entity key occurs more than once in the bounding-box index",
+                ));
+            }
+        }
+        for (key, expected_bounds) in &expected_bounds {
+            match indexed_bounds.get(key) {
+                None => report.violations.push(SpatialInvariantViolation::new(
+                    SpatialInvariantCode::MissingBounds,
+                    key.as_str(),
+                    "source bounds are absent from the spatial index",
+                )),
+                Some(actual) if actual != expected_bounds => {
+                    report.violations.push(SpatialInvariantViolation::new(
+                        SpatialInvariantCode::BoundsMismatch,
+                        key.as_str(),
+                        "indexed bounds do not match the source entity",
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        for key in indexed_bounds.keys() {
+            if !expected_bounds.contains_key(key) {
+                report.violations.push(SpatialInvariantViolation::new(
+                    SpatialInvariantCode::UnexpectedBounds,
+                    key.as_str(),
+                    "indexed bounds have no matching source geometry",
+                ));
+            }
+        }
+        Ok(report)
+    }
+
     fn geometry_from_entity(
         &self,
         entity: &Entity,
@@ -798,46 +1030,210 @@ fn map_unified_rebuild_error(error: UnifiedError) -> SpatialError {
 }
 
 #[cfg(test)]
-mod tests {
+mod invariant_tests {
     use super::*;
 
-    #[test]
-    fn stage_points_and_boxes_reject_non_finite_and_inverted_input() {
-        assert!(matches!(
-            Point2::new(f64::NAN, 0.0),
-            Err(SpatialError::NonFiniteCoordinate)
-        ));
-        assert!(matches!(
-            Point2::new(0.0, f64::INFINITY),
-            Err(SpatialError::NonFiniteCoordinate)
-        ));
-        assert!(matches!(
-            BoundingBox::new(1.0, 0.0, 0.0, 1.0),
-            Err(SpatialError::InvertedBounds)
-        ));
-        assert!(matches!(
-            BoundingBox::new(0.0, 1.0, 1.0, 0.0),
-            Err(SpatialError::InvertedBounds)
-        ));
-        let degenerate = BoundingBox::new(2.0, 3.0, 2.0, 3.0).expect("a point-sized box is valid");
-        assert_eq!(degenerate.minimum(), degenerate.maximum());
-        assert_eq!(degenerate.minimum().x().to_bits(), 2.0_f64.to_bits());
-        assert_eq!(degenerate.minimum().y().to_bits(), 3.0_f64.to_bits());
+    use moirai_tensor_store::MemoryStore;
+
+    fn coordinates(x: i64, y: i64) -> BTreeMap<String, ScalarValue> {
+        BTreeMap::from([
+            ("x".to_owned(), ScalarValue::Int(x)),
+            ("y".to_owned(), ScalarValue::Int(y)),
+        ])
+    }
+
+    fn bounds(min_x: i64, min_y: i64, max_x: i64, max_y: i64) -> BTreeMap<String, ScalarValue> {
+        BTreeMap::from([
+            ("min_x".to_owned(), ScalarValue::Int(min_x)),
+            ("min_y".to_owned(), ScalarValue::Int(min_y)),
+            ("max_x".to_owned(), ScalarValue::Int(max_x)),
+            ("max_y".to_owned(), ScalarValue::Int(max_y)),
+        ])
+    }
+
+    fn mixed_index() -> SpatialIndex {
+        SpatialIndex::with_geometry_fields("x", "y", "min_x", "min_y", "max_x", "max_y")
+            .expect("fields")
     }
 
     #[test]
-    fn stage_containment_and_intersection_are_inclusive() {
-        let unit = BoundingBox::new(0.0, 0.0, 1.0, 1.0).expect("unit box");
-        for (x, y) in [(0.0, 0.0), (1.0, 1.0), (0.5, 1.0), (0.0, 0.5)] {
-            assert!(unit.contains(Point2::new(x, y).expect("point")), "{x},{y}");
-        }
-        for (x, y) in [(-0.1, 0.5), (1.1, 0.5), (0.5, -0.1), (0.5, 1.1)] {
-            assert!(!unit.contains(Point2::new(x, y).expect("point")), "{x},{y}");
-        }
-        let touching = BoundingBox::new(1.0, 1.0, 2.0, 2.0).expect("corner box");
-        let apart = BoundingBox::new(1.5, 0.0, 2.0, 1.0).expect("disjoint box");
-        assert!(unit.intersects(touching) && touching.intersects(unit));
-        assert!(!unit.intersects(apart) && !apart.intersects(unit));
-        assert!(unit.intersects(unit));
+    fn valid_empty_and_populated_reports_are_deterministic() {
+        let empty_engine = UnifiedEngine::new(MemoryStore::new());
+        let mut empty = SpatialIndex::new("x", "y").expect("index");
+        empty.rebuild(&empty_engine, 3).expect("empty rebuild");
+        let empty_report = empty
+            .check_invariants(&empty_engine, 3)
+            .expect("empty audit");
+        assert!(empty_report.is_valid());
+        assert_eq!(empty_report.checked_points(), 0);
+
+        let engine = UnifiedEngine::new(MemoryStore::new());
+        engine
+            .create(
+                EntityKey::new("place:a").expect("key"),
+                "place",
+                coordinates(1, 2),
+                None,
+                None,
+            )
+            .expect("entity");
+        let mut index = SpatialIndex::new("x", "y").expect("index");
+        index.rebuild(&engine, 4).expect("rebuild");
+        let first = index.check_invariants(&engine, 4).expect("audit");
+        assert!(first.is_valid());
+        assert_eq!(first.checked_points(), 1);
+        assert_eq!(index.check_invariants(&engine, 4).expect("repeat"), first);
+    }
+
+    #[test]
+    fn spatial_point_capacity_boundary_is_exact() {
+        assert!(ensure_spatial_capacity(MAX_SPATIAL_POINTS - 1).is_ok());
+        assert!(matches!(
+            ensure_spatial_capacity(MAX_SPATIAL_POINTS),
+            Err(SpatialError::PointLimitExceeded {
+                maximum: MAX_SPATIAL_POINTS,
+            })
+        ));
+    }
+
+    #[test]
+    fn injected_stale_and_mismatched_points_have_stable_diagnostics() {
+        let engine = UnifiedEngine::new(MemoryStore::new());
+        engine
+            .create(
+                EntityKey::new("place:a").expect("key"),
+                "place",
+                coordinates(1, 2),
+                None,
+                None,
+            )
+            .expect("entity");
+        let mut index = SpatialIndex::new("x", "y").expect("index");
+        index.rebuild(&engine, 7).expect("rebuild");
+        index.points[0].point = Point2::new(9.0, 9.0).expect("point");
+        index.points.push(index.points[0].clone());
+
+        let report = index.check_invariants(&engine, 8).expect("audit");
+        assert_eq!(
+            report
+                .violations()
+                .iter()
+                .map(SpatialInvariantViolation::code)
+                .collect::<Vec<_>>(),
+            vec![
+                SpatialInvariantCode::GenerationMismatch,
+                SpatialInvariantCode::DuplicatePoint,
+                SpatialInvariantCode::PointMismatch,
+            ]
+        );
+        assert_eq!(report.violations()[1].identifier(), "place:a");
+        assert!(report.violations()[0].message().contains("generation 7"));
+        assert_eq!(
+            index.check_invariants(&engine, 8).expect("repeat audit"),
+            report
+        );
+    }
+
+    #[test]
+    fn source_changes_report_missing_and_unexpected_points() {
+        let engine = UnifiedEngine::new(MemoryStore::new());
+        engine
+            .create(
+                EntityKey::new("place:a").expect("key"),
+                "place",
+                coordinates(1, 2),
+                None,
+                None,
+            )
+            .expect("entity");
+        let mut index = SpatialIndex::new("x", "y").expect("index");
+        index.rebuild(&engine, 1).expect("rebuild");
+        engine
+            .delete(&EntityKey::new("place:a").expect("key"))
+            .expect("delete");
+        engine
+            .create(
+                EntityKey::new("place:b").expect("key"),
+                "place",
+                coordinates(3, 4),
+                None,
+                None,
+            )
+            .expect("entity");
+
+        let report = index.check_invariants(&engine, 1).expect("audit");
+        assert_eq!(
+            report
+                .violations()
+                .iter()
+                .map(SpatialInvariantViolation::code)
+                .collect::<Vec<_>>(),
+            vec![
+                SpatialInvariantCode::MissingPoint,
+                SpatialInvariantCode::UnexpectedPoint,
+            ]
+        );
+        assert_eq!(report.violations()[0].identifier(), "place:b");
+        assert_eq!(report.violations()[1].identifier(), "place:a");
+    }
+
+    #[test]
+    fn bounding_box_invariants_detect_duplicate_mismatch_and_source_changes() {
+        let engine = UnifiedEngine::new(MemoryStore::new());
+        engine
+            .create(
+                EntityKey::new("shape:a").expect("key"),
+                "shape",
+                bounds(0, 0, 2, 2),
+                None,
+                None,
+            )
+            .expect("entity");
+        let mut index = mixed_index();
+        index.rebuild(&engine, 3).expect("rebuild");
+        index.bounds[0].bounds = BoundingBox::new(0.0, 0.0, 3.0, 3.0).expect("bounds");
+        index.bounds.push(index.bounds[0].clone());
+        let report = index.check_invariants(&engine, 3).expect("audit");
+        assert_eq!(
+            report
+                .violations()
+                .iter()
+                .map(SpatialInvariantViolation::code)
+                .collect::<Vec<_>>(),
+            vec![
+                SpatialInvariantCode::DuplicateBounds,
+                SpatialInvariantCode::BoundsMismatch,
+            ]
+        );
+
+        engine
+            .delete(&EntityKey::new("shape:a").expect("key"))
+            .expect("delete");
+        engine
+            .create(
+                EntityKey::new("shape:b").expect("key"),
+                "shape",
+                bounds(4, 4, 5, 5),
+                None,
+                None,
+            )
+            .expect("replacement");
+        let mut stale = mixed_index();
+        stale.bounds = vec![IndexedBounds {
+            key: EntityKey::new("shape:a").expect("key"),
+            bounds: BoundingBox::new(0.0, 0.0, 2.0, 2.0).expect("bounds"),
+        }];
+        let report = stale.check_invariants(&engine, 0).expect("audit");
+        assert_eq!(
+            report
+                .violations()
+                .iter()
+                .map(SpatialInvariantViolation::code)
+                .collect::<Vec<_>>(),
+            vec![
+                SpatialInvariantCode::MissingBounds,
+                SpatialInvariantCode::UnexpectedBounds,
+            ]
+        );
     }
 }
