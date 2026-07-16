@@ -1,9 +1,9 @@
 #![allow(missing_docs)]
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::mpsc, thread};
 
 use moirai_core_types::{FiniteF64, ScalarValue};
-use moirai_spatial_index::{BoundingBox, Point2, SpatialError, SpatialIndex};
+use moirai_spatial_index::{BoundingBox, Point2, SpatialError, SpatialGeometry, SpatialIndex};
 use moirai_tensor_store::MemoryStore;
 use moirai_unified_engine::{EntityKey, UnifiedEngine};
 
@@ -18,6 +18,33 @@ fn properties(x: f64, y: f64) -> BTreeMap<String, ScalarValue> {
             ScalarValue::Float(FiniteF64::new(y).expect("finite test y")),
         ),
     ])
+}
+
+fn bounds_properties(
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+) -> BTreeMap<String, ScalarValue> {
+    [
+        ("min_x", min_x),
+        ("min_y", min_y),
+        ("max_x", max_x),
+        ("max_y", max_y),
+    ]
+    .into_iter()
+    .map(|(name, value)| {
+        (
+            name.to_owned(),
+            ScalarValue::Float(FiniteF64::new(value).expect("finite bound")),
+        )
+    })
+    .collect()
+}
+
+fn geometry_index() -> SpatialIndex {
+    SpatialIndex::with_geometry_fields("x", "y", "min_x", "min_y", "max_x", "max_y")
+        .expect("geometry fields")
 }
 
 fn populated_engine() -> UnifiedEngine<MemoryStore> {
@@ -194,4 +221,301 @@ fn large_finite_distances_do_not_overflow_radius_comparisons() {
             .len(),
         1
     );
+}
+
+#[test]
+fn mixed_geometry_intersection_is_inclusive_and_distance_is_minimum() {
+    let engine = UnifiedEngine::new(MemoryStore::new());
+    for (key, properties) in [
+        ("shape:point", properties(1.0, 1.0)),
+        ("shape:inside", bounds_properties(0.25, 0.25, 0.75, 0.75)),
+        ("shape:touch", bounds_properties(2.0, 0.0, 3.0, 1.0)),
+        ("shape:outside", bounds_properties(2.1, 2.1, 3.0, 3.0)),
+    ] {
+        engine
+            .create(
+                EntityKey::new(key).expect("key"),
+                "shape",
+                properties,
+                None,
+                None,
+            )
+            .expect("geometry");
+    }
+    let mut index = geometry_index();
+    index.rebuild(&engine, 1).expect("rebuild");
+    let query = BoundingBox::new(0.0, 0.0, 2.0, 2.0).expect("query");
+    assert_eq!(
+        index
+            .intersecting(query)
+            .into_iter()
+            .map(|(key, _)| key.as_str().to_owned())
+            .collect::<Vec<_>>(),
+        vec!["shape:inside", "shape:point", "shape:touch"]
+    );
+
+    let center = Point2::new(0.5, 0.5).expect("center");
+    let nearby = index
+        .geometries_within_radius(center, 0.75)
+        .expect("radius");
+    assert_eq!(
+        nearby
+            .iter()
+            .map(|item| (item.key().as_str(), item.distance()))
+            .collect::<Vec<_>>(),
+        vec![("shape:inside", 0.0), ("shape:point", 0.5_f64.hypot(0.5))]
+    );
+    assert!(matches!(nearby[0].geometry(), SpatialGeometry::Bounds(_)));
+}
+
+#[test]
+fn malformed_bounding_geometry_preserves_the_published_generation() {
+    let engine = UnifiedEngine::new(MemoryStore::new());
+    engine
+        .create(
+            EntityKey::new("shape:valid").expect("key"),
+            "shape",
+            bounds_properties(-1.0, -1.0, 1.0, 1.0),
+            None,
+            None,
+        )
+        .expect("valid geometry");
+    let mut index = geometry_index();
+    index.rebuild(&engine, 4).expect("initial rebuild");
+    engine
+        .create(
+            EntityKey::new("shape:partial").expect("key"),
+            "shape",
+            BTreeMap::from([("min_x".to_owned(), ScalarValue::Int(0))]),
+            None,
+            None,
+        )
+        .expect("partial source geometry");
+    assert!(matches!(
+        index.rebuild(&engine, 5),
+        Err(SpatialError::IncompleteBounds(_))
+    ));
+    assert_eq!(index.generation(), 4);
+    assert_eq!(index.len(), 1);
+}
+
+#[test]
+fn generated_mixed_geometry_queries_match_exhaustive_evaluation() {
+    let engine = UnifiedEngine::new(MemoryStore::new());
+    let mut source = Vec::new();
+    for ordinal in 0_i32..257 {
+        let x = f64::from((ordinal * 37) % 101 - 50) / 3.0;
+        let y = f64::from((ordinal * 53) % 97 - 48) / 4.0;
+        let key = format!("shape:{ordinal:03}");
+        let (properties, geometry) = if ordinal % 3 == 0 {
+            let bounds = BoundingBox::new(x, y, x + 1.0, y + 2.0).expect("bounds");
+            (
+                bounds_properties(x, y, x + 1.0, y + 2.0),
+                SpatialGeometry::Bounds(bounds),
+            )
+        } else {
+            let point = Point2::new(x, y).expect("point");
+            (properties(x, y), SpatialGeometry::Point(point))
+        };
+        engine
+            .create(
+                EntityKey::new(key.clone()).expect("key"),
+                "shape",
+                properties,
+                None,
+                None,
+            )
+            .expect("geometry");
+        source.push((key, geometry));
+    }
+    let mut index = geometry_index();
+    index.rebuild(&engine, 9).expect("rebuild");
+
+    for ordinal in 0_i32..64 {
+        let low_x = f64::from((ordinal * 19) % 61 - 30) / 2.0;
+        let low_y = f64::from((ordinal * 23) % 59 - 29) / 2.0;
+        let query = BoundingBox::new(low_x, low_y, low_x + 5.0, low_y + 7.0).expect("query bounds");
+        let actual = index
+            .intersecting(query)
+            .into_iter()
+            .map(|(key, _)| key.as_str().to_owned())
+            .collect::<Vec<_>>();
+        let mut expected = source
+            .iter()
+            .filter(|(_, geometry)| match geometry {
+                SpatialGeometry::Point(point) => query.contains(*point),
+                SpatialGeometry::Bounds(bounds) => query.intersects(*bounds),
+                _ => false,
+            })
+            .map(|(key, _)| key.clone())
+            .collect::<Vec<_>>();
+        expected.sort();
+        assert_eq!(actual, expected, "query {ordinal}");
+    }
+}
+
+#[test]
+fn cancellation_preserves_rebuild_and_bounds_query_memory() {
+    let engine = populated_engine();
+    let mut index = SpatialIndex::new("x", "y").expect("fields");
+    index.rebuild(&engine, 1).expect("initial rebuild");
+    let baseline_results =
+        index.within(BoundingBox::new(-10.0, -10.0, 10.0, 10.0).expect("bounds"));
+    let mut checks = 0_usize;
+    assert!(matches!(
+        index.rebuild_with_cancellation(&engine, 2, || {
+            checks += 1;
+            checks > 1
+        }),
+        Err(SpatialError::ExecutionInterrupted)
+    ));
+    assert_eq!(index.generation(), 1);
+    assert_eq!(
+        index.within(BoundingBox::new(-10.0, -10.0, 10.0, 10.0).expect("bounds")),
+        baseline_results
+    );
+
+    let mut checks = 0_usize;
+    assert!(matches!(
+        index.intersecting_limited_with_cancellation(
+            BoundingBox::new(-10.0, -10.0, 10.0, 10.0).expect("bounds"),
+            1,
+            || {
+                checks += 1;
+                checks > 1
+            },
+        ),
+        Err(SpatialError::ExecutionInterrupted)
+    ));
+    assert_eq!(
+        index
+            .intersecting_limited(
+                BoundingBox::new(-10.0, -10.0, 10.0, 10.0).expect("bounds"),
+                1,
+            )
+            .len(),
+        1
+    );
+}
+
+fn assert_mutation_during_rebuild_is_rejected(
+    mutated_key: &str,
+    replacement: BTreeMap<String, ScalarValue>,
+) {
+    let engine = UnifiedEngine::new(MemoryStore::new());
+    engine
+        .create(
+            EntityKey::new("shape:box").expect("box key"),
+            "shape",
+            bounds_properties(-1.0, -1.0, 1.0, 1.0),
+            None,
+            None,
+        )
+        .expect("box");
+    engine
+        .create(
+            EntityKey::new("shape:point").expect("point key"),
+            "shape",
+            properties(0.0, 0.0),
+            None,
+            None,
+        )
+        .expect("point");
+    let mut index = geometry_index();
+    index.rebuild(&engine, 1).expect("baseline rebuild");
+    let query = BoundingBox::new(-2.0, -2.0, 2.0, 2.0).expect("query");
+    let baseline = index.intersecting(query);
+
+    let (staged_tx, staged_rx) = mpsc::sync_channel(0);
+    let (resume_tx, resume_rx) = mpsc::sync_channel(0);
+    thread::scope(|scope| {
+        let rebuild_engine = &engine;
+        let rebuild_index = &mut index;
+        let rebuild = scope.spawn(move || {
+            let mut checks = 0_usize;
+            rebuild_index.rebuild_with_cancellation(rebuild_engine, 2, || {
+                checks += 1;
+                if checks == 5 {
+                    staged_tx.send(()).expect("signal staged source view");
+                    resume_rx.recv().expect("resume rebuild");
+                }
+                false
+            })
+        });
+        staged_rx.recv().expect("rebuild reached staging boundary");
+        engine
+            .update_properties(
+                &EntityKey::new(mutated_key).expect("mutated key"),
+                replacement,
+            )
+            .expect("concurrent geometry mutation");
+        resume_tx.send(()).expect("release rebuild");
+        assert!(matches!(
+            rebuild.join().expect("rebuild thread"),
+            Err(SpatialError::SourceChangedDuringRebuild)
+        ));
+    });
+
+    assert_eq!(index.generation(), 1);
+    assert_eq!(index.intersecting(query), baseline);
+}
+
+#[test]
+fn deterministic_point_and_box_mutation_schedules_preserve_published_index() {
+    assert_mutation_during_rebuild_is_rejected("shape:point", properties(50.0, 50.0));
+    assert_mutation_during_rebuild_is_rejected(
+        "shape:box",
+        bounds_properties(40.0, 40.0, 45.0, 45.0),
+    );
+}
+
+#[test]
+fn large_mixed_scan_cancellation_is_bounded_and_preserves_publication() {
+    const GEOMETRIES: i32 = 2_048;
+    const CANCEL_AFTER: usize = 1_024;
+
+    let engine = UnifiedEngine::new(MemoryStore::new());
+    for ordinal in 0..GEOMETRIES {
+        let key = EntityKey::new(format!("shape:{ordinal:04}")).expect("key");
+        let coordinates = f64::from(ordinal);
+        let geometry = if ordinal % 2 == 0 {
+            properties(coordinates, coordinates)
+        } else {
+            bounds_properties(
+                coordinates,
+                coordinates,
+                coordinates + 0.5,
+                coordinates + 0.5,
+            )
+        };
+        engine
+            .create(key, "shape", geometry, None, None)
+            .expect("geometry");
+    }
+    let mut index = geometry_index();
+    index.rebuild(&engine, 1).expect("baseline rebuild");
+    let all = BoundingBox::new(-1.0, -1.0, f64::from(GEOMETRIES), f64::from(GEOMETRIES))
+        .expect("full bounds");
+
+    let mut rebuild_checks = 0_usize;
+    assert!(matches!(
+        index.rebuild_with_cancellation(&engine, 2, || {
+            rebuild_checks += 1;
+            rebuild_checks >= CANCEL_AFTER
+        }),
+        Err(SpatialError::ExecutionInterrupted)
+    ));
+    assert_eq!(rebuild_checks, CANCEL_AFTER);
+    assert_eq!(index.generation(), 1);
+
+    let mut query_checks = 0_usize;
+    assert!(matches!(
+        index.intersecting_limited_with_cancellation(all, usize::MAX, || {
+            query_checks += 1;
+            query_checks >= CANCEL_AFTER
+        }),
+        Err(SpatialError::ExecutionInterrupted)
+    ));
+    assert_eq!(query_checks, CANCEL_AFTER);
+    assert_eq!(index.intersecting_limited(all, 3).len(), 3);
 }
