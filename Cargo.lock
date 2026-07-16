@@ -430,6 +430,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "moirai-spatial-index"
+version = "0.1.0"
+dependencies = [
+ "moirai-core-types",
+ "moirai-unified-engine",
+ "thiserror",
+]
+
+[[package]]
 name = "moirai-tensor-store"
 version = "0.1.0"
 dependencies = [

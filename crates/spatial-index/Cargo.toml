@@ -1,0 +1,16 @@
+[package]
+name = "moirai-spatial-index"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Spatial types and derived indexes for unified Moirai entities"
+
+[dependencies]
+moirai-core-types.workspace = true
+moirai-unified-engine.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
