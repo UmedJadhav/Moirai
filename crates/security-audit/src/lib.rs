@@ -8,7 +8,9 @@ mod archive;
 
 pub use archive::{
     AUDIT_ARCHIVE_MANIFEST_VERSION, ArchiveCorrelation, AuditArchiveError, AuditArchiveInfo,
-    AuditArchiveRequest, create_audit_archive, verify_audit_archive,
+    AuditArchiveRequest, COMBINED_AUDIT_ARCHIVE_MANIFEST_VERSION, CombinedAuditArchiveInfo,
+    create_audit_archive, create_combined_audit_archive, verify_audit_archive,
+    verify_combined_audit_archive,
 };
 
 #[cfg(unix)]
