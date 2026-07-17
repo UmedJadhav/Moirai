@@ -1,17 +1,37 @@
 #![allow(missing_docs)]
 
-use std::{num::NonZeroUsize, sync::Arc, time::Duration};
+use std::{
+    num::NonZeroUsize,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use moirai_observability::{
     Correlation, CorrelationScope, EventName, InMemorySink, Observer, Outcome, SpanBoundary,
     SpanName,
 };
 use moirai_query_language::parse;
-use moirai_query_router::{ExecutionLimits, QueryResult, QueryRouter, RouterError};
+use moirai_query_router::{
+    ExecutionLimits, MonotonicClock, PlanStageKind, QueryResult, QueryRouter, RouterError,
+};
 use moirai_tensor_store::{KeyValueStore, MemoryStore};
 
 fn setup_router() -> QueryRouter<MemoryStore> {
     QueryRouter::new(MemoryStore::new())
+}
+
+#[derive(Debug, Default)]
+struct StepClock {
+    ticks: AtomicU64,
+}
+
+impl MonotonicClock for StepClock {
+    fn now(&self) -> Duration {
+        Duration::from_millis(self.ticks.fetch_add(1, Ordering::Relaxed))
+    }
 }
 
 #[test]
@@ -67,6 +87,92 @@ fn expired_write_admission_does_not_mutate_storage() {
             .expect("inspect store")
             .is_empty()
     );
+}
+
+#[test]
+fn north_star_query_is_deterministic_and_explain_shows_stage_order() {
+    let router = setup_router();
+    for source in [
+        "NODE CREATE 'user:alice' LABEL person SET role = 'engineer'",
+        "NODE CREATE 'user:bob' LABEL person SET role = 'manager'",
+        "NODE CREATE 'user:carol' LABEL person SET role = 'engineer'",
+        "NODE CREATE 'user:dave' LABEL person SET role = 'engineer'",
+        "EMBED STORE 'user:alice' [1, 0]",
+        "EMBED STORE 'user:bob' [0, 1]",
+        "EMBED STORE 'user:carol' [0.9, 0.1]",
+        "EMBED STORE 'user:dave' [0.8, 0.2]",
+        "EDGE CREATE 'user:bob' TO 'user:carol' LABEL knows DIRECTED",
+        "EDGE CREATE 'user:bob' TO 'user:dave' LABEL knows DIRECTED",
+    ] {
+        router.execute_text(source).expect(source);
+    }
+    let source = "FIND NODE person WHERE role = 'engineer' SIMILAR TO 'user:alice' CONNECTED TO 'user:bob' LIMIT 5";
+    let statement = parse(source).expect("query");
+    let first = router.execute(&statement).expect("first");
+    let second = router.execute_text(source).expect("second");
+    assert_eq!(first, second);
+    let QueryResult::Unified(results) = first else {
+        panic!("expected unified results");
+    };
+    assert_eq!(
+        results
+            .iter()
+            .map(|result| result.entity().key().as_str())
+            .collect::<Vec<_>>(),
+        vec!["user:carol", "user:dave"]
+    );
+
+    let plain = router.explain(&statement, false).expect("plain plan");
+    let optimized = router.explain(&statement, true).expect("optimized plan");
+    assert_eq!(
+        plain.stages.first().map(|stage| &stage.kind),
+        Some(&PlanStageKind::ScanLabel("person".to_owned()))
+    );
+    assert!(
+        plain
+            .stages
+            .iter()
+            .all(|stage| stage.estimated_cardinality <= 4)
+    );
+    assert_eq!(
+        plain.stages.last().map(|stage| &stage.kind),
+        Some(&PlanStageKind::Limit(5))
+    );
+    assert_eq!(
+        router
+            .execute_planned(&statement, false)
+            .expect("plain semantics"),
+        router
+            .execute_planned(&statement, true)
+            .expect("optimized semantics")
+    );
+    assert_eq!(optimized.stages.len(), plain.stages.len());
+}
+
+#[test]
+fn explain_materialization_observes_injected_deadline() {
+    let store = MemoryStore::new();
+    let setup = QueryRouter::new(store.clone());
+    for name in ["one", "two", "three", "four"] {
+        setup
+            .execute_text(&format!("NODE CREATE 'user:{name}' LABEL person"))
+            .expect("entity");
+    }
+    let router = QueryRouter::with_limits_observer_and_clock(
+        store,
+        ExecutionLimits {
+            max_results: 10,
+            max_elapsed: Duration::from_millis(5),
+        },
+        Observer::default(),
+        Arc::new(StepClock::default()),
+    );
+
+    let result = router.execute_text(
+        "EXPLAIN FIND NODE person WHERE role = 'engineer' SIMILAR TO 'user:one' CONNECTED TO 'user:two' LIMIT 5",
+    );
+
+    assert!(matches!(result, Err(RouterError::TimeLimitExceeded { .. })));
 }
 
 #[test]
@@ -161,4 +267,35 @@ fn span_delivery_failure_does_not_change_router_result() {
         Ok(QueryResult::EmptyWrite)
     ));
     assert!(observer.dropped() >= 1);
+}
+
+#[test]
+fn planned_execution_observes_rejection_without_replacing_router_errors() {
+    let sink = Arc::new(InMemorySink::new(
+        NonZeroUsize::new(8).expect("non-zero capacity"),
+    ));
+    let router = QueryRouter::with_limits_and_observer(
+        MemoryStore::new(),
+        ExecutionLimits {
+            max_results: 1,
+            max_elapsed: Duration::from_secs(1),
+        },
+        Observer::new(sink.clone()).expect("observer namespace"),
+    );
+    let not_plannable = parse("SELECT * FROM missing").expect("valid statement");
+    assert!(matches!(
+        router.execute_planned(&not_plannable, true),
+        Err(RouterError::NotPlannable)
+    ));
+    assert!(matches!(
+        router.execute(&not_plannable),
+        Err(RouterError::Relational(_))
+    ));
+    let observations = sink.observations().expect("observation snapshot");
+    let executions = observations
+        .iter()
+        .filter(|observation| observation.event() == EventName::RouterExecution)
+        .collect::<Vec<_>>();
+    assert_eq!(executions[0].labels().outcome(), Outcome::Rejected);
+    assert_eq!(executions[1].labels().outcome(), Outcome::Error);
 }

@@ -19,7 +19,10 @@ use moirai_relational_engine::{
     Column, ColumnType, Condition, RelationalEngine, RelationalError, Row, Schema, StoredRow,
 };
 use moirai_tensor_store::KeyValueStore;
-use moirai_unified_engine::{Entity, EntityKey, UnifiedEngine, UnifiedError, UnifiedResult};
+use moirai_unified_engine::{
+    CombinedOrder, CombinedQuery, Entity, EntityKey, PropertyFilter, UnifiedEngine, UnifiedError,
+    UnifiedResult,
+};
 use moirai_vector_engine::Embedding;
 use thiserror::Error;
 
@@ -40,6 +43,8 @@ pub enum QueryResult {
     Unified(Vec<UnifiedResult>),
     /// A successful write without a payload.
     EmptyWrite,
+    /// A logical plan produced by `EXPLAIN`.
+    Plan(ExplainPlan),
 }
 
 /// Resource limits enforced by the router.
@@ -85,6 +90,60 @@ impl Default for ExecutionLimits {
     }
 }
 
+/// A stage in a small logical candidate-set plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanStage {
+    /// Operation performed by the stage.
+    pub kind: PlanStageKind,
+    /// Estimated rows remaining after the stage.
+    pub estimated_cardinality: usize,
+}
+
+/// Operations represented by the logical planner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanStageKind {
+    /// Scan one entity label.
+    ScanLabel(String),
+    /// Apply a structured predicate.
+    Filter,
+    /// Rank candidates against a reference embedding.
+    VectorRank {
+        /// Reference entity key.
+        reference: String,
+        /// Internal candidate bound.
+        top: usize,
+    },
+    /// Retain candidates adjacent to one entity.
+    GraphConnectedTo(String),
+    /// Apply the final result bound.
+    Limit(usize),
+}
+
+/// A deterministic explanation of stage order and cardinality estimates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExplainPlan {
+    /// Ordered candidate transformations.
+    pub stages: Vec<PlanStage>,
+    /// Whether selective graph filtering is placed before vector ranking.
+    pub optimized: bool,
+}
+
+impl std::fmt::Display for ExplainPlan {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (index, stage) in self.stages.iter().enumerate() {
+            if index > 0 {
+                formatter.write_str("\n  -> ")?;
+            }
+            write!(
+                formatter,
+                "{:?} [estimated={}]",
+                stage.kind, stage.estimated_cardinality
+            )?;
+        }
+        Ok(())
+    }
+}
+
 /// Coordinates syntax lowering and engine dispatch over one shared store.
 #[derive(Debug, Clone)]
 pub struct QueryRouter<S> {
@@ -100,6 +159,12 @@ struct Deadline {
     clock: Arc<dyn MonotonicClock>,
     started: Duration,
     limit: Duration,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CombinedExecutionContext<'a> {
+    order: CombinedOrder,
+    deadline: &'a Deadline,
 }
 
 impl Deadline {
@@ -223,6 +288,182 @@ impl<S: KeyValueStore> QueryRouter<S> {
         Ok(result)
     }
 
+    /// Executes a combined query using either logical stage order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the statement is not a combined query or when
+    /// lowering, limits, or an engine operation fails.
+    pub fn execute_planned(
+        &self,
+        statement: &Statement,
+        optimized: bool,
+    ) -> Result<QueryResult, RouterError> {
+        let mut span = self.start_execution_span();
+        let deadline = Deadline::new(Arc::clone(&self.clock), self.limits.max_elapsed);
+        let StatementKind::FindNode {
+            label,
+            filter,
+            similar_to,
+            connected_to,
+            limit,
+        } = &statement.kind
+        else {
+            span.finish(SpanOutcome::Rejected);
+            self.record_execution(Outcome::Rejected, deadline.elapsed());
+            return Err(RouterError::NotPlannable);
+        };
+        let order = if optimized {
+            CombinedOrder::GraphThenVector
+        } else {
+            CombinedOrder::VectorThenGraph
+        };
+        let result = match self.find_node(
+            label,
+            filter,
+            similar_to,
+            connected_to,
+            *limit,
+            CombinedExecutionContext {
+                order,
+                deadline: &deadline,
+            },
+        ) {
+            Ok(result) => result,
+            Err(error) => {
+                self.record_execution(Outcome::Error, deadline.elapsed());
+                return Err(error);
+            }
+        };
+        let elapsed = deadline.elapsed();
+        if deadline.expired() {
+            self.record_execution(Outcome::Error, elapsed);
+            return Err(RouterError::TimeLimitExceeded {
+                elapsed,
+                limit: self.limits.max_elapsed,
+            });
+        }
+        self.record_execution(Outcome::Success, elapsed);
+        span.finish(SpanOutcome::Success);
+        Ok(result)
+    }
+
+    /// Creates a logical plan without executing its data operations.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the statement is not a combined query, a key is
+    /// invalid, or entity state cannot be inspected.
+    pub fn explain(
+        &self,
+        statement: &Statement,
+        optimized: bool,
+    ) -> Result<ExplainPlan, RouterError> {
+        self.explain_with_deadline(statement, optimized, None)
+    }
+
+    fn explain_with_deadline(
+        &self,
+        statement: &Statement,
+        optimized: bool,
+        deadline: Option<&Deadline>,
+    ) -> Result<ExplainPlan, RouterError> {
+        let StatementKind::FindNode {
+            label,
+            filter,
+            similar_to,
+            connected_to,
+            limit,
+        } = &statement.kind
+        else {
+            return Err(RouterError::NotPlannable);
+        };
+        self.ensure_result_limit(*limit)?;
+        let similar_key = EntityKey::new(similar_to.clone())?;
+        let connected_key = EntityKey::new(connected_to.clone())?;
+        let property_filter = lower_property_filter(filter)?;
+        let mut is_expired = || deadline.is_some_and(Deadline::expired);
+        let entities = self
+            .unified
+            .entities_with_cancellation(&mut is_expired)
+            .map_err(|error| map_optional_unified_error(error, deadline))?;
+        let mut label_count = 0_usize;
+        let mut filtered_count = 0_usize;
+        for entity in &entities {
+            if is_expired() {
+                return Err(deadline.map_or_else(
+                    || RouterError::Unified(UnifiedError::ExecutionInterrupted),
+                    Deadline::error,
+                ));
+            }
+            if entity.label() == label {
+                label_count = label_count.saturating_add(1);
+                if property_filter_matches(&property_filter, entity.properties()) {
+                    filtered_count = filtered_count.saturating_add(1);
+                }
+            }
+        }
+        let connected = self
+            .unified
+            .neighbors_with_cancellation(&connected_key, &mut is_expired)
+            .map_err(|error| map_optional_unified_error(error, deadline))?;
+        let mut connected_count = 0_usize;
+        for entity in &connected {
+            if is_expired() {
+                return Err(deadline.map_or_else(
+                    || RouterError::Unified(UnifiedError::ExecutionInterrupted),
+                    Deadline::error,
+                ));
+            }
+            if entity.label() == label
+                && property_filter_matches(&property_filter, entity.properties())
+            {
+                connected_count = connected_count.saturating_add(1);
+            }
+        }
+        let expanded = limit
+            .saturating_mul(4)
+            .max(*limit)
+            .min(self.limits.max_results);
+        let vector_count = filtered_count.min(expanded);
+        let mut stages = vec![
+            PlanStage {
+                kind: PlanStageKind::ScanLabel(label.clone()),
+                estimated_cardinality: label_count,
+            },
+            PlanStage {
+                kind: PlanStageKind::Filter,
+                estimated_cardinality: filtered_count,
+            },
+        ];
+        let vector = PlanStage {
+            kind: PlanStageKind::VectorRank {
+                reference: similar_key.as_str().to_owned(),
+                top: expanded,
+            },
+            estimated_cardinality: vector_count,
+        };
+        let graph = PlanStage {
+            kind: PlanStageKind::GraphConnectedTo(connected_key.as_str().to_owned()),
+            estimated_cardinality: connected_count.min(vector_count),
+        };
+        if optimized && connected_count < vector_count {
+            stages.push(graph);
+            stages.push(PlanStage {
+                estimated_cardinality: connected_count.min(expanded),
+                ..vector
+            });
+        } else {
+            stages.push(vector);
+            stages.push(graph);
+        }
+        stages.push(PlanStage {
+            kind: PlanStageKind::Limit(*limit),
+            estimated_cardinality: connected_count.min(*limit),
+        });
+        Ok(ExplainPlan { stages, optimized })
+    }
+
     #[allow(
         clippy::too_many_lines,
         reason = "dispatch keeps every statement-to-engine mapping together for auditability"
@@ -313,11 +554,26 @@ impl<S: KeyValueStore> QueryRouter<S> {
             StatementKind::SpatialIntersects { .. } => Err(RouterError::InvalidSpatialQuery(
                 "spatial routing arrives in a later course lesson".into(),
             )),
-            StatementKind::FindNode { .. } | StatementKind::Explain(_) => {
-                Err(RouterError::InvalidExpression(
-                    "combined planning arrives in a later course lesson".into(),
-                ))
-            }
+            StatementKind::FindNode {
+                label,
+                filter,
+                similar_to,
+                connected_to,
+                limit,
+            } => self.find_node(
+                label,
+                filter,
+                similar_to,
+                connected_to,
+                *limit,
+                CombinedExecutionContext {
+                    order: CombinedOrder::VectorThenGraph,
+                    deadline,
+                },
+            ),
+            StatementKind::Explain(nested) => self
+                .explain_with_deadline(nested, true, Some(deadline))
+                .map(QueryResult::Plan),
         }
     }
 
@@ -424,6 +680,37 @@ impl<S: KeyValueStore> QueryRouter<S> {
             )
             .map_err(|error| map_unified_error(error, deadline))?;
         Ok(QueryResult::Nodes(vec![entity]))
+    }
+
+    fn find_node(
+        &self,
+        label: &str,
+        filter: &Expr,
+        similar_to: &str,
+        connected_to: &str,
+        limit: usize,
+        context: CombinedExecutionContext<'_>,
+    ) -> Result<QueryResult, RouterError> {
+        self.ensure_result_limit(limit)?;
+        let similar_to = EntityKey::new(similar_to.to_owned())?;
+        let connected_to = EntityKey::new(connected_to.to_owned())?;
+        let filter = lower_property_filter(filter)?;
+        Ok(QueryResult::Unified(
+            self.unified
+                .execute_combined_with_cancellation(
+                    &CombinedQuery {
+                        label,
+                        filter: &filter,
+                        similar_to: &similar_to,
+                        connected_to: &connected_to,
+                        limit,
+                    },
+                    context.order,
+                    || context.deadline.expired(),
+                )
+                .map_err(|error| map_unified_error(error, context.deadline))?
+                .into_results(),
+        ))
     }
 
     fn ensure_result_limit(&self, requested: usize) -> Result<(), RouterError> {
@@ -571,6 +858,70 @@ fn expression_literal(expression: &Expr) -> Result<ScalarValue, RouterError> {
     }
 }
 
+fn lower_property_filter(expression: &Expr) -> Result<PropertyFilter, RouterError> {
+    match &expression.kind {
+        ExprKind::Literal(Literal {
+            kind: LiteralKind::Bool(true),
+            ..
+        }) => Ok(PropertyFilter::True),
+        ExprKind::Unary {
+            op: UnaryOp::Not,
+            expr,
+        } => Ok(PropertyFilter::Not(Box::new(lower_property_filter(expr)?))),
+        ExprKind::Binary {
+            left,
+            op: BinaryOp::And,
+            right,
+        } => Ok(PropertyFilter::And(vec![
+            lower_property_filter(left)?,
+            lower_property_filter(right)?,
+        ])),
+        ExprKind::Binary {
+            left,
+            op: BinaryOp::Or,
+            right,
+        } => Ok(PropertyFilter::Or(vec![
+            lower_property_filter(left)?,
+            lower_property_filter(right)?,
+        ])),
+        ExprKind::Binary {
+            left,
+            op: BinaryOp::Equal,
+            right,
+        } => {
+            let condition = lower_comparison(left, BinaryOp::Equal, right)?;
+            if let Condition::Equal { column, value } = condition {
+                Ok(PropertyFilter::Equal {
+                    field: column,
+                    value,
+                })
+            } else {
+                Err(RouterError::InvalidExpression("expected equality".into()))
+            }
+        }
+        _ => Err(RouterError::InvalidExpression(
+            "entity filters support equality, AND, OR, and NOT".into(),
+        )),
+    }
+}
+
+fn property_filter_matches(
+    filter: &PropertyFilter,
+    properties: &BTreeMap<String, ScalarValue>,
+) -> bool {
+    match filter {
+        PropertyFilter::True => true,
+        PropertyFilter::Equal { field, value } => properties.get(field) == Some(value),
+        PropertyFilter::And(filters) => filters
+            .iter()
+            .all(|filter| property_filter_matches(filter, properties)),
+        PropertyFilter::Or(filters) => filters
+            .iter()
+            .any(|filter| property_filter_matches(filter, properties)),
+        PropertyFilter::Not(filter) => !property_filter_matches(filter, properties),
+    }
+}
+
 fn map_relational_error(error: RelationalError, deadline: &Deadline) -> RouterError {
     if matches!(error, RelationalError::ExecutionInterrupted) {
         deadline.error()
@@ -582,6 +933,14 @@ fn map_relational_error(error: RelationalError, deadline: &Deadline) -> RouterEr
 fn map_unified_error(error: UnifiedError, deadline: &Deadline) -> RouterError {
     if matches!(error, UnifiedError::ExecutionInterrupted) {
         deadline.error()
+    } else {
+        RouterError::Unified(error)
+    }
+}
+
+fn map_optional_unified_error(error: UnifiedError, deadline: Option<&Deadline>) -> RouterError {
+    if matches!(error, UnifiedError::ExecutionInterrupted) {
+        deadline.map_or(RouterError::Unified(error), Deadline::error)
     } else {
         RouterError::Unified(error)
     }
@@ -638,6 +997,9 @@ pub enum RouterError {
         /// Configured bound.
         limit: Duration,
     },
+    /// The statement has no logical plan representation.
+    #[error("statement cannot be explained")]
+    NotPlannable,
 }
 
 #[cfg(test)]
