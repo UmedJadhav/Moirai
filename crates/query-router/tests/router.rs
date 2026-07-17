@@ -19,12 +19,96 @@ use moirai_observability::{
 use moirai_query_language::parse;
 use moirai_query_router::{
     ExecutionLimits, MonotonicClock, PlanStageKind, QueryResult, QueryRouter, RouterError,
+    SpatialQueryPolicy,
 };
 use moirai_tensor_store::{KeyValueStore, MemoryStore, StoreError, StoreMutation};
 use moirai_unified_engine::{EntityKey, UnifiedEngine};
 
 fn setup_router() -> QueryRouter<MemoryStore> {
     QueryRouter::new(MemoryStore::new())
+}
+
+#[derive(Debug, Clone)]
+struct InaccessibleStore;
+
+impl KeyValueStore for InaccessibleStore {
+    fn get(&self, _: &str) -> Result<Option<TensorData>, StoreError> {
+        panic!("disabled capability accessed storage")
+    }
+
+    fn put(&self, _: String, _: TensorData) -> Result<Option<TensorData>, StoreError> {
+        panic!("disabled capability accessed storage")
+    }
+
+    fn delete(&self, _: &str) -> Result<Option<TensorData>, StoreError> {
+        panic!("disabled capability accessed storage")
+    }
+
+    fn scan_prefix(&self, _: &str) -> Result<Vec<(String, TensorData)>, StoreError> {
+        panic!("disabled capability accessed storage")
+    }
+}
+
+#[test]
+fn disabled_spatial_queries_never_access_storage_through_any_entry_point() {
+    let sink = Arc::new(InMemorySink::new(NonZeroUsize::new(128).expect("capacity")));
+    let router = QueryRouter::with_limits_and_observer(
+        InaccessibleStore,
+        ExecutionLimits::default(),
+        Observer::new(sink.clone()).expect("observer"),
+    )
+    .with_spatial_policy(SpatialQueryPolicy::Disabled);
+    let spatial =
+        "SPATIAL INTERSECTS USING x, y, min_x, min_y, max_x, max_y BOUNDS [0, 0, 2, 2] LIMIT 5";
+    for prefix in ["", "EXPLAIN ", "EXPLAIN EXPLAIN "] {
+        let source = format!("{prefix}{spatial}");
+        let statement = parse(&source).expect("valid spatial syntax");
+        for result in [
+            router.execute_text(&source),
+            router.execute(&statement),
+            router.clone().execute(&statement),
+            router.execute_planned(&statement, false),
+            router.execute_planned(&statement, true),
+        ] {
+            assert!(matches!(result, Err(RouterError::SpatialQueriesDisabled)));
+        }
+        for optimized in [false, true] {
+            assert!(matches!(
+                router.explain(&statement, optimized),
+                Err(RouterError::SpatialQueriesDisabled)
+            ));
+        }
+    }
+    let observations = sink.observations().expect("observations");
+    let executions: Vec<_> = observations
+        .iter()
+        .filter(|event| event.event() == EventName::RouterExecution)
+        .collect();
+    assert_eq!(executions.len(), 15);
+    assert!(
+        executions
+            .iter()
+            .all(|event| event.labels().outcome() == Outcome::Rejected)
+    );
+}
+
+#[test]
+fn spatial_policy_preserves_oss_queries_and_non_spatial_service_work() {
+    let spatial =
+        "SPATIAL INTERSECTS USING x, y, min_x, min_y, max_x, max_y BOUNDS [0, 0, 2, 2] LIMIT 5";
+    setup_router()
+        .execute_text(spatial)
+        .expect("OSS spatial query");
+    let router = setup_router().with_spatial_policy(SpatialQueryPolicy::Disabled);
+    router
+        .execute_text("CREATE TABLE spatial_records (value INTEGER NOT NULL)")
+        .expect("create table");
+    router
+        .execute_text("INSERT INTO spatial_records (value) VALUES (42)")
+        .expect("insert");
+    router
+        .execute_text("SELECT * FROM spatial_records")
+        .expect("identifier is not a capability");
 }
 
 #[derive(Debug, Default)]

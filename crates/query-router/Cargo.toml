@@ -18,5 +18,8 @@ moirai-unified-engine.workspace = true
 moirai-vector-engine.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+serde_json.workspace = true
+
 [lints]
 workspace = true

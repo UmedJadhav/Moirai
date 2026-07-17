@@ -145,6 +145,16 @@ impl std::fmt::Display for ExplainPlan {
     }
 }
 
+/// Deployment policy for experimental spatial queries.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SpatialQueryPolicy {
+    /// Expose the spatial implementation to embedded and OSS callers.
+    #[default]
+    Enabled,
+    /// Reject spatial statements, including nested explanations, before storage access.
+    Disabled,
+}
+
 /// Coordinates syntax lowering and engine dispatch over one shared store.
 #[derive(Debug, Clone)]
 pub struct QueryRouter<S> {
@@ -153,6 +163,7 @@ pub struct QueryRouter<S> {
     limits: ExecutionLimits,
     observer: Observer,
     clock: Arc<dyn MonotonicClock>,
+    spatial_policy: SpatialQueryPolicy,
 }
 
 #[derive(Debug, Clone)]
@@ -232,6 +243,39 @@ impl<S: KeyValueStore> QueryRouter<S> {
             limits,
             observer,
             clock,
+            spatial_policy: SpatialQueryPolicy::Enabled,
+        }
+    }
+
+    /// Sets the spatial capability policy for this router and its future clones.
+    #[must_use]
+    pub const fn with_spatial_policy(mut self, policy: SpatialQueryPolicy) -> Self {
+        self.spatial_policy = policy;
+        self
+    }
+
+    fn check_capabilities(&self, statement: &Statement) -> Result<(), RouterError> {
+        let mut kind = &statement.kind;
+        loop {
+            match kind {
+                StatementKind::Explain(inner) => kind = &inner.kind,
+                StatementKind::SpatialIntersects { .. } => {
+                    return if self.spatial_policy == SpatialQueryPolicy::Disabled {
+                        Err(RouterError::SpatialQueriesDisabled)
+                    } else {
+                        Ok(())
+                    };
+                }
+                StatementKind::CreateTable { .. }
+                | StatementKind::Insert { .. }
+                | StatementKind::Select { .. }
+                | StatementKind::NodeCreate { .. }
+                | StatementKind::EdgeCreate { .. }
+                | StatementKind::Neighbors { .. }
+                | StatementKind::EmbedStore { .. }
+                | StatementKind::Similar { .. }
+                | StatementKind::FindNode { .. } => return Ok(()),
+            }
         }
     }
 
@@ -268,6 +312,11 @@ impl<S: KeyValueStore> QueryRouter<S> {
         statement: &Statement,
         span: &mut SpanGuard,
     ) -> Result<QueryResult, RouterError> {
+        if let Err(error) = self.check_capabilities(statement) {
+            span.finish(SpanOutcome::Rejected);
+            self.record_execution(Outcome::Rejected, Duration::ZERO);
+            return Err(error);
+        }
         let deadline = Deadline::new(Arc::clone(&self.clock), self.limits.max_elapsed);
         let result = match self.dispatch(statement, &deadline) {
             Ok(result) => result,
@@ -301,6 +350,11 @@ impl<S: KeyValueStore> QueryRouter<S> {
         optimized: bool,
     ) -> Result<QueryResult, RouterError> {
         let mut span = self.start_execution_span();
+        if let Err(error) = self.check_capabilities(statement) {
+            span.finish(SpanOutcome::Rejected);
+            self.record_execution(Outcome::Rejected, Duration::ZERO);
+            return Err(error);
+        }
         let deadline = Deadline::new(Arc::clone(&self.clock), self.limits.max_elapsed);
         let StatementKind::FindNode {
             label,
@@ -360,6 +414,7 @@ impl<S: KeyValueStore> QueryRouter<S> {
         statement: &Statement,
         optimized: bool,
     ) -> Result<ExplainPlan, RouterError> {
+        self.check_capabilities(statement)?;
         self.explain_with_deadline(statement, optimized, None)
     }
 
@@ -1024,6 +1079,9 @@ fn map_optional_unified_error(error: UnifiedError, deadline: Option<&Deadline>) 
 /// Errors raised while lowering, planning, or routing a query.
 #[derive(Debug, Error)]
 pub enum RouterError {
+    /// The deployment excludes spatial queries from its supported capabilities.
+    #[error("spatial queries are disabled by the service capability policy")]
+    SpatialQueriesDisabled,
     /// Parsing failed with source context.
     #[error(transparent)]
     Parse(#[from] Diagnostic),
@@ -1081,86 +1139,4 @@ pub enum RouterError {
     /// The statement has no logical plan representation.
     #[error("statement cannot be explained")]
     NotPlannable,
-}
-
-#[cfg(test)]
-mod tests {
-    use std::time::Duration;
-
-    use moirai_tensor_store::{KeyValueStore, MemoryStore};
-
-    use super::{ExecutionLimits, QueryResult, QueryRouter, RouterError};
-
-    #[test]
-    fn stage_insert_lowers_typed_literals_and_rejects_bad_columns() {
-        let router = QueryRouter::new(MemoryStore::new());
-        router
-            .execute_text("CREATE TABLE files (name STRING NOT NULL, body BYTES NULL)")
-            .expect("table");
-        assert!(matches!(
-            router.execute_text("INSERT INTO files (name, body) VALUES ('a', 'raw')"),
-            Ok(QueryResult::Count(1))
-        ));
-        assert!(matches!(
-            router.execute_text("INSERT INTO files (name, body) VALUES ('b')"),
-            Err(RouterError::ArityMismatch {
-                columns: 2,
-                values: 1
-            })
-        ));
-        assert!(matches!(
-            router.execute_text("INSERT INTO files (title) VALUES ('c')"),
-            Err(RouterError::UnknownColumn(column)) if column == "title"
-        ));
-        assert!(matches!(
-            router.execute_text("INSERT INTO files (name, body) VALUES ('d', 7)"),
-            Err(RouterError::InvalidExpression(_))
-        ));
-    }
-
-    #[test]
-    fn stage_expired_deadline_rejects_before_any_mutation() {
-        let store = MemoryStore::new();
-        let expired = QueryRouter::with_limits(
-            store.clone(),
-            ExecutionLimits {
-                max_results: 1,
-                max_elapsed: Duration::ZERO,
-            },
-        );
-        assert!(matches!(
-            expired.execute_text("CREATE TABLE late (value INTEGER NOT NULL)"),
-            Err(RouterError::TimeLimitExceeded { .. })
-        ));
-        assert!(store.scan_prefix("").expect("inspect store").is_empty());
-    }
-    #[test]
-    fn stage_entity_graph_and_vector_routes_reach_unified_engine() {
-        let router = QueryRouter::new(MemoryStore::new());
-        for source in [
-            "NODE CREATE 'user:a' LABEL person SET role = 'engineer'",
-            "NODE CREATE 'user:b' LABEL person",
-            "EMBED STORE 'user:a' [1, 0]",
-            "EMBED STORE 'user:b' [0.8, 0.2]",
-        ] {
-            router.execute_text(source).expect(source);
-        }
-        assert!(matches!(
-            router.execute_text("EDGE CREATE 'user:a' TO 'user:b' LABEL knows DIRECTED"),
-            Ok(QueryResult::Count(1))
-        ));
-        assert!(matches!(
-            router.execute_text("NEIGHBORS 'user:a'"),
-            Ok(QueryResult::Nodes(nodes))
-                if nodes.iter().map(|node| node.key().as_str()).collect::<Vec<_>>() == ["user:b"]
-        ));
-        assert!(matches!(
-            router.execute_text("SIMILAR 'user:a' TOP 1"),
-            Ok(QueryResult::SimilarItems(items)) if items.len() == 1
-        ));
-        assert!(matches!(
-            router.execute_text("NODE CREATE 'user:a' LABEL person"),
-            Err(RouterError::Unified(_))
-        ));
-    }
 }

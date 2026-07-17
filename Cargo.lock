@@ -416,6 +416,7 @@ dependencies = [
  "moirai-tensor-store",
  "moirai-unified-engine",
  "moirai-vector-engine",
+ "serde_json",
  "thiserror",
 ]
 
