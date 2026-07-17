@@ -412,6 +412,7 @@ dependencies = [
  "moirai-observability",
  "moirai-query-language",
  "moirai-relational-engine",
+ "moirai-spatial-index",
  "moirai-tensor-store",
  "moirai-unified-engine",
  "moirai-vector-engine",

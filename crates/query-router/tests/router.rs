@@ -1,26 +1,117 @@
 #![allow(missing_docs)]
 
 use std::{
+    collections::BTreeMap,
     num::NonZeroUsize,
     sync::{
-        Arc,
+        Arc, Condvar, Mutex,
         atomic::{AtomicU64, Ordering},
     },
+    thread,
     time::Duration,
 };
 
+use moirai_core_types::{ScalarValue, TensorData};
 use moirai_observability::{
-    Correlation, CorrelationScope, EventName, InMemorySink, Observer, Outcome, SpanBoundary,
-    SpanName,
+    Correlation, CorrelationScope, EventName, InMemorySink, Layer, Observer, Operation, Outcome,
+    SpanBoundary, SpanName, SpanOutcome, SpanSpec,
 };
 use moirai_query_language::parse;
 use moirai_query_router::{
     ExecutionLimits, MonotonicClock, PlanStageKind, QueryResult, QueryRouter, RouterError,
 };
-use moirai_tensor_store::{KeyValueStore, MemoryStore};
+use moirai_tensor_store::{KeyValueStore, MemoryStore, StoreError, StoreMutation};
+use moirai_unified_engine::{EntityKey, UnifiedEngine};
 
 fn setup_router() -> QueryRouter<MemoryStore> {
     QueryRouter::new(MemoryStore::new())
+}
+
+#[derive(Debug, Default)]
+struct ScanGateState {
+    armed: bool,
+    captured: bool,
+    released: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct GatedStore {
+    inner: MemoryStore,
+    gate: Arc<(Mutex<ScanGateState>, Condvar)>,
+}
+
+impl GatedStore {
+    fn arm(&self) {
+        let (state, _) = self.gate.as_ref();
+        let mut state = state.lock().expect("scan gate");
+        state.armed = true;
+        state.captured = false;
+        state.released = false;
+    }
+
+    fn wait_until_captured(&self) {
+        let (state, changed) = self.gate.as_ref();
+        let mut state = state.lock().expect("scan gate");
+        while !state.captured {
+            state = changed.wait(state).expect("scan gate wait");
+        }
+    }
+
+    fn release(&self) {
+        let (state, changed) = self.gate.as_ref();
+        let mut state = state.lock().expect("scan gate");
+        state.released = true;
+        changed.notify_all();
+    }
+}
+
+impl KeyValueStore for GatedStore {
+    fn get(&self, key: &str) -> Result<Option<TensorData>, StoreError> {
+        self.inner.get(key)
+    }
+
+    fn put(&self, key: String, value: TensorData) -> Result<Option<TensorData>, StoreError> {
+        self.inner.put(key, value)
+    }
+
+    fn delete(&self, key: &str) -> Result<Option<TensorData>, StoreError> {
+        self.inner.delete(key)
+    }
+
+    fn scan_prefix(&self, prefix: &str) -> Result<Vec<(String, TensorData)>, StoreError> {
+        self.inner.scan_prefix(prefix)
+    }
+
+    fn scan_prefix_with_cancellation(
+        &self,
+        prefix: &str,
+        should_cancel: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<Vec<(String, TensorData)>>, StoreError> {
+        if should_cancel() {
+            return Ok(None);
+        }
+        let records = self.inner.scan_prefix(prefix)?;
+        if prefix == "unified/entity/" {
+            let (state, changed) = self.gate.as_ref();
+            let mut state = state.lock().map_err(|_| StoreError::LockPoisoned)?;
+            if state.armed {
+                state.armed = false;
+                state.captured = true;
+                changed.notify_all();
+                while !state.released {
+                    state = changed.wait(state).map_err(|_| StoreError::LockPoisoned)?;
+                }
+            }
+        }
+        Ok((!should_cancel()).then_some(records))
+    }
+
+    fn apply_batch(
+        &self,
+        mutations: &[StoreMutation],
+    ) -> Result<Vec<Option<TensorData>>, StoreError> {
+        self.inner.apply_batch(mutations)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -35,6 +126,80 @@ impl MonotonicClock for StepClock {
 }
 
 #[test]
+fn every_statement_form_reaches_its_engine_operation() {
+    let router = setup_router();
+    assert!(matches!(
+        router.execute_text("CREATE TABLE people (name STRING NOT NULL, age INTEGER NULL)"),
+        Ok(QueryResult::EmptyWrite)
+    ));
+    assert!(matches!(
+        router.execute_text("INSERT INTO people (name, age) VALUES ('Ada', 37)"),
+        Ok(QueryResult::Count(1))
+    ));
+    assert!(matches!(
+        router.execute_text("SELECT * FROM people WHERE age >= 21"),
+        Ok(QueryResult::Rows(rows)) if rows.len() == 1
+    ));
+    assert!(matches!(
+        router.execute_text("NODE CREATE 'user:alice' LABEL person SET role = 'engineer'"),
+        Ok(QueryResult::Nodes(nodes)) if nodes.len() == 1
+    ));
+    router
+        .execute_text("NODE CREATE 'user:bob' LABEL person SET role = 'manager'")
+        .expect("bob");
+    router
+        .execute_text("NODE CREATE 'user:carol' LABEL person SET role = 'engineer'")
+        .expect("carol");
+    for source in [
+        "EMBED STORE 'user:alice' [1, 0]",
+        "EMBED STORE 'user:bob' [0, 1]",
+        "EMBED STORE 'user:carol' [0.9, 0.1]",
+    ] {
+        assert!(matches!(
+            router.execute_text(source),
+            Ok(QueryResult::EmptyWrite)
+        ));
+    }
+    assert!(matches!(
+        router.execute_text("EDGE CREATE 'user:bob' TO 'user:carol' LABEL knows DIRECTED"),
+        Ok(QueryResult::Count(1))
+    ));
+    assert!(matches!(
+        router.execute_text("NEIGHBORS 'user:bob'"),
+        Ok(QueryResult::Nodes(nodes)) if nodes.len() == 1
+    ));
+    assert!(matches!(
+        router.execute_text("SIMILAR 'user:alice' TOP 2"),
+        Ok(QueryResult::SimilarItems(items)) if items.len() == 2
+    ));
+    router
+        .execute_text("NODE CREATE 'shape:point' LABEL shape SET x = 1, y = 1")
+        .expect("point geometry");
+    router
+        .execute_text(
+            "NODE CREATE 'shape:box' LABEL shape SET min_x = 2, min_y = 0, max_x = 3, max_y = 1",
+        )
+        .expect("box geometry");
+    assert!(matches!(
+        router.execute_text(
+            "SPATIAL INTERSECTS USING x, y, min_x, min_y, max_x, max_y BOUNDS [0, 0, 2, 2] LIMIT 5"
+        ),
+        Ok(QueryResult::Nodes(items))
+            if items.iter().map(|item| item.key().as_str()).collect::<Vec<_>>()
+                == vec!["shape:box", "shape:point"]
+    ));
+    let query = "FIND NODE person WHERE role = 'engineer' SIMILAR TO 'user:alice' CONNECTED TO 'user:bob' LIMIT 5";
+    assert!(matches!(
+        router.execute_text(query),
+        Ok(QueryResult::Unified(items)) if items.len() == 1
+    ));
+    assert!(matches!(
+        router.execute_text(&format!("EXPLAIN {query}")),
+        Ok(QueryResult::Plan(plan)) if plan.stages.len() == 5
+    ));
+}
+
+#[test]
 fn source_engine_errors_remain_typed() {
     let router = setup_router();
     router
@@ -45,6 +210,141 @@ fn source_engine_errors_remain_typed() {
         .expect_err("duplicate table");
     assert!(matches!(error, RouterError::Relational(_)));
     assert!(error.to_string().contains("already exists"));
+}
+
+#[test]
+fn invalid_spatial_fields_and_bounds_are_typed_without_scanning() {
+    let router = setup_router();
+    for source in [
+        "SPATIAL INTERSECTS USING x, x, min_x, min_y, max_x, max_y BOUNDS [0, 0, 1, 1] LIMIT 1",
+        "SPATIAL INTERSECTS USING x, y, min_x, min_y, max_x, max_y BOUNDS [2, 0, 1, 1] LIMIT 1",
+    ] {
+        assert!(matches!(
+            router.execute_text(source),
+            Err(RouterError::InvalidSpatialQuery(_))
+        ));
+    }
+}
+
+#[test]
+fn spatial_rebuild_span_is_nested_under_router_execution() {
+    let sink = Arc::new(InMemorySink::new(
+        NonZeroUsize::new(32).expect("non-zero capacity"),
+    ));
+    let observer = Observer::new(sink.clone()).expect("observer namespace");
+    let router = QueryRouter::with_limits_and_observer(
+        MemoryStore::new(),
+        ExecutionLimits::default(),
+        observer.clone(),
+    );
+    router
+        .execute_text("NODE CREATE 'shape:point' LABEL shape SET x = 1, y = 1")
+        .expect("point geometry");
+
+    let correlation = Correlation::request(observer.next_request_correlation());
+    let _correlation = CorrelationScope::enter(correlation);
+    let mut request = observer.start_span(
+        SpanSpec::new(SpanName::NetworkRequest, Layer::Network, Operation::Execute),
+        correlation,
+    );
+    let request_id = request.context().span_id();
+    router
+        .execute_text(
+            "SPATIAL INTERSECTS USING x, y, min_x, min_y, max_x, max_y BOUNDS [0, 0, 2, 2] LIMIT 5",
+        )
+        .expect("spatial query");
+    request.finish(SpanOutcome::Success);
+    drop(request);
+
+    let observations = sink.observations().expect("observation snapshot");
+    let router_start = observations
+        .iter()
+        .filter_map(moirai_observability::Observation::span)
+        .find(|span| {
+            span.name() == SpanName::RouterExecution
+                && span.boundary() == SpanBoundary::Started
+                && span.context().parent_span_id() == Some(request_id)
+        })
+        .expect("router child span");
+    let rebuild = observations
+        .iter()
+        .filter_map(moirai_observability::Observation::span)
+        .filter(|span| span.name() == SpanName::DerivedIndexRebuild)
+        .collect::<Vec<_>>();
+    assert_eq!(rebuild.len(), 2);
+    assert_eq!(rebuild[0].boundary(), SpanBoundary::Started);
+    assert_eq!(rebuild[1].boundary(), SpanBoundary::Finished);
+    assert_eq!(
+        rebuild[0].context().span_id(),
+        rebuild[1].context().span_id()
+    );
+    assert_eq!(
+        rebuild[0].context().parent_span_id(),
+        Some(router_start.context().span_id())
+    );
+}
+
+#[test]
+fn spatial_queries_materialize_the_same_snapshot_used_by_the_derived_index() {
+    let store = GatedStore::default();
+    let router = QueryRouter::new(store.clone());
+    router
+        .execute_text("NODE CREATE 'shape:point' LABEL shape SET x = 0, y = 0")
+        .expect("point");
+    router
+        .execute_text(
+            "NODE CREATE 'shape:box' LABEL shape SET min_x = -1, min_y = -1, max_x = 1, max_y = 1",
+        )
+        .expect("box");
+
+    for (key, replacement, expected_field, expected_value) in [
+        (
+            "shape:point",
+            BTreeMap::from([
+                ("x".to_owned(), ScalarValue::Int(50)),
+                ("y".to_owned(), ScalarValue::Int(50)),
+            ]),
+            "x",
+            ScalarValue::Int(0),
+        ),
+        (
+            "shape:box",
+            BTreeMap::from([
+                ("min_x".to_owned(), ScalarValue::Int(40)),
+                ("min_y".to_owned(), ScalarValue::Int(40)),
+                ("max_x".to_owned(), ScalarValue::Int(45)),
+                ("max_y".to_owned(), ScalarValue::Int(45)),
+            ]),
+            "min_x",
+            ScalarValue::Int(-1),
+        ),
+    ] {
+        store.arm();
+        thread::scope(|scope| {
+            let query = scope.spawn(|| {
+                router.execute_text(
+                    "SPATIAL INTERSECTS USING x, y, min_x, min_y, max_x, max_y BOUNDS [-2, -2, 2, 2] LIMIT 5",
+                )
+            });
+            store.wait_until_captured();
+            UnifiedEngine::new(store.clone())
+                .update_properties(&EntityKey::new(key).expect("key"), replacement)
+                .expect("concurrent geometry update");
+            store.release();
+            let result = query.join().expect("query thread").expect("spatial query");
+            let QueryResult::Nodes(nodes) = result else {
+                panic!("expected spatial nodes");
+            };
+            let entity = nodes
+                .iter()
+                .find(|entity| entity.key().as_str() == key)
+                .expect("snapshot match");
+            assert_eq!(
+                entity.properties().get(expected_field),
+                Some(&expected_value)
+            );
+        });
+    }
 }
 
 #[test]
@@ -64,6 +364,58 @@ fn textual_and_programmatic_execution_are_equivalent() {
         router.execute(&ast).expect("programmatic"),
         router.execute_text(source).expect("textual")
     );
+}
+
+#[test]
+fn result_and_time_limits_are_structured_errors() {
+    let store = MemoryStore::new();
+    let bounded = QueryRouter::with_limits(
+        store.clone(),
+        ExecutionLimits {
+            max_results: 1,
+            max_elapsed: Duration::from_secs(1),
+        },
+    );
+    bounded
+        .execute_text("NODE CREATE 'user:a' LABEL person")
+        .expect("entity");
+    bounded
+        .execute_text("EMBED STORE 'user:a' [1, 0]")
+        .expect("embedding");
+    assert!(matches!(
+        bounded.execute_text("SIMILAR 'user:a' TOP 2"),
+        Err(RouterError::ResultLimitExceeded {
+            requested: 2,
+            limit: 1
+        })
+    ));
+    assert!(matches!(
+        bounded.execute_text(
+            "SPATIAL INTERSECTS USING x, y, min_x, min_y, max_x, max_y BOUNDS [0, 0, 1, 1] LIMIT 2"
+        ),
+        Err(RouterError::ResultLimitExceeded {
+            requested: 2,
+            limit: 1
+        })
+    ));
+
+    let immediate = QueryRouter::with_limits(
+        store,
+        ExecutionLimits {
+            max_results: 1,
+            max_elapsed: Duration::ZERO,
+        },
+    );
+    assert!(matches!(
+        immediate.execute_text("NEIGHBORS 'user:a'"),
+        Err(RouterError::TimeLimitExceeded { .. })
+    ));
+    assert!(matches!(
+        immediate.execute_text(
+            "SPATIAL INTERSECTS USING x, y, min_x, min_y, max_x, max_y BOUNDS [0, 0, 1, 1] LIMIT 1"
+        ),
+        Err(RouterError::TimeLimitExceeded { .. })
+    ));
 }
 
 #[test]

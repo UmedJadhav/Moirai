@@ -9,7 +9,7 @@ use std::{
 use moirai_core_types::{DenseVector, FiniteF64, ScalarValue, TensorDataError, VectorError};
 use moirai_observability::{
     EventName, Labels, Layer, Measurement, MetricName, Observation, Observer, Operation, Outcome,
-    SpanGuard, SpanName, SpanOutcome, SpanSpec, current_correlation, duration_micros,
+    SpanGuard, SpanName, SpanOutcome, SpanSpec, Subject, current_correlation, duration_micros,
 };
 use moirai_query_language::{
     Assignment, AstColumnType, BinaryOp, ColumnDef, Diagnostic, Expr, ExprKind, Literal,
@@ -18,6 +18,7 @@ use moirai_query_language::{
 use moirai_relational_engine::{
     Column, ColumnType, Condition, RelationalEngine, RelationalError, Row, Schema, StoredRow,
 };
+use moirai_spatial_index::{BoundingBox, SpatialError, SpatialIndex};
 use moirai_tensor_store::KeyValueStore;
 use moirai_unified_engine::{
     CombinedOrder, CombinedQuery, Entity, EntityKey, PropertyFilter, UnifiedEngine, UnifiedError,
@@ -551,9 +552,11 @@ impl<S: KeyValueStore> QueryRouter<S> {
                         .map_err(|error| map_unified_error(error, deadline))?,
                 ))
             }
-            StatementKind::SpatialIntersects { .. } => Err(RouterError::InvalidSpatialQuery(
-                "spatial routing arrives in a later course lesson".into(),
-            )),
+            StatementKind::SpatialIntersects {
+                fields,
+                bounds,
+                limit,
+            } => self.spatial_intersects(fields, *bounds, *limit, deadline),
             StatementKind::FindNode {
                 label,
                 filter,
@@ -711,6 +714,66 @@ impl<S: KeyValueStore> QueryRouter<S> {
                 .map_err(|error| map_unified_error(error, context.deadline))?
                 .into_results(),
         ))
+    }
+
+    fn spatial_intersects(
+        &self,
+        fields: &[String; 6],
+        bounds: [f64; 4],
+        limit: usize,
+        deadline: &Deadline,
+    ) -> Result<QueryResult, RouterError> {
+        self.ensure_result_limit(limit)?;
+        let query = BoundingBox::new(bounds[0], bounds[1], bounds[2], bounds[3])
+            .map_err(|error| RouterError::InvalidSpatialQuery(error.to_string()))?;
+        let mut index = SpatialIndex::with_geometry_fields(
+            fields[0].clone(),
+            fields[1].clone(),
+            fields[2].clone(),
+            fields[3].clone(),
+            fields[4].clone(),
+            fields[5].clone(),
+        )
+        .map_err(|error| RouterError::InvalidSpatialQuery(error.to_string()))?;
+        let entities = self
+            .unified
+            .entities_with_cancellation(|| deadline.expired())
+            .map_err(|error| map_unified_error(error, deadline))?;
+        let mut rebuild_span = self.observer.start_span(
+            SpanSpec::new(
+                SpanName::DerivedIndexRebuild,
+                Layer::Index,
+                Operation::Rebuild,
+            )
+            .with_subject(Subject::SpatialIndex),
+            current_correlation(),
+        );
+        index
+            .rebuild_from_entities_with_cancellation(&entities, 0, || deadline.expired())
+            .map_err(|error| map_spatial_error(error, deadline))?;
+        rebuild_span.finish(SpanOutcome::Success);
+        drop(rebuild_span);
+        let mut entities_by_key = BTreeMap::new();
+        for entity in entities {
+            if deadline.expired() {
+                return Err(deadline.error());
+            }
+            entities_by_key.insert(entity.key().clone(), entity);
+        }
+        index
+            .intersecting_limited_with_cancellation(query, limit, || deadline.expired())
+            .map_err(|error| map_spatial_error(error, deadline))?
+            .into_iter()
+            .map(|(key, _)| {
+                if deadline.expired() {
+                    return Err(deadline.error());
+                }
+                entities_by_key
+                    .remove(&key)
+                    .ok_or_else(|| RouterError::SpatialSourceChanged(key.as_str().to_owned()))
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(QueryResult::Nodes)
     }
 
     fn ensure_result_limit(&self, requested: usize) -> Result<(), RouterError> {
@@ -938,6 +1001,18 @@ fn map_unified_error(error: UnifiedError, deadline: &Deadline) -> RouterError {
     }
 }
 
+fn map_spatial_error(error: SpatialError, deadline: &Deadline) -> RouterError {
+    if matches!(
+        error,
+        SpatialError::ExecutionInterrupted
+            | SpatialError::Unified(UnifiedError::ExecutionInterrupted)
+    ) {
+        deadline.error()
+    } else {
+        RouterError::Spatial(error)
+    }
+}
+
 fn map_optional_unified_error(error: UnifiedError, deadline: Option<&Deadline>) -> RouterError {
     if matches!(error, UnifiedError::ExecutionInterrupted) {
         deadline.map_or(RouterError::Unified(error), Deadline::error)
@@ -958,6 +1033,12 @@ pub enum RouterError {
     /// Unified execution failed.
     #[error(transparent)]
     Unified(#[from] UnifiedError),
+    /// Spatial geometry validation or execution failed.
+    #[error(transparent)]
+    Spatial(#[from] SpatialError),
+    /// An authoritative entity disappeared between index rebuild and materialization.
+    #[error("spatial source entity `{0}` changed during query execution")]
+    SpatialSourceChanged(String),
     /// Tensor value construction failed.
     #[error(transparent)]
     Tensor(#[from] TensorDataError),
