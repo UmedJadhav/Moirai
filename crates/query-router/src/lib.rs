@@ -12,10 +12,11 @@ use moirai_observability::{
     SpanGuard, SpanName, SpanOutcome, SpanSpec, current_correlation, duration_micros,
 };
 use moirai_query_language::{
-    AstColumnType, ColumnDef, Diagnostic, Literal, LiteralKind, Statement, StatementKind, parse,
+    AstColumnType, BinaryOp, ColumnDef, Diagnostic, Expr, ExprKind, Literal, LiteralKind,
+    Statement, StatementKind, UnaryOp, parse,
 };
 use moirai_relational_engine::{
-    Column, ColumnType, RelationalEngine, RelationalError, Row, Schema, StoredRow,
+    Column, ColumnType, Condition, RelationalEngine, RelationalError, Row, Schema, StoredRow,
 };
 use moirai_tensor_store::KeyValueStore;
 use thiserror::Error;
@@ -231,8 +232,24 @@ impl<S: KeyValueStore> QueryRouter<S> {
                 columns,
                 values,
             } => self.insert(table, columns, values, deadline),
-            StatementKind::Select { .. }
-            | StatementKind::NodeCreate { .. }
+            StatementKind::Select { table, filter } => {
+                let condition = filter
+                    .as_ref()
+                    .map(lower_condition)
+                    .transpose()?
+                    .unwrap_or(Condition::True);
+                Ok(QueryResult::Rows(
+                    self.relational
+                        .select_limited_with_cancellation(
+                            table,
+                            &condition,
+                            self.limits.max_results,
+                            || deadline.expired(),
+                        )
+                        .map_err(|error| map_relational_error(error, deadline))?,
+                ))
+            }
+            StatementKind::NodeCreate { .. }
             | StatementKind::EdgeCreate { .. }
             | StatementKind::Neighbors { .. }
             | StatementKind::EmbedStore { .. }
@@ -355,6 +372,106 @@ fn lower_typed_literal(value: &Literal, kind: ColumnType) -> Result<ScalarValue,
         };
     }
     lower_literal(value)
+}
+
+fn lower_condition(expression: &Expr) -> Result<Condition, RouterError> {
+    match &expression.kind {
+        ExprKind::Literal(Literal {
+            kind: LiteralKind::Bool(true),
+            ..
+        }) => Ok(Condition::True),
+        ExprKind::Literal(Literal {
+            kind: LiteralKind::Bool(false),
+            ..
+        }) => Ok(Condition::Not(Box::new(Condition::True))),
+        ExprKind::Unary {
+            op: UnaryOp::Not,
+            expr,
+        } => Ok(Condition::Not(Box::new(lower_condition(expr)?))),
+        ExprKind::Binary {
+            left,
+            op: BinaryOp::And,
+            right,
+        } => Ok(Condition::And(vec![
+            lower_condition(left)?,
+            lower_condition(right)?,
+        ])),
+        ExprKind::Binary {
+            left,
+            op: BinaryOp::Or,
+            right,
+        } => Ok(Condition::Or(vec![
+            lower_condition(left)?,
+            lower_condition(right)?,
+        ])),
+        ExprKind::Binary { left, op, right } => lower_comparison(left, *op, right),
+        _ => Err(RouterError::InvalidExpression(
+            "expected a Boolean condition".into(),
+        )),
+    }
+}
+
+fn lower_comparison(left: &Expr, op: BinaryOp, right: &Expr) -> Result<Condition, RouterError> {
+    let (column, value, op) = match (&left.kind, &right.kind) {
+        (ExprKind::Identifier(column), _) => (column.clone(), expression_literal(right)?, op),
+        (_, ExprKind::Identifier(column)) => (
+            column.clone(),
+            expression_literal(left)?,
+            reverse_comparison(op)?,
+        ),
+        _ => {
+            return Err(RouterError::InvalidExpression(
+                "comparison requires one identifier and one literal".into(),
+            ));
+        }
+    };
+    Ok(match op {
+        BinaryOp::Equal => Condition::Equal { column, value },
+        BinaryOp::Less => Condition::LessThan { column, value },
+        BinaryOp::LessEqual => Condition::LessThanOrEqual { column, value },
+        BinaryOp::Greater => Condition::GreaterThan { column, value },
+        BinaryOp::GreaterEqual => Condition::GreaterThanOrEqual { column, value },
+        BinaryOp::And | BinaryOp::Or => {
+            return Err(RouterError::InvalidExpression(
+                "Boolean operator used as comparison".into(),
+            ));
+        }
+    })
+}
+
+fn reverse_comparison(operator: BinaryOp) -> Result<BinaryOp, RouterError> {
+    Ok(match operator {
+        BinaryOp::Equal => BinaryOp::Equal,
+        BinaryOp::Less => BinaryOp::Greater,
+        BinaryOp::LessEqual => BinaryOp::GreaterEqual,
+        BinaryOp::Greater => BinaryOp::Less,
+        BinaryOp::GreaterEqual => BinaryOp::LessEqual,
+        BinaryOp::And | BinaryOp::Or => {
+            return Err(RouterError::InvalidExpression(
+                "Boolean operator used as comparison".into(),
+            ));
+        }
+    })
+}
+
+fn expression_literal(expression: &Expr) -> Result<ScalarValue, RouterError> {
+    match &expression.kind {
+        ExprKind::Literal(value) => lower_literal(value),
+        ExprKind::Unary {
+            op: UnaryOp::Negate,
+            expr,
+        } => match expression_literal(expr)? {
+            ScalarValue::Int(value) => value
+                .checked_neg()
+                .map(ScalarValue::Int)
+                .ok_or_else(|| RouterError::InvalidExpression("integer negation overflow".into())),
+            ScalarValue::Float(value) => Ok(ScalarValue::Float(FiniteF64::new(-value.get())?)),
+            _ => Err(RouterError::InvalidExpression(
+                "negation requires a numeric literal".into(),
+            )),
+        },
+        _ => Err(RouterError::InvalidExpression("expected literal".into())),
+    }
 }
 
 fn map_relational_error(error: RelationalError, deadline: &Deadline) -> RouterError {

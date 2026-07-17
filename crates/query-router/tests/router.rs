@@ -1,11 +1,12 @@
 #![allow(missing_docs)]
 
-use std::{num::NonZeroUsize, sync::Arc};
+use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
 use moirai_observability::{
     Correlation, CorrelationScope, EventName, InMemorySink, Observer, Outcome, SpanBoundary,
     SpanName,
 };
+use moirai_query_language::parse;
 use moirai_query_router::{ExecutionLimits, QueryResult, QueryRouter, RouterError};
 use moirai_tensor_store::MemoryStore;
 
@@ -24,6 +25,51 @@ fn source_engine_errors_remain_typed() {
         .expect_err("duplicate table");
     assert!(matches!(error, RouterError::Relational(_)));
     assert!(error.to_string().contains("already exists"));
+}
+
+#[test]
+fn textual_and_programmatic_execution_are_equivalent() {
+    let router = setup_router();
+    router
+        .execute_text("CREATE TABLE numbers (value INTEGER NOT NULL)")
+        .expect("table");
+    for value in [1, 2, 3] {
+        router
+            .execute_text(&format!("INSERT INTO numbers (value) VALUES ({value})"))
+            .expect("insert");
+    }
+    let source = "SELECT * FROM numbers WHERE value >= 2";
+    let ast = parse(source).expect("parse");
+    assert_eq!(
+        router.execute(&ast).expect("programmatic"),
+        router.execute_text(source).expect("textual")
+    );
+}
+
+#[test]
+fn select_materialization_is_bounded_by_router_limit() {
+    let router = QueryRouter::with_limits(
+        MemoryStore::new(),
+        ExecutionLimits {
+            max_results: 2,
+            max_elapsed: Duration::from_secs(1),
+        },
+    );
+    router
+        .execute_text("CREATE TABLE numbers (value INTEGER NOT NULL)")
+        .expect("table");
+    for value in 0..10 {
+        router
+            .execute_text(&format!("INSERT INTO numbers (value) VALUES ({value})"))
+            .expect("insert");
+    }
+    let QueryResult::Rows(rows) = router
+        .execute_text("SELECT * FROM numbers")
+        .expect("select")
+    else {
+        panic!("expected rows");
+    };
+    assert_eq!(rows.len(), 2);
 }
 
 #[test]
