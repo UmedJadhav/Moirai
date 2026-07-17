@@ -405,6 +405,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "moirai-query-router"
+version = "0.1.0"
+dependencies = [
+ "moirai-core-types",
+ "moirai-observability",
+ "moirai-query-language",
+ "moirai-relational-engine",
+ "moirai-tensor-store",
+ "thiserror",
+]
+
+[[package]]
 name = "moirai-relational-engine"
 version = "0.1.0"
 dependencies = [

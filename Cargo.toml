@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/core-types", "crates/tensor-store", "crates/relational-engine", "crates/graph-engine", "crates/vector-engine", "crates/unified-engine", "crates/query-language", "crates/observability", "crates/security-audit", "crates/spatial-index"]
+members = ["crates/core-types", "crates/tensor-store", "crates/relational-engine", "crates/graph-engine", "crates/vector-engine", "crates/unified-engine", "crates/query-language", "crates/observability", "crates/security-audit", "crates/spatial-index", "crates/query-router"]
 exclude = ["fuzz"]
 resolver = "3"
 
@@ -12,6 +12,9 @@ publish = false
 
 [workspace.dependencies]
 moirai-core-types = { path = "crates/core-types" }
+moirai-observability = { path = "crates/observability" }
+moirai-query-language = { path = "crates/query-language" }
+moirai-relational-engine = { path = "crates/relational-engine" }
 moirai-tensor-store = { path = "crates/tensor-store" }
 moirai-unified-engine = { path = "crates/unified-engine" }
 moirai-vector-engine = { path = "crates/vector-engine" }
