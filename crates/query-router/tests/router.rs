@@ -8,7 +8,7 @@ use moirai_observability::{
 };
 use moirai_query_language::parse;
 use moirai_query_router::{ExecutionLimits, QueryResult, QueryRouter, RouterError};
-use moirai_tensor_store::MemoryStore;
+use moirai_tensor_store::{KeyValueStore, MemoryStore};
 
 fn setup_router() -> QueryRouter<MemoryStore> {
     QueryRouter::new(MemoryStore::new())
@@ -43,6 +43,29 @@ fn textual_and_programmatic_execution_are_equivalent() {
     assert_eq!(
         router.execute(&ast).expect("programmatic"),
         router.execute_text(source).expect("textual")
+    );
+}
+
+#[test]
+fn expired_write_admission_does_not_mutate_storage() {
+    let store = MemoryStore::new();
+    let immediate = QueryRouter::with_limits(
+        store.clone(),
+        ExecutionLimits {
+            max_results: 1,
+            max_elapsed: Duration::ZERO,
+        },
+    );
+
+    assert!(matches!(
+        immediate.execute_text("NODE CREATE 'user:late' LABEL person"),
+        Err(RouterError::TimeLimitExceeded { .. })
+    ));
+    assert!(
+        store
+            .scan_prefix("unified/entity/")
+            .expect("inspect store")
+            .is_empty()
     );
 }
 

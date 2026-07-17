@@ -6,19 +6,21 @@ use std::{
     time::{Duration, Instant},
 };
 
-use moirai_core_types::{FiniteF64, ScalarValue, TensorDataError};
+use moirai_core_types::{DenseVector, FiniteF64, ScalarValue, TensorDataError, VectorError};
 use moirai_observability::{
     EventName, Labels, Layer, Measurement, MetricName, Observation, Observer, Operation, Outcome,
     SpanGuard, SpanName, SpanOutcome, SpanSpec, current_correlation, duration_micros,
 };
 use moirai_query_language::{
-    AstColumnType, BinaryOp, ColumnDef, Diagnostic, Expr, ExprKind, Literal, LiteralKind,
-    Statement, StatementKind, UnaryOp, parse,
+    Assignment, AstColumnType, BinaryOp, ColumnDef, Diagnostic, Expr, ExprKind, Literal,
+    LiteralKind, Statement, StatementKind, UnaryOp, parse,
 };
 use moirai_relational_engine::{
     Column, ColumnType, Condition, RelationalEngine, RelationalError, Row, Schema, StoredRow,
 };
 use moirai_tensor_store::KeyValueStore;
+use moirai_unified_engine::{Entity, EntityKey, UnifiedEngine, UnifiedError, UnifiedResult};
+use moirai_vector_engine::Embedding;
 use thiserror::Error;
 
 /// A routed query result with stable categories for callers.
@@ -26,8 +28,16 @@ use thiserror::Error;
 pub enum QueryResult {
     /// Relational rows.
     Rows(Vec<StoredRow>),
+    /// Entity nodes.
+    Nodes(Vec<Entity>),
+    /// Entity-key paths.
+    Paths(Vec<Vec<EntityKey>>),
+    /// Vector-ranked items.
+    SimilarItems(Vec<UnifiedResult>),
     /// An affected-record count.
     Count(usize),
+    /// Combined structured, graph, and vector results.
+    Unified(Vec<UnifiedResult>),
     /// A successful write without a payload.
     EmptyWrite,
 }
@@ -79,6 +89,7 @@ impl Default for ExecutionLimits {
 #[derive(Debug, Clone)]
 pub struct QueryRouter<S> {
     relational: RelationalEngine<S>,
+    unified: UnifiedEngine<S>,
     limits: ExecutionLimits,
     observer: Observer,
     clock: Arc<dyn MonotonicClock>,
@@ -150,7 +161,8 @@ impl<S: KeyValueStore> QueryRouter<S> {
         clock: Arc<dyn MonotonicClock>,
     ) -> Self {
         Self {
-            relational: RelationalEngine::new(store),
+            relational: RelationalEngine::new(store.clone()),
+            unified: UnifiedEngine::new(store),
             limits,
             observer,
             clock,
@@ -249,16 +261,63 @@ impl<S: KeyValueStore> QueryRouter<S> {
                         .map_err(|error| map_relational_error(error, deadline))?,
                 ))
             }
-            StatementKind::NodeCreate { .. }
-            | StatementKind::EdgeCreate { .. }
-            | StatementKind::Neighbors { .. }
-            | StatementKind::EmbedStore { .. }
-            | StatementKind::Similar { .. }
-            | StatementKind::SpatialIntersects { .. }
-            | StatementKind::FindNode { .. }
-            | StatementKind::Explain(_) => Err(RouterError::InvalidExpression(
-                "entity statements arrive in a later course lesson".into(),
+            StatementKind::NodeCreate {
+                key,
+                label,
+                properties,
+            } => self.create_node(key, label, properties, deadline),
+            StatementKind::EdgeCreate {
+                from,
+                to,
+                label,
+                directed,
+            } => {
+                self.unified
+                    .connect_with_cancellation(
+                        &EntityKey::new(from.clone())?,
+                        &EntityKey::new(to.clone())?,
+                        label.clone(),
+                        *directed,
+                        || deadline.expired(),
+                    )
+                    .map_err(|error| map_unified_error(error, deadline))?;
+                Ok(QueryResult::Count(1))
+            }
+            StatementKind::Neighbors { key } => Ok(QueryResult::Nodes(
+                self.unified
+                    .neighbors_with_cancellation(&EntityKey::new(key.clone())?, || {
+                        deadline.expired()
+                    })
+                    .map_err(|error| map_unified_error(error, deadline))?,
             )),
+            StatementKind::EmbedStore { key, values } => {
+                self.unified
+                    .set_embedding_with_cancellation(
+                        &EntityKey::new(key.clone())?,
+                        Embedding::Dense(DenseVector::new(values.clone())?),
+                        || deadline.expired(),
+                    )
+                    .map_err(|error| map_unified_error(error, deadline))?;
+                Ok(QueryResult::EmptyWrite)
+            }
+            StatementKind::Similar { key, top } => {
+                self.ensure_result_limit(*top)?;
+                Ok(QueryResult::SimilarItems(
+                    self.unified
+                        .find_similar_with_cancellation(&EntityKey::new(key.clone())?, *top, || {
+                            deadline.expired()
+                        })
+                        .map_err(|error| map_unified_error(error, deadline))?,
+                ))
+            }
+            StatementKind::SpatialIntersects { .. } => Err(RouterError::InvalidSpatialQuery(
+                "spatial routing arrives in a later course lesson".into(),
+            )),
+            StatementKind::FindNode { .. } | StatementKind::Explain(_) => {
+                Err(RouterError::InvalidExpression(
+                    "combined planning arrives in a later course lesson".into(),
+                ))
+            }
         }
     }
 
@@ -338,6 +397,44 @@ impl<S: KeyValueStore> QueryRouter<S> {
             .insert_batch_with_cancellation(table, vec![row], || deadline.expired())
             .map_err(|error| map_relational_error(error, deadline))?;
         Ok(QueryResult::Count(1))
+    }
+
+    fn create_node(
+        &self,
+        key: &str,
+        label: &str,
+        properties: &[Assignment],
+        deadline: &Deadline,
+    ) -> Result<QueryResult, RouterError> {
+        let properties = properties
+            .iter()
+            .map(|assignment| {
+                lower_literal(&assignment.value).map(|value| (assignment.name.clone(), value))
+            })
+            .collect::<Result<BTreeMap<_, _>, _>>()?;
+        let entity = self
+            .unified
+            .create_with_cancellation(
+                EntityKey::new(key.to_owned())?,
+                label.to_owned(),
+                properties,
+                None,
+                None,
+                || deadline.expired(),
+            )
+            .map_err(|error| map_unified_error(error, deadline))?;
+        Ok(QueryResult::Nodes(vec![entity]))
+    }
+
+    fn ensure_result_limit(&self, requested: usize) -> Result<(), RouterError> {
+        if requested > self.limits.max_results {
+            Err(RouterError::ResultLimitExceeded {
+                requested,
+                limit: self.limits.max_results,
+            })
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -482,6 +579,14 @@ fn map_relational_error(error: RelationalError, deadline: &Deadline) -> RouterEr
     }
 }
 
+fn map_unified_error(error: UnifiedError, deadline: &Deadline) -> RouterError {
+    if matches!(error, UnifiedError::ExecutionInterrupted) {
+        deadline.error()
+    } else {
+        RouterError::Unified(error)
+    }
+}
+
 /// Errors raised while lowering, planning, or routing a query.
 #[derive(Debug, Error)]
 pub enum RouterError {
@@ -491,9 +596,15 @@ pub enum RouterError {
     /// Relational execution failed.
     #[error(transparent)]
     Relational(#[from] RelationalError),
+    /// Unified execution failed.
+    #[error(transparent)]
+    Unified(#[from] UnifiedError),
     /// Tensor value construction failed.
     #[error(transparent)]
     Tensor(#[from] TensorDataError),
+    /// Vector construction failed.
+    #[error(transparent)]
+    Vector(#[from] VectorError),
     /// Insert columns and values have different lengths.
     #[error("insert has {columns} columns but {values} values")]
     ArityMismatch {
@@ -579,5 +690,34 @@ mod tests {
             Err(RouterError::TimeLimitExceeded { .. })
         ));
         assert!(store.scan_prefix("").expect("inspect store").is_empty());
+    }
+    #[test]
+    fn stage_entity_graph_and_vector_routes_reach_unified_engine() {
+        let router = QueryRouter::new(MemoryStore::new());
+        for source in [
+            "NODE CREATE 'user:a' LABEL person SET role = 'engineer'",
+            "NODE CREATE 'user:b' LABEL person",
+            "EMBED STORE 'user:a' [1, 0]",
+            "EMBED STORE 'user:b' [0.8, 0.2]",
+        ] {
+            router.execute_text(source).expect(source);
+        }
+        assert!(matches!(
+            router.execute_text("EDGE CREATE 'user:a' TO 'user:b' LABEL knows DIRECTED"),
+            Ok(QueryResult::Count(1))
+        ));
+        assert!(matches!(
+            router.execute_text("NEIGHBORS 'user:a'"),
+            Ok(QueryResult::Nodes(nodes))
+                if nodes.iter().map(|node| node.key().as_str()).collect::<Vec<_>>() == ["user:b"]
+        ));
+        assert!(matches!(
+            router.execute_text("SIMILAR 'user:a' TOP 1"),
+            Ok(QueryResult::SimilarItems(items)) if items.len() == 1
+        ));
+        assert!(matches!(
+            router.execute_text("NODE CREATE 'user:a' LABEL person"),
+            Err(RouterError::Unified(_))
+        ));
     }
 }

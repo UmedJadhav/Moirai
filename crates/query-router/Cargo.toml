@@ -13,6 +13,8 @@ moirai-query-language.workspace = true
 moirai-observability.workspace = true
 moirai-relational-engine.workspace = true
 moirai-tensor-store.workspace = true
+moirai-unified-engine.workspace = true
+moirai-vector-engine.workspace = true
 thiserror.workspace = true
 
 [lints]

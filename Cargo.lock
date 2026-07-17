@@ -413,6 +413,8 @@ dependencies = [
  "moirai-query-language",
  "moirai-relational-engine",
  "moirai-tensor-store",
+ "moirai-unified-engine",
+ "moirai-vector-engine",
  "thiserror",
 ]
 
