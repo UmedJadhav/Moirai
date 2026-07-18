@@ -1,0 +1,18 @@
+[package]
+name = "moirai-durable-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Transactional write-ahead logging, snapshots, and recovery for Moirai"
+
+[dependencies]
+moirai-core-types.workspace = true
+moirai-tensor-store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

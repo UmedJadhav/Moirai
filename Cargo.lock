@@ -374,6 +374,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "moirai-durable-store"
+version = "0.1.0"
+dependencies = [
+ "moirai-core-types",
+ "moirai-tensor-store",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "moirai-graph-engine"
 version = "0.1.0"
 dependencies = [
