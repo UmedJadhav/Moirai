@@ -1,7 +1,7 @@
 //! Single-writer transactions with framed write-ahead logging and snapshots.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -31,6 +31,10 @@ const CRC_BYTES: usize = 4;
 const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum encoded WAL body produced for one write transaction.
 pub const MAX_TRANSACTION_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum serialized size of the authoritative record state.
+pub const MAX_DATABASE_STATE_BYTES: u64 = 512 * 1024 * 1024;
+/// Maximum valid WAL bytes following the installed snapshot position.
+pub const MAX_WAL_BYTES_AFTER_RECOVERY_FLOOR: u64 = 512 * 1024 * 1024;
 const WAL_FILE: &str = "store.wal";
 const WAL_RECOVERY_FILE: &str = "store.wal.recovery.tmp";
 
@@ -253,8 +257,23 @@ struct Shared {
     poisoned: AtomicBool,
     next_transaction_id: AtomicU64,
     wal_position: AtomicU64,
+    recovery_floor: AtomicU64,
+    resource_limits: ResourceLimits,
     durability: DurabilityLevel,
     _lease: DirectoryLease,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ResourceLimits {
+    database_state_bytes: u64,
+    wal_bytes_after_recovery_floor: u64,
+}
+
+impl ResourceLimits {
+    const PRODUCTION: Self = Self {
+        database_state_bytes: MAX_DATABASE_STATE_BYTES,
+        wal_bytes_after_recovery_floor: MAX_WAL_BYTES_AFTER_RECOVERY_FLOOR,
+    };
 }
 
 static OPEN_DIRECTORIES: OnceLock<Mutex<BTreeSet<PathBuf>>> = OnceLock::new();
@@ -422,7 +441,7 @@ impl DurableStore {
         durability: DurabilityLevel,
         file_system: FileSystem,
     ) -> Result<(Self, RecoveryReport), DurableError> {
-        Self::open_with_file_system_inner(root, durability, file_system)
+        Self::open_with_file_system_inner(root, durability, file_system, ResourceLimits::PRODUCTION)
     }
 
     #[allow(
@@ -433,6 +452,7 @@ impl DurableStore {
         root: impl AsRef<Path>,
         durability: DurabilityLevel,
         file_system: FileSystem,
+        resource_limits: ResourceLimits,
     ) -> Result<(Self, RecoveryReport), DurableError> {
         let root = root.as_ref().to_path_buf();
         prepare_store_directory(&root)?;
@@ -456,6 +476,11 @@ impl DurableStore {
         if !wal_existed {
             file_system.sync_directory(&root)?;
         }
+        ensure_wal_extent_within_limit(
+            wal_length,
+            0,
+            resource_limits.wal_bytes_after_recovery_floor,
+        )?;
         let start = 0;
         wal.seek(SeekFrom::Start(start))?;
         let mut tail = Vec::new();
@@ -464,6 +489,14 @@ impl DurableStore {
         for frame in &decoded.frames {
             memory.apply_batch(&frame.mutations)?;
         }
+        let recovered_records = memory
+            .scan_prefix("")?
+            .into_iter()
+            .collect::<BTreeMap<_, _>>();
+        ensure_database_state_within_limit(
+            &recovered_records,
+            resource_limits.database_state_bytes,
+        )?;
         let valid_wal_bytes = start
             .checked_add(
                 u64::try_from(decoded.valid_bytes).map_err(|_| DurableError::SizeOverflow)?,
@@ -492,6 +525,8 @@ impl DurableStore {
                 poisoned: AtomicBool::new(false),
                 next_transaction_id: AtomicU64::new(next_id),
                 wal_position: AtomicU64::new(valid_wal_bytes),
+                recovery_floor: AtomicU64::new(0),
+                resource_limits,
                 durability,
                 _lease: lease,
             }),
@@ -760,6 +795,65 @@ fn corrupt(frames: Vec<WalFrame>, valid_bytes: usize) -> DecodedFrames {
     }
 }
 
+#[derive(Default)]
+struct CountingWriter {
+    bytes: u64,
+}
+
+impl Write for CountingWriter {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        let bytes = u64::try_from(buffer.len())
+            .map_err(|_| io::Error::other("serialized state size overflow"))?;
+        self.bytes = self
+            .bytes
+            .checked_add(bytes)
+            .ok_or_else(|| io::Error::other("serialized state size overflow"))?;
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn serialized_database_state_bytes<T: Serialize + ?Sized>(
+    records: &T,
+) -> Result<u64, DurableError> {
+    let mut writer = CountingWriter::default();
+    serde_json::to_writer(&mut writer, records)?;
+    Ok(writer.bytes)
+}
+
+fn ensure_database_state_bytes_within_limit(bytes: u64, maximum: u64) -> Result<(), DurableError> {
+    if bytes > maximum {
+        return Err(DurableError::DatabaseStateTooLarge { bytes, maximum });
+    }
+    Ok(())
+}
+
+fn ensure_database_state_within_limit(
+    records: &BTreeMap<String, TensorData>,
+    maximum: u64,
+) -> Result<(), DurableError> {
+    let ordered_records = records.iter().collect::<Vec<_>>();
+    let bytes = serialized_database_state_bytes(&ordered_records)?;
+    ensure_database_state_bytes_within_limit(bytes, maximum)
+}
+
+fn ensure_wal_extent_within_limit(
+    wal_position: u64,
+    recovery_floor: u64,
+    maximum: u64,
+) -> Result<(), DurableError> {
+    let extent = wal_position
+        .checked_sub(recovery_floor)
+        .ok_or(DurableError::SizeOverflow)?;
+    if extent > maximum {
+        return Err(DurableError::WalLimitExceeded);
+    }
+    Ok(())
+}
+
 #[allow(clippy::trivially_copy_pass_by_ref)]
 fn cleanup_abandoned_files(
     root: &Path,
@@ -929,6 +1023,14 @@ pub enum DurableError {
     /// A WAL frame exceeds the supported write-transaction limit.
     #[error("WAL frame is too large: {0} bytes")]
     FrameTooLarge(usize),
+    /// Serialized authoritative record state exceeds the configured bound.
+    #[error("serialized database state is too large: {bytes} bytes; maximum is {maximum} bytes")]
+    DatabaseStateTooLarge {
+        /// Observed serialized state size.
+        bytes: u64,
+        /// Maximum supported serialized state size.
+        maximum: u64,
+    },
     /// A WAL frame declares a format version this build cannot read.
     #[error("unsupported WAL format version {found}; supported version is {supported}")]
     UnsupportedWalVersion {
@@ -937,6 +1039,9 @@ pub enum DurableError {
         /// Version this build can read.
         supported: u16,
     },
+    /// The WAL extent after the recovery floor reached its configured bound.
+    #[error("WAL tail reached its configured size limit; create a snapshot")]
+    WalLimitExceeded,
     /// A recovered WAL replacement was renamed but its publication could not
     /// be fully confirmed. Reopening determines the authoritative contents.
     #[error("recovered WAL publication could not be confirmed; reopen required")]
@@ -1142,5 +1247,62 @@ mod tests {
             Err(DurableError::UnsupportedWalVersion { found: 2, .. })
         ));
         assert_eq!(std::fs::read(&wal).expect("read WAL"), frame);
+    }
+
+    #[test]
+    fn stage_recovery_rejects_a_wal_longer_than_its_limit() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let frame = encode_frame(
+            1,
+            &[StoreMutation::Put {
+                key: "a".into(),
+                value: record(1),
+            }],
+        )
+        .expect("frame");
+        std::fs::write(directory.path().join("store.wal"), &frame).expect("write WAL");
+        let limits = super::ResourceLimits {
+            database_state_bytes: super::MAX_DATABASE_STATE_BYTES,
+            wal_bytes_after_recovery_floor: frame.len() as u64 - 1,
+        };
+
+        let error = super::DurableStore::open_with_file_system_inner(
+            directory.path(),
+            super::DurabilityLevel::Memory,
+            super::FileSystem::standard(),
+            limits,
+        )
+        .expect_err("WAL extent exceeds the limit");
+        assert!(matches!(error, super::DurableError::WalLimitExceeded));
+    }
+
+    #[test]
+    fn stage_recovery_rejects_state_larger_than_its_limit() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let frame = encode_frame(
+            1,
+            &[StoreMutation::Put {
+                key: "a".into(),
+                value: record(1),
+            }],
+        )
+        .expect("frame");
+        std::fs::write(directory.path().join("store.wal"), &frame).expect("write WAL");
+        let limits = super::ResourceLimits {
+            database_state_bytes: 8,
+            wal_bytes_after_recovery_floor: super::MAX_WAL_BYTES_AFTER_RECOVERY_FLOOR,
+        };
+
+        let error = super::DurableStore::open_with_file_system_inner(
+            directory.path(),
+            super::DurabilityLevel::Memory,
+            super::FileSystem::standard(),
+            limits,
+        )
+        .expect_err("recovered state exceeds the limit");
+        assert!(matches!(
+            error,
+            super::DurableError::DatabaseStateTooLarge { maximum: 8, .. }
+        ));
     }
 }
