@@ -1,9 +1,11 @@
 //! Rebuildable query indexes derived from authoritative engine data.
 
-use std::cmp::Ordering;
+use std::{cmp::Ordering, collections::BTreeMap};
 
-use moirai_core_types::ScalarValue;
-use moirai_relational_engine::{ColumnType, Condition, RelationalEngine, RelationalError, RowId};
+use moirai_core_types::{FiniteF64, ScalarValue};
+use moirai_relational_engine::{
+    ColumnType, Condition, RelationalEngine, RelationalError, RowId, StoredRow,
+};
 use moirai_tensor_store::KeyValueStore;
 use thiserror::Error;
 
@@ -156,6 +158,92 @@ impl RelationalRangeIndex {
     }
 }
 
+/// Type-homogeneous values used by a columnar snapshot.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ColumnVector {
+    /// Signed integers and nulls.
+    Integer(Vec<Option<i64>>),
+    /// Finite floats and nulls.
+    Float(Vec<Option<FiniteF64>>),
+    /// UTF-8 strings and nulls.
+    String(Vec<Option<String>>),
+    /// Booleans and nulls.
+    Bool(Vec<Option<bool>>),
+    /// Byte strings and nulls.
+    Bytes(Vec<Option<Vec<u8>>>),
+}
+
+/// A rebuildable column-oriented view for selected relational scans.
+#[derive(Debug, Clone)]
+pub struct ColumnarSnapshot {
+    table: String,
+    generation: IndexGeneration,
+    row_ids: Vec<RowId>,
+    columns: BTreeMap<String, ColumnVector>,
+}
+
+impl ColumnarSnapshot {
+    /// Rebuilds columns from authoritative rows and schema order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed rows or relational storage failures.
+    pub fn rebuild<S: KeyValueStore>(
+        engine: &RelationalEngine<S>,
+        table: &str,
+        generation: IndexGeneration,
+    ) -> Result<Self, IndexError> {
+        let schema = engine.schema(table)?;
+        let rows = engine.select(table, &Condition::True)?;
+        let row_ids = rows.iter().map(StoredRow::id).collect();
+        let mut columns = BTreeMap::new();
+        for column in schema.columns() {
+            let values = rows
+                .iter()
+                .map(|row| {
+                    row.row()
+                        .get(column.name())
+                        .ok_or_else(|| IndexError::MissingColumnValue(column.name().to_owned()))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            columns.insert(column.name().to_owned(), build_column(values)?);
+        }
+        Ok(Self {
+            table: table.to_owned(),
+            generation,
+            row_ids,
+            columns,
+        })
+    }
+
+    /// Returns the source generation.
+    #[must_use]
+    pub const fn generation(&self) -> IndexGeneration {
+        self.generation
+    }
+
+    /// Returns the source table represented by this snapshot.
+    #[must_use]
+    pub fn table(&self) -> &str {
+        &self.table
+    }
+
+    /// Returns matching row identifiers without reconstructing complete rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for missing columns or incompatible comparisons.
+    pub fn select(&self, condition: &Condition) -> Result<Vec<RowId>, IndexError> {
+        let mut selected = Vec::new();
+        for (position, id) in self.row_ids.iter().copied().enumerate() {
+            if evaluate_columnar(condition, &self.columns, position)? {
+                selected.push(id);
+            }
+        }
+        Ok(selected)
+    }
+}
+
 fn compare_scalar(left: &ScalarValue, right: &ScalarValue) -> Result<Ordering, IndexError> {
     match (left, right) {
         (ScalarValue::Int(left), ScalarValue::Int(right)) => Ok(left.cmp(right)),
@@ -180,12 +268,140 @@ const fn matches_column_type(value: &ScalarValue, column_type: ColumnType) -> bo
     )
 }
 
+fn build_column(values: Vec<&ScalarValue>) -> Result<ColumnVector, IndexError> {
+    let first = values
+        .iter()
+        .find(|value| !matches!(value, ScalarValue::Null));
+    match first {
+        Some(ScalarValue::Int(_)) => values
+            .into_iter()
+            .map(|value| match value {
+                ScalarValue::Int(value) => Ok(Some(*value)),
+                ScalarValue::Null => Ok(None),
+                _ => Err(IndexError::IncomparableValues),
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(ColumnVector::Integer),
+        Some(ScalarValue::Float(_)) => values
+            .into_iter()
+            .map(|value| match value {
+                ScalarValue::Float(value) => Ok(Some(*value)),
+                ScalarValue::Null => Ok(None),
+                _ => Err(IndexError::IncomparableValues),
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(ColumnVector::Float),
+        Some(ScalarValue::String(_)) | None => values
+            .into_iter()
+            .map(|value| match value {
+                ScalarValue::String(value) => Ok(Some(value.clone())),
+                ScalarValue::Null => Ok(None),
+                _ => Err(IndexError::IncomparableValues),
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(ColumnVector::String),
+        Some(ScalarValue::Bool(_)) => values
+            .into_iter()
+            .map(|value| match value {
+                ScalarValue::Bool(value) => Ok(Some(*value)),
+                ScalarValue::Null => Ok(None),
+                _ => Err(IndexError::IncomparableValues),
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(ColumnVector::Bool),
+        Some(ScalarValue::Bytes(_)) => values
+            .into_iter()
+            .map(|value| match value {
+                ScalarValue::Bytes(value) => Ok(Some(value.clone())),
+                ScalarValue::Null => Ok(None),
+                _ => Err(IndexError::IncomparableValues),
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(ColumnVector::Bytes),
+        Some(ScalarValue::Null) => Err(IndexError::IncomparableValues),
+    }
+}
+
+fn column_value(
+    columns: &BTreeMap<String, ColumnVector>,
+    name: &str,
+    position: usize,
+) -> Result<ScalarValue, IndexError> {
+    let column = columns
+        .get(name)
+        .ok_or_else(|| IndexError::UnknownColumn(name.to_owned()))?;
+    Ok(match column {
+        ColumnVector::Integer(values) => {
+            values[position].map_or(ScalarValue::Null, ScalarValue::Int)
+        }
+        ColumnVector::Float(values) => {
+            values[position].map_or(ScalarValue::Null, ScalarValue::Float)
+        }
+        ColumnVector::String(values) => values[position]
+            .clone()
+            .map_or(ScalarValue::Null, ScalarValue::String),
+        ColumnVector::Bool(values) => values[position].map_or(ScalarValue::Null, ScalarValue::Bool),
+        ColumnVector::Bytes(values) => values[position]
+            .clone()
+            .map_or(ScalarValue::Null, ScalarValue::Bytes),
+    })
+}
+
+fn evaluate_columnar(
+    condition: &Condition,
+    columns: &BTreeMap<String, ColumnVector>,
+    position: usize,
+) -> Result<bool, IndexError> {
+    match condition {
+        Condition::True => Ok(true),
+        Condition::Equal { column, value } => {
+            Ok(column_value(columns, column, position)? == *value)
+        }
+        Condition::LessThan { column, value } => {
+            Ok(compare_scalar(&column_value(columns, column, position)?, value)? == Ordering::Less)
+        }
+        Condition::LessThanOrEqual { column, value } => Ok(compare_scalar(
+            &column_value(columns, column, position)?,
+            value,
+        )? != Ordering::Greater),
+        Condition::GreaterThan { column, value } => Ok(compare_scalar(
+            &column_value(columns, column, position)?,
+            value,
+        )? == Ordering::Greater),
+        Condition::GreaterThanOrEqual { column, value } => {
+            Ok(compare_scalar(&column_value(columns, column, position)?, value)? != Ordering::Less)
+        }
+        Condition::And(conditions) => {
+            for condition in conditions {
+                if !evaluate_columnar(condition, columns, position)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        Condition::Or(conditions) => {
+            for condition in conditions {
+                if evaluate_columnar(condition, columns, position)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        Condition::Not(condition) => {
+            evaluate_columnar(condition, columns, position).map(|value| !value)
+        }
+    }
+}
+
 /// Errors raised by derived index construction and search.
 #[derive(Debug, Error)]
 pub enum IndexError {
     /// A relational column does not exist.
     #[error("unknown column `{0}`")]
     UnknownColumn(String),
+    /// A stored row is missing an expected column.
+    #[error("row is missing column `{0}`")]
+    MissingColumnValue(String),
     /// Scalar types cannot be compared.
     #[error("index values are not comparable")]
     IncomparableValues,
@@ -202,7 +418,7 @@ mod tests {
     };
     use moirai_tensor_store::MemoryStore;
 
-    use super::{IndexError, IndexGeneration, RangeQuery, RelationalRangeIndex};
+    use super::{ColumnarSnapshot, IndexError, IndexGeneration, RangeQuery, RelationalRangeIndex};
 
     fn engine(values: &[i64]) -> RelationalEngine<MemoryStore> {
         let engine = RelationalEngine::new(MemoryStore::new());
@@ -289,6 +505,70 @@ mod tests {
         assert!(matches!(
             RelationalRangeIndex::rebuild(&engine, "numbers", "missing", IndexGeneration::new(1)),
             Err(IndexError::UnknownColumn(column)) if column == "missing"
+        ));
+    }
+
+    #[test]
+    fn stage_columnar_selection_matches_row_scans_for_every_operator() {
+        let engine = engine(&[4, -2, 7, 0, 4, 11]);
+        let snapshot = ColumnarSnapshot::rebuild(&engine, "numbers", IndexGeneration::new(2))
+            .expect("snapshot");
+        assert_eq!(
+            (snapshot.table(), snapshot.generation().get()),
+            ("numbers", 2)
+        );
+        let value = |v| ScalarValue::Int(v);
+        let column = || "value".to_owned();
+        let conditions = vec![
+            Condition::True,
+            Condition::Equal {
+                column: column(),
+                value: value(4),
+            },
+            Condition::LessThan {
+                column: column(),
+                value: value(4),
+            },
+            Condition::LessThanOrEqual {
+                column: column(),
+                value: value(4),
+            },
+            Condition::GreaterThan {
+                column: column(),
+                value: value(0),
+            },
+            Condition::GreaterThanOrEqual {
+                column: column(),
+                value: value(0),
+            },
+            Condition::Or(vec![
+                Condition::Equal {
+                    column: column(),
+                    value: value(-2),
+                },
+                Condition::Equal {
+                    column: column(),
+                    value: value(11),
+                },
+            ]),
+            Condition::Not(Box::new(Condition::Equal {
+                column: column(),
+                value: value(4),
+            })),
+        ];
+        for condition in conditions {
+            assert_eq!(
+                snapshot.select(&condition).expect("columnar select"),
+                scan(&engine, &condition),
+                "{condition:?}"
+            );
+        }
+        assert!(matches!(
+            snapshot.select(&Condition::Equal {
+                column: "missing".into(),
+                value: value(1)
+            }),
+            Err(IndexError::UnknownColumn(_))
         ));
     }
 }
