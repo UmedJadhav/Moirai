@@ -385,4 +385,7 @@ pub enum StoreError {
     /// An inverse operation failed while restoring a partially applied batch.
     #[error("storage batch rollback failed")]
     RollbackFailed,
+    /// A durable backend operation failed.
+    #[error("durable backend operation failed")]
+    DurabilityFailure,
 }

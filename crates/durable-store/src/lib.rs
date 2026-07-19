@@ -647,6 +647,82 @@ impl DurableStore {
     }
 }
 
+impl KeyValueStore for DurableStore {
+    fn get(&self, key: &str) -> Result<Option<TensorData>, StoreError> {
+        self.ensure_usable()
+            .map_err(|_| StoreError::DurabilityFailure)?;
+        self.shared.memory.get(key)
+    }
+
+    fn put(&self, key: String, value: TensorData) -> Result<Option<TensorData>, StoreError> {
+        let mut transaction = self
+            .begin()
+            .map_err(|error| durable_to_store_error(&error))?;
+        let previous = transaction
+            .put(key, value)
+            .map_err(|error| durable_to_store_error(&error))?;
+        transaction
+            .commit()
+            .map_err(|error| durable_to_store_error(&error))?;
+        Ok(previous)
+    }
+
+    fn delete(&self, key: &str) -> Result<Option<TensorData>, StoreError> {
+        let mut transaction = self
+            .begin()
+            .map_err(|error| durable_to_store_error(&error))?;
+        let previous = transaction
+            .delete(key)
+            .map_err(|error| durable_to_store_error(&error))?;
+        transaction
+            .commit()
+            .map_err(|error| durable_to_store_error(&error))?;
+        Ok(previous)
+    }
+
+    fn scan_prefix(&self, prefix: &str) -> Result<Vec<(String, TensorData)>, StoreError> {
+        self.ensure_usable()
+            .map_err(|_| StoreError::DurabilityFailure)?;
+        self.shared.memory.scan_prefix(prefix)
+    }
+
+    fn scan_prefix_with_cancellation(
+        &self,
+        prefix: &str,
+        should_cancel: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<Vec<(String, TensorData)>>, StoreError> {
+        self.ensure_usable()
+            .map_err(|_| StoreError::DurabilityFailure)?;
+        self.shared
+            .memory
+            .scan_prefix_with_cancellation(prefix, should_cancel)
+    }
+
+    fn apply_batch(
+        &self,
+        mutations: &[StoreMutation],
+    ) -> Result<Vec<Option<TensorData>>, StoreError> {
+        let mut transaction = self
+            .begin()
+            .map_err(|error| durable_to_store_error(&error))?;
+        let mut previous = Vec::with_capacity(mutations.len());
+        for mutation in mutations {
+            previous.push(match mutation {
+                StoreMutation::Put { key, value } => transaction
+                    .put(key.clone(), value.clone())
+                    .map_err(|error| durable_to_store_error(&error))?,
+                StoreMutation::Delete { key } => transaction
+                    .delete(key)
+                    .map_err(|error| durable_to_store_error(&error))?,
+            });
+        }
+        transaction
+            .commit()
+            .map_err(|error| durable_to_store_error(&error))?;
+        Ok(previous)
+    }
+}
+
 /// A stable-snapshot transaction with read-your-writes behavior.
 #[derive(Debug)]
 pub struct Transaction {
@@ -1245,6 +1321,13 @@ fn validate_key(key: &str) -> Result<(), DurableError> {
     validate_store_key(key).map_err(DurableError::Store)
 }
 
+fn durable_to_store_error(error: &DurableError) -> StoreError {
+    match error {
+        DurableError::Store(error) => *error,
+        _ => StoreError::DurabilityFailure,
+    }
+}
+
 fn acquire_directory(root: &Path) -> Result<DirectoryLease, DurableError> {
     let mut directories = OPEN_DIRECTORIES
         .get_or_init(|| Mutex::new(BTreeSet::new()))
@@ -1363,6 +1446,140 @@ pub enum DurableError {
     /// In-memory storage failed.
     #[error(transparent)]
     Store(#[from] StoreError),
+}
+
+#[cfg(test)]
+mod resource_limit_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn resource_limit_boundaries_are_inclusive() {
+        assert!(ensure_database_state_bytes_within_limit(32, 32).is_ok());
+        assert!(matches!(
+            ensure_database_state_bytes_within_limit(33, 32),
+            Err(DurableError::DatabaseStateTooLarge {
+                bytes: 33,
+                maximum: 32
+            })
+        ));
+        assert!(ensure_wal_extent_within_limit(42, 10, 32).is_ok());
+        assert!(matches!(
+            ensure_wal_extent_within_limit(43, 10, 32),
+            Err(DurableError::WalLimitExceeded)
+        ));
+    }
+
+    #[test]
+    fn database_state_rejection_precedes_wal_append_and_publication() {
+        let directory = tempdir().expect("temporary directory");
+        let limits = ResourceLimits {
+            database_state_bytes: 2,
+            wal_bytes_after_recovery_floor: MAX_WAL_BYTES_AFTER_RECOVERY_FLOOR,
+        };
+        let (store, _) = DurableStore::open_with_resource_limits(
+            directory.path(),
+            DurabilityLevel::Memory,
+            limits,
+        )
+        .expect("open limited store");
+        let wal_path = directory.path().join(WAL_FILE);
+        let initial_wal_bytes = fs::metadata(&wal_path).expect("WAL metadata").len();
+        let mut transaction = store.begin().expect("begin transaction");
+        transaction
+            .put("record".to_owned(), TensorData::new())
+            .expect("buffer supported record");
+
+        assert!(matches!(
+            transaction.commit(),
+            Err(DurableError::DatabaseStateTooLarge { maximum: 2, .. })
+        ));
+        assert_eq!(
+            fs::metadata(&wal_path).expect("WAL metadata").len(),
+            initial_wal_bytes
+        );
+        assert_eq!(store.get("record").expect("read store"), None);
+        assert!(!store.is_poisoned());
+    }
+
+    #[test]
+    fn wal_extent_rejection_precedes_append_and_publication() {
+        let directory = tempdir().expect("temporary directory");
+        let first_mutation = StoreMutation::Put {
+            key: "first".to_owned(),
+            value: TensorData::new(),
+        };
+        let first_frame =
+            encode_frame(1, std::slice::from_ref(&first_mutation)).expect("encode boundary frame");
+        let maximum = u64::try_from(first_frame.len()).expect("frame length fits u64");
+        let limits = ResourceLimits {
+            database_state_bytes: MAX_DATABASE_STATE_BYTES,
+            wal_bytes_after_recovery_floor: maximum,
+        };
+        let (store, _) = DurableStore::open_with_resource_limits(
+            directory.path(),
+            DurabilityLevel::Memory,
+            limits,
+        )
+        .expect("open limited store");
+        let mut first = store.begin().expect("begin boundary transaction");
+        first
+            .put("first".to_owned(), TensorData::new())
+            .expect("buffer boundary write");
+        first.commit().expect("commit at exact WAL boundary");
+        let wal_path = directory.path().join(WAL_FILE);
+        assert_eq!(
+            fs::metadata(&wal_path).expect("WAL metadata").len(),
+            maximum
+        );
+
+        let mut rejected = store.begin().expect("begin rejected transaction");
+        rejected
+            .put("second".to_owned(), TensorData::new())
+            .expect("buffer supported record");
+        assert!(matches!(
+            rejected.commit(),
+            Err(DurableError::WalLimitExceeded)
+        ));
+        assert_eq!(
+            fs::metadata(&wal_path).expect("WAL metadata").len(),
+            maximum
+        );
+        assert_eq!(store.get("second").expect("read store"), None);
+        assert!(!store.is_poisoned());
+    }
+
+    #[test]
+    fn wal_replay_rejects_oversized_authoritative_state_without_rewrite() {
+        let directory = tempdir().expect("temporary directory");
+        let (store, _) = DurableStore::open(directory.path(), DurabilityLevel::Memory)
+            .expect("open durable store");
+        store
+            .put("record".to_owned(), TensorData::new())
+            .expect("commit record");
+        drop(store);
+        let wal_path = directory.path().join(WAL_FILE);
+        let wal_before = fs::read(&wal_path).expect("read WAL");
+        let limits = ResourceLimits {
+            database_state_bytes: 2,
+            wal_bytes_after_recovery_floor: MAX_WAL_BYTES_AFTER_RECOVERY_FLOOR,
+        };
+
+        let error = DurableStore::open_with_resource_limits(
+            directory.path(),
+            DurabilityLevel::Memory,
+            limits,
+        )
+        .expect_err("oversized recovered state must be rejected");
+        assert!(matches!(
+            error,
+            DurableError::DatabaseStateTooLarge { maximum: 2, .. }
+        ));
+        assert_eq!(
+            fs::read(&wal_path).expect("read WAL after rejection"),
+            wal_before
+        );
+    }
 }
 
 #[cfg(test)]
