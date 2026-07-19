@@ -9,6 +9,7 @@ description = "Transactional write-ahead logging, snapshots, and recovery for Mo
 
 [dependencies]
 moirai-core-types.workspace = true
+moirai-observability.workspace = true
 moirai-tensor-store.workspace = true
 rustix = { workspace = true, features = ["fs", "process"] }
 serde.workspace = true

@@ -378,6 +378,7 @@ name = "moirai-durable-store"
 version = "0.1.0"
 dependencies = [
  "moirai-core-types",
+ "moirai-observability",
  "moirai-tensor-store",
  "rustix",
  "serde",

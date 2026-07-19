@@ -10,13 +10,18 @@ use std::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::SystemTime,
+    time::{Duration, Instant, SystemTime},
 };
 
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 
 use moirai_core_types::TensorData;
+use moirai_observability::{
+    Correlation, Durability as ObservationDurability, EventName, Labels, Layer, Measurement,
+    MetricName, Observation, Observer, Operation, Outcome, SpanGuard, SpanName, SpanOutcome,
+    SpanSpec, Subject, current_correlation, duration_micros,
+};
 use moirai_tensor_store::{
     KeyValueStore, MemoryStore, StoreError, StoreMutation, validate_key as validate_store_key,
     validate_mutation, validate_value,
@@ -456,16 +461,13 @@ struct Shared {
     resource_limits: ResourceLimits,
     snapshot_state: Mutex<SnapshotState>,
     durability: DurabilityLevel,
+    observer: Observer,
     _lease: DirectoryLease,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct SnapshotState {
     info: Option<SnapshotInfo>,
-    #[expect(
-        dead_code,
-        reason = "course: snapshot age is observed in the observability lesson"
-    )]
     published_at: Option<SystemTime>,
 }
 
@@ -640,7 +642,23 @@ impl DurableStore {
         root: impl AsRef<Path>,
         durability: DurabilityLevel,
     ) -> Result<(Self, RecoveryReport), DurableError> {
-        Self::open_with_file_system(root, durability, FileSystem::standard())
+        let observer = Observer::default();
+        Self::open_with_observer(root, durability, &observer)
+    }
+
+    /// Opens and recovers a store with a best-effort operational observer.
+    ///
+    /// Observation delivery failures never alter recovery or storage results.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::open`].
+    pub fn open_with_observer(
+        root: impl AsRef<Path>,
+        durability: DurabilityLevel,
+        observer: &Observer,
+    ) -> Result<(Self, RecoveryReport), DurableError> {
+        Self::open_with_file_system(root, durability, FileSystem::standard(), observer)
     }
 
     #[cfg(test)]
@@ -649,15 +667,64 @@ impl DurableStore {
         durability: DurabilityLevel,
         resource_limits: ResourceLimits,
     ) -> Result<(Self, RecoveryReport), DurableError> {
-        Self::open_with_file_system_inner(root, durability, FileSystem::standard(), resource_limits)
+        Self::open_with_file_system_inner(
+            root,
+            durability,
+            FileSystem::standard(),
+            Observer::default(),
+            resource_limits,
+        )
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the ordered lease, cleanup, marker, snapshot, and WAL recovery protocol is kept linear for auditability"
+    )]
     fn open_with_file_system(
         root: impl AsRef<Path>,
         durability: DurabilityLevel,
         file_system: FileSystem,
+        observer: &Observer,
     ) -> Result<(Self, RecoveryReport), DurableError> {
-        Self::open_with_file_system_inner(root, durability, file_system, ResourceLimits::PRODUCTION)
+        let started = Instant::now();
+        let result = Self::open_with_file_system_inner(
+            root,
+            durability,
+            file_system,
+            observer.clone(),
+            ResourceLimits::PRODUCTION,
+        );
+        let outcome = if result.is_ok() {
+            Outcome::Success
+        } else {
+            Outcome::Error
+        };
+        let (wal_bytes, replayed) = result.as_ref().map_or((0, 0), |(_, report)| {
+            (
+                report.valid_wal_bytes,
+                u64::try_from(report.replayed_transactions).unwrap_or(u64::MAX),
+            )
+        });
+        record_observation(
+            observer,
+            EventName::StorageRecovery,
+            Labels::new(Layer::Storage, Operation::Recovery, outcome)
+                .with_durability(observation_durability(durability)),
+            Correlation::none(),
+            [
+                Measurement::new(MetricName::StorageRecoveries, 1),
+                Measurement::new(
+                    MetricName::StorageRecoveryDuration,
+                    duration_micros(started.elapsed()),
+                ),
+                Measurement::new(MetricName::StorageWalBytes, wal_bytes),
+                Measurement::new(MetricName::StorageReplayedTransactions, replayed),
+            ],
+        );
+        if let Ok((store, _)) = &result {
+            store.record_current_snapshot_status();
+        }
+        result
     }
 
     #[allow(
@@ -668,6 +735,7 @@ impl DurableStore {
         root: impl AsRef<Path>,
         durability: DurabilityLevel,
         file_system: FileSystem,
+        observer: Observer,
         resource_limits: ResourceLimits,
     ) -> Result<(Self, RecoveryReport), DurableError> {
         let root = root.as_ref().to_path_buf();
@@ -792,6 +860,7 @@ impl DurableStore {
                 resource_limits,
                 snapshot_state: Mutex::new(snapshot_state),
                 durability,
+                observer,
                 _lease: lease,
             }),
         };
@@ -823,6 +892,22 @@ impl DurableStore {
         validate: impl FnOnce(&Self) -> Result<(), String>,
     ) -> Result<(Self, RecoveryReport), DurableError> {
         let (store, report) = Self::open(root, durability)?;
+        validate(&store).map_err(DurableError::RecoveryValidation)?;
+        Ok((store, report))
+    }
+
+    /// Opens, recovers, and validates a store with a best-effort observer.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::open_validated`].
+    pub fn open_validated_with_observer(
+        root: impl AsRef<Path>,
+        durability: DurabilityLevel,
+        observer: &Observer,
+        validate: impl FnOnce(&Self) -> Result<(), String>,
+    ) -> Result<(Self, RecoveryReport), DurableError> {
+        let (store, report) = Self::open_with_observer(root, durability, observer)?;
         validate(&store).map_err(DurableError::RecoveryValidation)?;
         Ok((store, report))
     }
@@ -879,11 +964,14 @@ impl DurableStore {
     ///
     /// Returns an error when another writer is active or snapshot I/O fails.
     pub fn create_snapshot(&self) -> Result<u64, DurableError> {
+        let mut observation =
+            SnapshotObservation::new(self.shared.observer.clone(), self.shared.durability);
         let transaction = self.begin()?;
         let position = self.shared.wal_position.load(Ordering::Acquire);
         let (bytes, info) = self.encode_snapshot_view(&transaction.snapshot, position)?;
         self.publish_snapshot(&bytes, SNAPSHOT_TEMPORARY_FILE, info)?;
         transaction.abort();
+        observation.succeed(info);
         Ok(position)
     }
 
@@ -914,11 +1002,15 @@ impl DurableStore {
             }
         }
 
+        let mut observation =
+            SnapshotObservation::new(self.shared.observer.clone(), self.shared.durability);
+
         let (ordinary_bytes, ordinary_info) =
             self.encode_snapshot_view(&transaction.snapshot, wal_bytes)?;
         self.publish_snapshot(&ordinary_bytes, SNAPSHOT_TEMPORARY_FILE, ordinary_info)?;
         if !policy.reclaim_wal {
             transaction.abort();
+            observation.succeed(ordinary_info);
             return Ok(LifecycleOutcome::SnapshotCreated {
                 snapshot: ordinary_info,
                 reclaimed_wal_bytes: 0,
@@ -953,6 +1045,7 @@ impl DurableStore {
         self.shared.recovery_floor.store(0, Ordering::Release);
         self.record_snapshot_info(reclaim_snapshot_info)?;
         transaction.abort();
+        observation.succeed(reclaim_snapshot_info);
         Ok(LifecycleOutcome::SnapshotCreated {
             snapshot: reclaim_snapshot_info,
             reclaimed_wal_bytes,
@@ -1124,7 +1217,33 @@ impl DurableStore {
             .snapshot_state
             .lock()
             .map_err(|_| DurableError::LockPoisoned)? = state;
+        self.record_snapshot_status(state);
         Ok(())
+    }
+
+    fn record_snapshot_status(&self, state: SnapshotState) {
+        let present = u64::from(state.info.is_some());
+        let age = state.published_at.map_or(0, |published_at| {
+            published_at.elapsed().unwrap_or(Duration::ZERO).as_secs()
+        });
+        record_observation(
+            &self.shared.observer,
+            EventName::StorageSnapshotStatus,
+            Labels::new(Layer::Storage, Operation::ObserveActivity, Outcome::Success)
+                .with_subject(Subject::Storage),
+            current_correlation(),
+            [
+                Measurement::new(MetricName::StorageSnapshotPresent, present),
+                Measurement::new(MetricName::StorageSnapshotAge, age),
+            ],
+        );
+    }
+
+    fn record_current_snapshot_status(&self) {
+        let state = self.shared.snapshot_state.lock().map(|state| *state).ok();
+        if let Some(state) = state {
+            self.record_snapshot_status(state);
+        }
     }
 
     fn replace_live_wal_suffix(&self, start: u64) -> Result<u64, DurableError> {
@@ -1427,6 +1546,11 @@ impl Transaction {
         mut self,
         validate: impl FnOnce(&BTreeMap<String, TensorData>) -> Result<(), String>,
     ) -> Result<CommitInfo, DurableError> {
+        let mut observation = CommitObservation::new(
+            self.store.shared.observer.clone(),
+            self.store.shared.durability,
+            self.id,
+        );
         self.ensure_active()?;
         let visible = self.merged_view();
         validate(&visible).map_err(DurableError::Validation)?;
@@ -1490,6 +1614,14 @@ impl Transaction {
                 .shared
                 .wal_position
                 .store(position, Ordering::Release);
+            let mut synchronization = (self.store.shared.durability != DurabilityLevel::Memory)
+                .then(|| {
+                    SynchronizationObservation::new(
+                        self.store.shared.observer.clone(),
+                        self.store.shared.durability,
+                        self.id,
+                    )
+                });
             let durability_result = match self.store.shared.durability {
                 DurabilityLevel::Memory => Ok(()),
                 DurabilityLevel::Flush => self
@@ -1507,6 +1639,9 @@ impl Transaction {
                 self.store.shared.poisoned.store(true, Ordering::Release);
                 return Err(failure.into());
             }
+            if let Some(observation) = &mut synchronization {
+                observation.succeed();
+            }
             position
         };
         if let Err(error) = self.store.shared.memory.apply_batch(&mutations) {
@@ -1519,6 +1654,7 @@ impl Transaction {
             wal_position,
         };
         self.finish();
+        observation.succeed();
         Ok(info)
     }
 
@@ -1558,6 +1694,196 @@ impl Transaction {
 impl Drop for Transaction {
     fn drop(&mut self) {
         self.finish();
+    }
+}
+
+#[derive(Debug)]
+struct SnapshotObservation {
+    observer: Observer,
+    durability: DurabilityLevel,
+    span: SpanGuard,
+    started: Instant,
+    outcome: Outcome,
+    info: Option<SnapshotInfo>,
+}
+
+impl SnapshotObservation {
+    fn new(observer: Observer, durability: DurabilityLevel) -> Self {
+        let correlation = current_correlation();
+        let span = observer.start_span(
+            SpanSpec::new(
+                SpanName::StorageSnapshot,
+                Layer::Storage,
+                Operation::Snapshot,
+            )
+            .with_durability(observation_durability(durability))
+            .with_subject(Subject::Storage),
+            correlation,
+        );
+        Self {
+            observer,
+            durability,
+            span,
+            started: Instant::now(),
+            outcome: Outcome::Error,
+            info: None,
+        }
+    }
+
+    fn succeed(&mut self, info: SnapshotInfo) {
+        self.outcome = Outcome::Success;
+        self.info = Some(info);
+        self.span.finish(SpanOutcome::Success);
+    }
+}
+
+impl Drop for SnapshotObservation {
+    fn drop(&mut self) {
+        let (records, bytes) = self.info.map_or((0, 0), |info| {
+            (
+                u64::try_from(info.record_count).unwrap_or(u64::MAX),
+                info.file_bytes,
+            )
+        });
+        record_observation(
+            &self.observer,
+            EventName::StorageSnapshot,
+            Labels::new(Layer::Storage, Operation::Snapshot, self.outcome)
+                .with_durability(observation_durability(self.durability))
+                .with_subject(Subject::Storage),
+            current_correlation(),
+            [
+                Measurement::new(MetricName::StorageSnapshots, 1),
+                Measurement::new(
+                    MetricName::StorageSnapshotDuration,
+                    duration_micros(self.started.elapsed()),
+                ),
+                Measurement::new(MetricName::StorageSnapshotRecords, records),
+                Measurement::new(MetricName::StorageSnapshotBytes, bytes),
+            ],
+        );
+    }
+}
+
+#[derive(Debug)]
+struct SynchronizationObservation {
+    observer: Observer,
+    durability: DurabilityLevel,
+    correlation: Correlation,
+    started: Instant,
+    outcome: Outcome,
+}
+
+impl SynchronizationObservation {
+    fn new(observer: Observer, durability: DurabilityLevel, transaction_id: u64) -> Self {
+        let transaction = observer.transaction_correlation(transaction_id);
+        Self {
+            observer,
+            durability,
+            correlation: current_correlation().with_transaction(transaction),
+            started: Instant::now(),
+            outcome: Outcome::Error,
+        }
+    }
+
+    const fn succeed(&mut self) {
+        self.outcome = Outcome::Success;
+    }
+}
+
+impl Drop for SynchronizationObservation {
+    fn drop(&mut self) {
+        record_observation(
+            &self.observer,
+            EventName::StorageSynchronization,
+            Labels::new(Layer::Storage, Operation::Synchronize, self.outcome)
+                .with_durability(observation_durability(self.durability))
+                .with_subject(Subject::Storage),
+            self.correlation,
+            [
+                Measurement::new(MetricName::StorageSynchronizations, 1),
+                Measurement::new(
+                    MetricName::StorageSynchronizationDuration,
+                    duration_micros(self.started.elapsed()),
+                ),
+            ],
+        );
+    }
+}
+
+#[derive(Debug)]
+struct CommitObservation {
+    observer: Observer,
+    durability: DurabilityLevel,
+    correlation: Correlation,
+    span: SpanGuard,
+    started: Instant,
+    outcome: Outcome,
+}
+
+impl CommitObservation {
+    fn new(observer: Observer, durability: DurabilityLevel, transaction_id: u64) -> Self {
+        let transaction = observer.transaction_correlation(transaction_id);
+        let correlation = current_correlation().with_transaction(transaction);
+        let span = observer.start_span(
+            SpanSpec::new(SpanName::StorageCommit, Layer::Storage, Operation::Commit)
+                .with_durability(observation_durability(durability)),
+            correlation,
+        );
+        Self {
+            observer,
+            durability,
+            correlation,
+            span,
+            started: Instant::now(),
+            outcome: Outcome::Error,
+        }
+    }
+
+    const fn succeed(&mut self) {
+        self.outcome = Outcome::Success;
+        self.span.finish(SpanOutcome::Success);
+    }
+}
+
+impl Drop for CommitObservation {
+    fn drop(&mut self) {
+        record_observation(
+            &self.observer,
+            EventName::StorageTransaction,
+            Labels::new(Layer::Storage, Operation::Commit, self.outcome)
+                .with_durability(observation_durability(self.durability)),
+            self.correlation,
+            [
+                Measurement::new(MetricName::StorageTransactions, 1),
+                Measurement::new(
+                    MetricName::StorageTransactionDuration,
+                    duration_micros(self.started.elapsed()),
+                ),
+            ],
+        );
+    }
+}
+
+const fn observation_durability(durability: DurabilityLevel) -> ObservationDurability {
+    match durability {
+        DurabilityLevel::Memory => ObservationDurability::Memory,
+        DurabilityLevel::Flush => ObservationDurability::Flush,
+        DurabilityLevel::Sync => ObservationDurability::Sync,
+    }
+}
+
+fn record_observation<const N: usize>(
+    observer: &Observer,
+    event: EventName,
+    labels: Labels,
+    correlation: Correlation,
+    measurements: [Measurement; N],
+) {
+    if let Ok(observation) =
+        Observation::with_measurements(event, labels, correlation, measurements)
+    {
+        let _delivery = observer.record(observation);
     }
 }
 
@@ -2792,10 +3118,9 @@ mod tests {
             wal_bytes_after_recovery_floor: frame.len() as u64 - 1,
         };
 
-        let error = super::DurableStore::open_with_file_system_inner(
+        let error = super::DurableStore::open_with_resource_limits(
             directory.path(),
             super::DurabilityLevel::Memory,
-            super::FileSystem::standard(),
             limits,
         )
         .expect_err("WAL extent exceeds the limit");
@@ -2819,10 +3144,9 @@ mod tests {
             wal_bytes_after_recovery_floor: super::MAX_WAL_BYTES_AFTER_RECOVERY_FLOOR,
         };
 
-        let error = super::DurableStore::open_with_file_system_inner(
+        let error = super::DurableStore::open_with_resource_limits(
             directory.path(),
             super::DurabilityLevel::Memory,
-            super::FileSystem::standard(),
             limits,
         )
         .expect_err("recovered state exceeds the limit");
