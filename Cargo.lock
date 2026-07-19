@@ -419,6 +419,7 @@ name = "moirai-performance-index"
 version = "0.1.0"
 dependencies = [
  "moirai-core-types",
+ "moirai-graph-engine",
  "moirai-relational-engine",
  "moirai-tensor-store",
  "thiserror",
