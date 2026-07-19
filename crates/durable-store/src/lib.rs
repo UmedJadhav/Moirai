@@ -1,7 +1,21 @@
 //! Single-writer transactions with framed write-ahead logging and snapshots.
 
+#[cfg(test)]
+use std::{
+    collections::BTreeSet,
+    fs::{self, File, OpenOptions},
+    path::Path,
+    sync::{Mutex, OnceLock},
+};
+use std::{io, path::PathBuf};
+
+#[cfg(all(unix, test))]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
 use moirai_core_types::TensorData;
 use moirai_tensor_store::{StoreError, StoreMutation, validate_mutation};
+#[cfg(test)]
+use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -14,6 +28,24 @@ const CRC_BYTES: usize = 4;
 const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum encoded WAL body produced for one write transaction.
 pub const MAX_TRANSACTION_BYTES: usize = 8 * 1024 * 1024;
+
+/// Reason a durable-store directory was rejected at its local trust boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum StoreDirectoryTrustViolation {
+    /// The path names a symbolic link rather than a directory directly.
+    #[error("directory path is a symbolic link")]
+    SymbolicLink,
+    /// The path does not name a directory.
+    #[error("path is not a directory")]
+    NotDirectory,
+    /// The directory is not owned by the effective process user.
+    #[error("directory is not owned by the effective process user")]
+    OwnerMismatch,
+    /// Group or other users can modify the directory.
+    #[error("directory is writable by group or other users")]
+    WritableByOthers,
+}
 
 /// Why sequential WAL decoding stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +69,155 @@ pub struct WalInspection {
     pub stop: RecoveryStop,
 }
 
+#[cfg(test)]
+static OPEN_DIRECTORIES: OnceLock<Mutex<BTreeSet<PathBuf>>> = OnceLock::new();
+
+#[cfg(test)]
+#[derive(Debug)]
+struct DirectoryLease {
+    root: PathBuf,
+    _lock_file: File,
+}
+
+#[cfg(test)]
+impl Drop for DirectoryLease {
+    fn drop(&mut self) {
+        if let Ok(mut directories) = OPEN_DIRECTORIES
+            .get_or_init(|| Mutex::new(BTreeSet::new()))
+            .lock()
+        {
+            directories.remove(&self.root);
+        }
+    }
+}
+
+#[cfg(test)]
+fn prepare_store_directory(path: &Path) -> Result<(), DurableError> {
+    if path
+        .components()
+        .any(|component| component == std::path::Component::ParentDir)
+    {
+        return Err(DurableError::InvalidDirectoryPath(path.to_path_buf()));
+    }
+    let target = std::path::absolute(path)?;
+    match fs::symlink_metadata(&target) {
+        Ok(metadata) => return validate_store_directory(&target, &metadata),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+
+    let mut missing = Vec::new();
+    let mut cursor = target.as_path();
+    loop {
+        match fs::symlink_metadata(cursor) {
+            Ok(metadata) => {
+                validate_directory_path_type(cursor, &metadata)?;
+                break;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                missing.push(cursor.to_path_buf());
+                cursor = cursor.parent().ok_or(error)?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+
+    for directory in missing.iter().rev() {
+        create_private_store_directory(directory)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn validate_directory_path_type(path: &Path, metadata: &fs::Metadata) -> Result<(), DurableError> {
+    let reason = if metadata.file_type().is_symlink() {
+        Some(StoreDirectoryTrustViolation::SymbolicLink)
+    } else if metadata.is_dir() {
+        None
+    } else {
+        Some(StoreDirectoryTrustViolation::NotDirectory)
+    };
+    reason.map_or(Ok(()), |reason| {
+        Err(untrusted_store_directory(path, reason))
+    })
+}
+
+#[cfg(test)]
+fn validate_store_directory(path: &Path, metadata: &fs::Metadata) -> Result<(), DurableError> {
+    validate_directory_path_type(path, metadata)?;
+    validate_store_directory_metadata(path, metadata)
+}
+
+#[cfg(unix)]
+#[cfg(test)]
+fn validate_store_directory_metadata(
+    path: &Path,
+    metadata: &fs::Metadata,
+) -> Result<(), DurableError> {
+    let reason = if metadata.uid() != rustix::process::geteuid().as_raw() {
+        Some(StoreDirectoryTrustViolation::OwnerMismatch)
+    } else if metadata.permissions().mode() & 0o022 != 0 {
+        Some(StoreDirectoryTrustViolation::WritableByOthers)
+    } else {
+        None
+    };
+    reason.map_or(Ok(()), |reason| {
+        Err(untrusted_store_directory(path, reason))
+    })
+}
+
+#[cfg(not(unix))]
+#[cfg(test)]
+fn validate_store_directory_metadata(
+    _path: &Path,
+    _metadata: &fs::Metadata,
+) -> Result<(), DurableError> {
+    Ok(())
+}
+
+#[cfg(unix)]
+#[cfg(test)]
+fn create_private_store_directory(path: &Path) -> Result<(), DurableError> {
+    let mut builder = fs::DirBuilder::new();
+    builder.mode(0o700);
+    match builder.create(path) {
+        Ok(()) => {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+            let metadata = fs::symlink_metadata(path)?;
+            validate_store_directory(path, &metadata)
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            let metadata = fs::symlink_metadata(path)?;
+            validate_store_directory(path, &metadata)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(not(unix))]
+#[cfg(test)]
+fn create_private_store_directory(path: &Path) -> Result<(), DurableError> {
+    match fs::create_dir(path) {
+        Ok(()) => {
+            let metadata = fs::symlink_metadata(path)?;
+            validate_store_directory(path, &metadata)
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            let metadata = fs::symlink_metadata(path)?;
+            validate_store_directory(path, &metadata)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(test)]
+fn untrusted_store_directory(path: &Path, reason: StoreDirectoryTrustViolation) -> DurableError {
+    DurableError::UntrustedDirectory {
+        path: path.to_path_buf(),
+        reason,
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 enum WalMutation {
     Put { key: String, value: TensorData },
@@ -48,10 +229,7 @@ struct WalFrame {
     transaction_id: u64,
     #[cfg_attr(
         not(test),
-        expect(
-            dead_code,
-            reason = "course: replay reads mutations in the next lesson"
-        )
+        expect(dead_code, reason = "course: replay reads mutations in a later lesson")
     )]
     mutations: Vec<StoreMutation>,
 }
@@ -248,6 +426,39 @@ fn corrupt(frames: Vec<WalFrame>, valid_bytes: usize) -> DecodedFrames {
     }
 }
 
+#[cfg(test)]
+fn acquire_directory(root: &Path) -> Result<DirectoryLease, DurableError> {
+    let mut directories = OPEN_DIRECTORIES
+        .get_or_init(|| Mutex::new(BTreeSet::new()))
+        .lock()
+        .map_err(|_| DurableError::LockPoisoned)?;
+    if !directories.insert(root.to_path_buf()) {
+        return Err(DurableError::DirectoryAlreadyOpen(root.to_path_buf()));
+    }
+    let lock_path = root.join("store.lock");
+    let lock_file = match OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path)
+    {
+        Ok(file) => file,
+        Err(error) => {
+            directories.remove(root);
+            return Err(error.into());
+        }
+    };
+    if flock(&lock_file, FlockOperation::NonBlockingLockExclusive).is_err() {
+        directories.remove(root);
+        return Err(DurableError::DirectoryAlreadyOpen(root.to_path_buf()));
+    }
+    Ok(DirectoryLease {
+        root: root.to_path_buf(),
+        _lock_file: lock_file,
+    })
+}
+
 fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = u32::MAX;
     for byte in bytes {
@@ -263,6 +474,20 @@ fn crc32(bytes: &[u8]) -> u32 {
 /// Errors raised by transactions, WAL operations, snapshots, and recovery.
 #[derive(Debug, Error)]
 pub enum DurableError {
+    /// Another live store instance already owns the directory.
+    #[error("durable store directory is already open: {0}")]
+    DirectoryAlreadyOpen(PathBuf),
+    /// The configured directory contains an ambiguous parent traversal.
+    #[error("durable store directory contains a parent traversal: {0}")]
+    InvalidDirectoryPath(PathBuf),
+    /// The configured directory violates the local ownership, permissions, or path-type contract.
+    #[error("untrusted durable store directory {path}: {reason}")]
+    UntrustedDirectory {
+        /// Directory rejected before recovery or storage files were changed.
+        path: PathBuf,
+        /// Stable reason the directory cannot be trusted.
+        reason: StoreDirectoryTrustViolation,
+    },
     /// A size calculation overflowed.
     #[error("encoded size overflow")]
     SizeOverflow,
@@ -277,6 +502,12 @@ pub enum DurableError {
         /// Version this build can read.
         supported: u16,
     },
+    /// A synchronization primitive was poisoned.
+    #[error("durable store lock is poisoned")]
+    LockPoisoned,
+    /// File I/O failed.
+    #[error(transparent)]
+    Io(#[from] io::Error),
     /// Tensor serialization failed.
     #[error(transparent)]
     Codec(#[from] serde_json::Error),
@@ -384,5 +615,43 @@ mod tests {
                 supported: 1
             })
         ));
+    }
+
+    #[test]
+    fn stage_lease_is_exclusive_until_released() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root = directory.path().join("database");
+        super::prepare_store_directory(&root).expect("create private directory");
+        let root = root.canonicalize().expect("canonical root");
+        let lease = super::acquire_directory(&root).expect("first lease");
+        assert!(matches!(
+            super::acquire_directory(&root),
+            Err(DurableError::DirectoryAlreadyOpen(path)) if path == root
+        ));
+        drop(lease);
+        super::acquire_directory(&root).expect("lease after release");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_created_directories_are_private_and_traversal_is_rejected() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let nested = directory.path().join("a").join("b");
+        super::prepare_store_directory(&nested).expect("create nested directories");
+        for path in [directory.path().join("a"), nested.clone()] {
+            let mode = std::fs::metadata(&path)
+                .expect("metadata")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700, "{}", path.display());
+        }
+        let traversal = nested.join("..").join("c");
+        assert!(matches!(
+            super::prepare_store_directory(&traversal),
+            Err(DurableError::InvalidDirectoryPath(path)) if path == traversal
+        ));
+        assert!(!directory.path().join("a").join("c").exists());
     }
 }
