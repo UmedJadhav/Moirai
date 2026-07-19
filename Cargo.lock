@@ -415,6 +415,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "moirai-performance-index"
+version = "0.1.0"
+dependencies = [
+ "moirai-core-types",
+ "moirai-relational-engine",
+ "moirai-tensor-store",
+ "thiserror",
+]
+
+[[package]]
 name = "moirai-query-language"
 version = "0.1.0"
 dependencies = [
