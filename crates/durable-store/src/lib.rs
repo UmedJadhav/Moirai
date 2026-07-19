@@ -806,6 +806,27 @@ impl DurableStore {
         ))
     }
 
+    /// Opens and recovers a store, then runs an application-level invariant
+    /// checker before returning the handle.
+    ///
+    /// The checker can reconstruct derived indexes and verify every engine that
+    /// shares this store. A rejected handle is dropped and releases its
+    /// directory lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns a recovery error or [`DurableError::RecoveryValidation`] when
+    /// `validate` rejects the recovered state.
+    pub fn open_validated(
+        root: impl AsRef<Path>,
+        durability: DurabilityLevel,
+        validate: impl FnOnce(&Self) -> Result<(), String>,
+    ) -> Result<(Self, RecoveryReport), DurableError> {
+        let (store, report) = Self::open(root, durability)?;
+        validate(&store).map_err(DurableError::RecoveryValidation)?;
+        Ok((store, report))
+    }
+
     /// Starts the only active writer and captures a stable point-in-time view.
     ///
     /// # Errors
@@ -1382,16 +1403,33 @@ impl Transaction {
     /// Returns an error for WAL encoding, I/O, storage publication, or a
     /// finished transaction.
     pub fn commit(self) -> Result<CommitInfo, DurableError> {
-        self.commit_inner()
+        self.commit_inner(|_| Ok(()))
+    }
+
+    /// Validates the complete transaction-visible state before committing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DurableError::Validation`] when `validate` rejects the state,
+    /// or an error from WAL or storage publication.
+    pub fn commit_validated(
+        self,
+        validate: impl FnOnce(&BTreeMap<String, TensorData>) -> Result<(), String>,
+    ) -> Result<CommitInfo, DurableError> {
+        self.commit_inner(validate)
     }
 
     #[allow(
         clippy::too_many_lines,
         reason = "the ordered commit protocol and its terminal observation remain linear for auditability"
     )]
-    fn commit_inner(mut self) -> Result<CommitInfo, DurableError> {
+    fn commit_inner(
+        mut self,
+        validate: impl FnOnce(&BTreeMap<String, TensorData>) -> Result<(), String>,
+    ) -> Result<CommitInfo, DurableError> {
         self.ensure_active()?;
         let visible = self.merged_view();
+        validate(&visible).map_err(DurableError::Validation)?;
         ensure_database_state_within_limit(
             &visible,
             self.store.shared.resource_limits.database_state_bytes,
@@ -2349,6 +2387,12 @@ pub enum DurableError {
         /// Current WAL length.
         wal_length: u64,
     },
+    /// Pre-commit validation rejected the visible state.
+    #[error("transaction validation failed: {0}")]
+    Validation(String),
+    /// Post-recovery application invariants rejected the recovered state.
+    #[error("recovery invariant validation failed: {0}")]
+    RecoveryValidation(String),
     /// A recovered WAL replacement was renamed but its publication could not
     /// be fully confirmed. Reopening determines the authoritative contents.
     #[error("recovered WAL publication could not be confirmed; reopen required")]
@@ -2891,5 +2935,52 @@ mod tests {
             ))
         ));
         assert_eq!(std::fs::read(&snapshot).expect("reread"), bytes);
+    }
+
+    #[test]
+    fn stage_validators_reject_before_append_and_before_handoff() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let (store, _) = super::DurableStore::open(directory.path(), super::DurabilityLevel::Sync)
+            .expect("open");
+        let mut transaction = store.begin().expect("begin");
+        transaction.put("a".into(), record(1)).expect("put");
+        let error = transaction
+            .commit_validated(|visible| {
+                if visible.contains_key("a") {
+                    Err("a requires b".to_owned())
+                } else {
+                    Ok(())
+                }
+            })
+            .expect_err("validator rejects");
+        assert!(matches!(error, DurableError::Validation(ref reason) if reason == "a requires b"));
+        assert_eq!(store.wal_position(), 0);
+        let mut transaction = store.begin().expect("slot released after rejection");
+        transaction.put("a".into(), record(1)).expect("put");
+        transaction
+            .commit_validated(|visible| {
+                assert_eq!(visible.len(), 1);
+                Ok(())
+            })
+            .expect("accepted commit");
+        drop(store);
+
+        let error = super::DurableStore::open_validated(
+            directory.path(),
+            super::DurabilityLevel::Sync,
+            |_| Err("index mismatch".to_owned()),
+        )
+        .expect_err("recovery validator rejects");
+        assert!(matches!(error, DurableError::RecoveryValidation(_)));
+        let (store, _) = super::DurableStore::open_validated(
+            directory.path(),
+            super::DurabilityLevel::Sync,
+            |store| {
+                assert_eq!(store.len().map_err(|error| error.to_string())?, 1);
+                Ok(())
+            },
+        )
+        .expect("rejected handle released its lease");
+        assert_eq!(store.len().expect("length"), 1);
     }
 }
