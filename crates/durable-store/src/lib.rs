@@ -16,6 +16,9 @@ use std::{
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 
+#[cfg(feature = "durability-qualification")]
+use std::fmt;
+
 use moirai_core_types::TensorData;
 use moirai_observability::{
     Correlation, Durability as ObservationDurability, EventName, Labels, Layer, Measurement,
@@ -77,6 +80,52 @@ pub enum StoreDirectoryTrustViolation {
     WritableByOthers,
 }
 
+/// A filesystem operation exposed by the deterministic storage test seam.
+#[cfg(feature = "durability-qualification")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum StorageOperation {
+    /// Write an entire logical buffer.
+    Write,
+    /// Flush userspace buffering to the operating system.
+    Flush,
+    /// Synchronize file data.
+    SyncData,
+    /// Synchronize file data and metadata.
+    SyncAll,
+    /// Atomically rename a path.
+    Rename,
+    /// Read file metadata.
+    Metadata,
+    /// Change a file's length.
+    SetLen,
+    /// Remove an abandoned temporary file.
+    Remove,
+    /// Open a file after an atomic publication.
+    Open,
+    /// Move a file cursor after an atomic publication.
+    Seek,
+    /// Synchronize the store directory after a namespace change.
+    DirectorySync,
+}
+
+#[cfg(feature = "durability-qualification")]
+impl StorageOperation {
+    /// Complete operation catalog in stable declaration order.
+    pub const ALL: [Self; 11] = [
+        Self::Write,
+        Self::Flush,
+        Self::SyncData,
+        Self::SyncAll,
+        Self::Rename,
+        Self::Metadata,
+        Self::SetLen,
+        Self::Remove,
+        Self::Open,
+        Self::Seek,
+        Self::DirectorySync,
+    ];
+}
+
 mod storage_target {
     /// Storage object affected by a filesystem operation.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -93,13 +142,224 @@ mod storage_target {
         StoreState,
         /// The temporary store-state marker written before installation.
         StoreStateTemporary,
+        /// The directory containing all durable files.
+        #[cfg(feature = "durability-qualification")]
+        StoreDirectory,
     }
 }
 
+#[cfg(not(feature = "durability-qualification"))]
 use storage_target::StorageTarget;
+#[cfg(feature = "durability-qualification")]
+pub use storage_target::StorageTarget;
 
+/// A precise injectable filesystem boundary.
+#[cfg(feature = "durability-qualification")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StorageFaultPoint {
+    /// Operation reaching the boundary.
+    pub operation: StorageOperation,
+    /// Durable object affected by the operation.
+    pub target: StorageTarget,
+}
+
+#[cfg(feature = "durability-qualification")]
+impl StorageFaultPoint {
+    /// Creates a boundary from an operation and target.
+    #[must_use]
+    pub const fn new(operation: StorageOperation, target: StorageTarget) -> Self {
+        Self { operation, target }
+    }
+}
+
+/// Portable failure category used by deterministic storage tests.
+#[cfg(feature = "durability-qualification")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageFailure {
+    /// The storage device has no remaining capacity.
+    DiskFull,
+    /// The process lacks permission for the operation.
+    PermissionDenied,
+    /// The backing filesystem rejects writes.
+    ReadOnlyFilesystem,
+    /// A generic input/output failure.
+    InputOutput,
+}
+
+#[cfg(feature = "durability-qualification")]
+impl StorageFailure {
+    fn into_io_error(self) -> io::Error {
+        let (kind, message) = match self {
+            Self::DiskFull => (
+                io::ErrorKind::StorageFull,
+                "injected storage capacity exhaustion",
+            ),
+            Self::PermissionDenied => (
+                io::ErrorKind::PermissionDenied,
+                "injected storage permission denial",
+            ),
+            Self::ReadOnlyFilesystem => (
+                io::ErrorKind::ReadOnlyFilesystem,
+                "injected read-only filesystem",
+            ),
+            Self::InputOutput => (io::ErrorKind::Other, "injected input/output failure"),
+        };
+        io::Error::new(kind, message)
+    }
+}
+
+/// Effect produced when a configured storage boundary is reached.
+#[cfg(feature = "durability-qualification")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageFaultEffect {
+    /// Fail without attempting the operation.
+    Error(StorageFailure),
+    /// Complete only the given prefix and allow the write loop to retry.
+    ShortWrite {
+        /// Maximum number of bytes completed by this write call.
+        bytes: usize,
+    },
+    /// Write the given prefix and then return an error.
+    ///
+    /// This effect is valid only for [`StorageOperation::Write`]. On another
+    /// operation it behaves like [`StorageFaultEffect::Error`].
+    PartialWrite {
+        /// Maximum number of bytes written before failure.
+        bytes: usize,
+        /// Failure returned after the prefix write.
+        failure: StorageFailure,
+    },
+}
+
+/// Moment represented by a storage-boundary event.
+#[cfg(feature = "durability-qualification")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageEventMoment {
+    /// Immediately before the operation or injected effect.
+    Before,
+    /// Immediately after the operation succeeds.
+    AfterSuccess,
+    /// Immediately after the operation or injected effect fails.
+    AfterFailure,
+}
+
+/// Event delivered to an optional storage-boundary observer.
+#[cfg(feature = "durability-qualification")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StorageEvent {
+    /// Boundary that was reached.
+    pub point: StorageFaultPoint,
+    /// One-based invocation count for this exact boundary.
+    pub occurrence: usize,
+    /// Position relative to the operation outcome.
+    pub moment: StorageEventMoment,
+}
+
+#[cfg(feature = "durability-qualification")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FaultSpecification {
+    point: StorageFaultPoint,
+    occurrence: usize,
+    effect: StorageFaultEffect,
+}
+
+#[cfg(feature = "durability-qualification")]
+type StorageObserver = Arc<dyn Fn(StorageEvent) + Send + Sync + 'static>;
+
+/// Cloneable deterministic fault script for storage operations.
+///
+/// Each entry fires once on the selected one-based occurrence. An observer can
+/// terminate a helper process at an exact before/after boundary.
+#[cfg(feature = "durability-qualification")]
+#[derive(Clone, Default)]
+pub struct StorageFaultPlan {
+    specifications: Vec<FaultSpecification>,
+    observer: Option<StorageObserver>,
+}
+
+#[cfg(feature = "durability-qualification")]
+impl fmt::Debug for StorageFaultPlan {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("StorageFaultPlan")
+            .field("specifications", &self.specifications)
+            .field("has_observer", &self.observer.is_some())
+            .finish()
+    }
+}
+
+#[cfg(feature = "durability-qualification")]
+impl StorageFaultPlan {
+    /// Creates an empty plan that observes real filesystem behavior.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            specifications: Vec::new(),
+            observer: None,
+        }
+    }
+
+    /// Adds an effect for an exact one-based occurrence of a boundary.
+    ///
+    /// An occurrence of zero never fires.
+    #[must_use]
+    pub fn on_occurrence(
+        mut self,
+        point: StorageFaultPoint,
+        occurrence: usize,
+        effect: StorageFaultEffect,
+    ) -> Self {
+        self.specifications.push(FaultSpecification {
+            point,
+            occurrence,
+            effect,
+        });
+        self
+    }
+
+    /// Adds an effect for the first occurrence of a boundary.
+    #[must_use]
+    pub fn once(self, point: StorageFaultPoint, effect: StorageFaultEffect) -> Self {
+        self.on_occurrence(point, 1, effect)
+    }
+
+    /// Installs a callback invoked before and after every instrumented operation.
+    #[must_use]
+    pub fn with_observer(
+        mut self,
+        observer: impl Fn(StorageEvent) + Send + Sync + 'static,
+    ) -> Self {
+        self.observer = Some(Arc::new(observer));
+        self
+    }
+}
+
+#[cfg(feature = "durability-qualification")]
+#[derive(Debug)]
+struct FaultRuntimeState {
+    counts: BTreeMap<StorageFaultPoint, usize>,
+}
+
+#[cfg(feature = "durability-qualification")]
+#[derive(Clone)]
+struct FileSystem {
+    plan: StorageFaultPlan,
+    state: Arc<Mutex<FaultRuntimeState>>,
+}
+
+#[cfg(not(feature = "durability-qualification"))]
 #[derive(Debug, Clone, Copy, Default)]
 struct FileSystem;
+
+#[cfg(feature = "durability-qualification")]
+impl fmt::Debug for FileSystem {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("FileSystem")
+            .field("plan", &self.plan)
+            .finish_non_exhaustive()
+    }
+}
 
 #[derive(Debug)]
 struct OperationFailure {
@@ -107,6 +367,293 @@ struct OperationFailure {
     may_have_modified: bool,
 }
 
+#[cfg(feature = "durability-qualification")]
+impl FileSystem {
+    fn standard() -> Self {
+        Self::new(StorageFaultPlan::new())
+    }
+
+    fn new(plan: StorageFaultPlan) -> Self {
+        Self {
+            plan,
+            state: Arc::new(Mutex::new(FaultRuntimeState {
+                counts: BTreeMap::new(),
+            })),
+        }
+    }
+
+    fn begin_operation(
+        &self,
+        point: StorageFaultPoint,
+    ) -> Result<(usize, Option<StorageFaultEffect>), OperationFailure> {
+        let occurrence = {
+            let mut state = self.state.lock().map_err(|_| OperationFailure {
+                source: io::Error::other("storage fault state lock is poisoned"),
+                may_have_modified: false,
+            })?;
+            let count = state.counts.entry(point).or_default();
+            *count = count.saturating_add(1);
+            *count
+        };
+        self.observe(point, occurrence, StorageEventMoment::Before);
+        let effect = self
+            .plan
+            .specifications
+            .iter()
+            .find(|entry| entry.point == point && entry.occurrence == occurrence)
+            .map(|entry| entry.effect);
+        Ok((occurrence, effect))
+    }
+
+    fn observe(&self, point: StorageFaultPoint, occurrence: usize, moment: StorageEventMoment) {
+        if let Some(observer) = &self.plan.observer {
+            observer(StorageEvent {
+                point,
+                occurrence,
+                moment,
+            });
+        }
+    }
+
+    fn write_all(
+        &self,
+        file: &mut File,
+        target: StorageTarget,
+        bytes: &[u8],
+    ) -> Result<(), OperationFailure> {
+        let point = StorageFaultPoint::new(StorageOperation::Write, target);
+        let (occurrence, mut effect) = self.begin_operation(point)?;
+        let mut written = 0;
+        let result = loop {
+            if written == bytes.len() {
+                break Ok(());
+            }
+            let attempt = match effect.take() {
+                Some(StorageFaultEffect::Error(failure)) => Err(OperationFailure {
+                    source: failure.into_io_error(),
+                    may_have_modified: written != 0,
+                }),
+                Some(StorageFaultEffect::ShortWrite {
+                    bytes: prefix_length,
+                }) => {
+                    let prefix_length = prefix_length.min(bytes.len() - written);
+                    if prefix_length == 0 {
+                        Ok(0)
+                    } else {
+                        file.write(&bytes[written..written + prefix_length])
+                            .map_err(|source| OperationFailure {
+                                source,
+                                may_have_modified: true,
+                            })
+                    }
+                }
+                Some(StorageFaultEffect::PartialWrite {
+                    bytes: prefix_length,
+                    failure,
+                }) => {
+                    let prefix_length = prefix_length.min(bytes.len() - written);
+                    if let Err(source) = file.write_all(&bytes[written..written + prefix_length]) {
+                        Err(OperationFailure {
+                            source,
+                            may_have_modified: true,
+                        })
+                    } else {
+                        Err(OperationFailure {
+                            source: failure.into_io_error(),
+                            may_have_modified: written != 0 || prefix_length != 0,
+                        })
+                    }
+                }
+                None => file
+                    .write(&bytes[written..])
+                    .map_err(|source| OperationFailure {
+                        source,
+                        may_have_modified: written != 0,
+                    }),
+            };
+            let completed = match attempt {
+                Ok(completed) => completed,
+                Err(failure) if failure.source.kind() == io::ErrorKind::Interrupted => continue,
+                Err(failure) => break Err(failure),
+            };
+            if completed == 0 {
+                break Err(OperationFailure {
+                    source: io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "storage write made no progress",
+                    ),
+                    may_have_modified: written != 0,
+                });
+            }
+            written = written.saturating_add(completed);
+        };
+        self.observe(
+            point,
+            occurrence,
+            if result.is_ok() {
+                StorageEventMoment::AfterSuccess
+            } else {
+                StorageEventMoment::AfterFailure
+            },
+        );
+        result
+    }
+
+    fn simple_operation<T>(
+        &self,
+        point: StorageFaultPoint,
+        operation: impl FnOnce() -> io::Result<T>,
+    ) -> Result<T, OperationFailure> {
+        let (occurrence, effect) = self.begin_operation(point)?;
+        let result = match effect {
+            Some(effect) => {
+                let failure = match effect {
+                    StorageFaultEffect::Error(failure)
+                    | StorageFaultEffect::PartialWrite { failure, .. } => failure,
+                    StorageFaultEffect::ShortWrite { .. } => StorageFailure::InputOutput,
+                };
+                Err(OperationFailure {
+                    source: failure.into_io_error(),
+                    may_have_modified: false,
+                })
+            }
+            None => operation().map_err(|source| OperationFailure {
+                source,
+                may_have_modified: true,
+            }),
+        };
+        self.observe(
+            point,
+            occurrence,
+            if result.is_ok() {
+                StorageEventMoment::AfterSuccess
+            } else {
+                StorageEventMoment::AfterFailure
+            },
+        );
+        result
+    }
+
+    fn metadata(
+        &self,
+        path: &Path,
+        target: StorageTarget,
+    ) -> Result<fs::Metadata, OperationFailure> {
+        self.simple_operation(
+            StorageFaultPoint::new(StorageOperation::Metadata, target),
+            || path.metadata(),
+        )
+    }
+
+    fn try_exists(&self, path: &Path, target: StorageTarget) -> Result<bool, OperationFailure> {
+        self.simple_operation(
+            StorageFaultPoint::new(StorageOperation::Metadata, target),
+            || path.try_exists(),
+        )
+    }
+
+    fn directory_entry_exists(
+        &self,
+        path: &Path,
+        target: StorageTarget,
+    ) -> Result<bool, OperationFailure> {
+        self.simple_operation(
+            StorageFaultPoint::new(StorageOperation::Metadata, target),
+            || match fs::symlink_metadata(path) {
+                Ok(_) => Ok(true),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+                Err(error) => Err(error),
+            },
+        )
+    }
+
+    fn flush(&self, file: &mut File, target: StorageTarget) -> Result<(), OperationFailure> {
+        self.simple_operation(
+            StorageFaultPoint::new(StorageOperation::Flush, target),
+            || file.flush(),
+        )
+    }
+
+    fn sync_data(&self, file: &File, target: StorageTarget) -> Result<(), OperationFailure> {
+        self.simple_operation(
+            StorageFaultPoint::new(StorageOperation::SyncData, target),
+            || file.sync_data(),
+        )
+    }
+
+    fn sync_all(&self, file: &File, target: StorageTarget) -> Result<(), OperationFailure> {
+        self.simple_operation(
+            StorageFaultPoint::new(StorageOperation::SyncAll, target),
+            || file.sync_all(),
+        )
+    }
+
+    fn set_len(
+        &self,
+        file: &File,
+        target: StorageTarget,
+        length: u64,
+    ) -> Result<(), OperationFailure> {
+        self.simple_operation(
+            StorageFaultPoint::new(StorageOperation::SetLen, target),
+            || file.set_len(length),
+        )
+    }
+
+    fn rename(
+        &self,
+        from: &Path,
+        to: &Path,
+        target: StorageTarget,
+    ) -> Result<(), OperationFailure> {
+        self.simple_operation(
+            StorageFaultPoint::new(StorageOperation::Rename, target),
+            || fs::rename(from, to),
+        )
+    }
+
+    fn remove_file(&self, path: &Path, target: StorageTarget) -> Result<(), OperationFailure> {
+        self.simple_operation(
+            StorageFaultPoint::new(StorageOperation::Remove, target),
+            || fs::remove_file(path),
+        )
+    }
+
+    fn open_read_write(
+        &self,
+        path: &Path,
+        target: StorageTarget,
+    ) -> Result<File, OperationFailure> {
+        self.simple_operation(
+            StorageFaultPoint::new(StorageOperation::Open, target),
+            || OpenOptions::new().read(true).write(true).open(path),
+        )
+    }
+
+    fn seek(
+        &self,
+        file: &mut File,
+        position: SeekFrom,
+        target: StorageTarget,
+    ) -> Result<u64, OperationFailure> {
+        self.simple_operation(
+            StorageFaultPoint::new(StorageOperation::Seek, target),
+            || file.seek(position),
+        )
+    }
+
+    fn sync_directory(&self, root: &Path) -> Result<(), OperationFailure> {
+        self.simple_operation(
+            StorageFaultPoint::new(
+                StorageOperation::DirectorySync,
+                StorageTarget::StoreDirectory,
+            ),
+            || File::open(root)?.sync_all(),
+        )
+    }
+}
+
+#[cfg(not(feature = "durability-qualification"))]
 // Keep this interface identical to the stateful qualification implementation so
 // production call sites exercise the same storage boundaries in either build.
 #[allow(clippy::trivially_copy_pass_by_ref, clippy::unused_self)]
@@ -264,6 +811,20 @@ pub enum DurabilityLevel {
     Flush,
     /// Request stable storage with `sync_data`.
     Sync,
+}
+
+/// A crash boundary used by deterministic commit-failure tests.
+#[cfg(feature = "durability-qualification")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitFault {
+    /// Fail before writing a WAL frame.
+    BeforeAppend,
+    /// Fail after the complete frame is appended.
+    AfterAppend,
+    /// Fail after the configured durability operation.
+    AfterFlush,
+    /// Fail after mutations become visible in memory.
+    AfterPublish,
 }
 
 /// Why sequential WAL decoding stopped.
@@ -673,6 +1234,33 @@ impl DurableStore {
             FileSystem::standard(),
             Observer::default(),
             resource_limits,
+        )
+    }
+
+    /// Opens a store through a deterministic filesystem fault and observation seam.
+    ///
+    /// The standard filesystem remains authoritative; the plan only intercepts
+    /// the documented boundaries. This entry point is intended for durability
+    /// qualification and process-crash harnesses.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same recovery errors as [`DurableStore::open`], including an
+    /// injected [`DurableError::Io`] at a configured boundary. A failure after
+    /// the recovered WAL replacement is renamed is reported as
+    /// [`DurableError::RecoveryPublicationUncertain`]; callers must reopen to
+    /// learn whether the directory entry became durable.
+    #[cfg(feature = "durability-qualification")]
+    pub fn open_with_faults(
+        root: impl AsRef<Path>,
+        durability: DurabilityLevel,
+        fault_plan: StorageFaultPlan,
+    ) -> Result<(Self, RecoveryReport), DurableError> {
+        Self::open_with_file_system(
+            root,
+            durability,
+            FileSystem::new(fault_plan),
+            &Observer::default(),
         )
     }
 
@@ -1522,7 +2110,14 @@ impl Transaction {
     /// Returns an error for WAL encoding, I/O, storage publication, or a
     /// finished transaction.
     pub fn commit(self) -> Result<CommitInfo, DurableError> {
-        self.commit_inner(|_| Ok(()))
+        #[cfg(feature = "durability-qualification")]
+        {
+            self.commit_inner(None, |_| Ok(()))
+        }
+        #[cfg(not(feature = "durability-qualification"))]
+        {
+            self.commit_inner(|_| Ok(()))
+        }
     }
 
     /// Validates the complete transaction-visible state before committing.
@@ -1535,7 +2130,25 @@ impl Transaction {
         self,
         validate: impl FnOnce(&BTreeMap<String, TensorData>) -> Result<(), String>,
     ) -> Result<CommitInfo, DurableError> {
-        self.commit_inner(validate)
+        #[cfg(feature = "durability-qualification")]
+        {
+            self.commit_inner(None, validate)
+        }
+        #[cfg(not(feature = "durability-qualification"))]
+        {
+            self.commit_inner(validate)
+        }
+    }
+
+    /// Commits with one deterministic simulated crash boundary.
+    ///
+    /// # Errors
+    ///
+    /// Always returns [`DurableError::InjectedCrash`] when the selected boundary
+    /// is reached; earlier failures retain their specific error.
+    #[cfg(feature = "durability-qualification")]
+    pub fn commit_with_fault(self, fault: CommitFault) -> Result<CommitInfo, DurableError> {
+        self.commit_inner(Some(fault), |_| Ok(()))
     }
 
     #[allow(
@@ -1544,6 +2157,7 @@ impl Transaction {
     )]
     fn commit_inner(
         mut self,
+        #[cfg(feature = "durability-qualification")] fault: Option<CommitFault>,
         validate: impl FnOnce(&BTreeMap<String, TensorData>) -> Result<(), String>,
     ) -> Result<CommitInfo, DurableError> {
         let mut observation = CommitObservation::new(
@@ -1558,6 +2172,8 @@ impl Transaction {
             &visible,
             self.store.shared.resource_limits.database_state_bytes,
         )?;
+        #[cfg(feature = "durability-qualification")]
+        self.inject_commit_fault(fault, CommitFault::BeforeAppend)?;
         let mutations = self
             .writes
             .iter()
@@ -1614,6 +2230,8 @@ impl Transaction {
                 .shared
                 .wal_position
                 .store(position, Ordering::Release);
+            #[cfg(feature = "durability-qualification")]
+            self.inject_commit_fault(fault, CommitFault::AfterAppend)?;
             let mut synchronization = (self.store.shared.durability != DurabilityLevel::Memory)
                 .then(|| {
                     SynchronizationObservation::new(
@@ -1642,6 +2260,8 @@ impl Transaction {
             if let Some(observation) = &mut synchronization {
                 observation.succeed();
             }
+            #[cfg(feature = "durability-qualification")]
+            self.inject_commit_fault(fault, CommitFault::AfterFlush)?;
             position
         };
         if let Err(error) = self.store.shared.memory.apply_batch(&mutations) {
@@ -1653,9 +2273,29 @@ impl Transaction {
             mutations: mutations.len(),
             wal_position,
         };
+        #[cfg(feature = "durability-qualification")]
+        if let Err(error) = self.inject_commit_fault(fault, CommitFault::AfterPublish) {
+            self.finish();
+            return Err(error);
+        }
         self.finish();
         observation.succeed();
         Ok(info)
+    }
+
+    #[cfg(feature = "durability-qualification")]
+    fn inject_commit_fault(
+        &self,
+        configured: Option<CommitFault>,
+        boundary: CommitFault,
+    ) -> Result<(), DurableError> {
+        if configured != Some(boundary) {
+            return Ok(());
+        }
+        if boundary != CommitFault::BeforeAppend {
+            self.store.shared.poisoned.store(true, Ordering::Release);
+        }
+        Err(DurableError::InjectedCrash(boundary))
     }
 
     fn merged_view(&self) -> BTreeMap<String, TensorData> {
@@ -2191,7 +2831,10 @@ fn encode_store_state() -> Vec<u8> {
     bytes
 }
 
-#[allow(clippy::trivially_copy_pass_by_ref)]
+#[cfg_attr(
+    not(feature = "durability-qualification"),
+    allow(clippy::trivially_copy_pass_by_ref)
+)]
 fn read_store_state(path: &Path, file_system: &FileSystem) -> Result<bool, DurableError> {
     if !file_system.directory_entry_exists(path, StorageTarget::StoreState)? {
         return Ok(false);
@@ -2240,7 +2883,10 @@ fn read_store_state(path: &Path, file_system: &FileSystem) -> Result<bool, Durab
     Ok(true)
 }
 
-#[allow(clippy::trivially_copy_pass_by_ref)]
+#[cfg_attr(
+    not(feature = "durability-qualification"),
+    allow(clippy::trivially_copy_pass_by_ref)
+)]
 fn cleanup_abandoned_files(
     root: &Path,
     names: &[&str],
@@ -2268,7 +2914,10 @@ fn cleanup_abandoned_files(
     Ok(())
 }
 
-#[allow(clippy::trivially_copy_pass_by_ref)]
+#[cfg_attr(
+    not(feature = "durability-qualification"),
+    allow(clippy::trivially_copy_pass_by_ref)
+)]
 fn reconcile_snapshot_for_open(
     root: &Path,
     wal_length: u64,
@@ -2335,7 +2984,10 @@ fn reconcile_snapshot_for_open(
     }
 }
 
-#[allow(clippy::trivially_copy_pass_by_ref)]
+#[cfg_attr(
+    not(feature = "durability-qualification"),
+    allow(clippy::trivially_copy_pass_by_ref)
+)]
 fn copy_exact_range(
     source: &mut File,
     destination: &mut File,
@@ -2368,7 +3020,10 @@ fn copy_exact_range(
     Ok(())
 }
 
-#[allow(clippy::trivially_copy_pass_by_ref)]
+#[cfg_attr(
+    not(feature = "durability-qualification"),
+    allow(clippy::trivially_copy_pass_by_ref)
+)]
 fn replace_wal_prefix(
     root: &Path,
     wal_path: &Path,
@@ -2440,7 +3095,10 @@ struct LoadedSnapshot {
     records: Vec<(String, TensorData)>,
 }
 
-#[allow(clippy::trivially_copy_pass_by_ref)]
+#[cfg_attr(
+    not(feature = "durability-qualification"),
+    allow(clippy::trivially_copy_pass_by_ref)
+)]
 fn read_snapshot(
     path: &Path,
     file_system: &FileSystem,
@@ -2713,6 +3371,10 @@ pub enum DurableError {
         /// Current WAL length.
         wal_length: u64,
     },
+    /// A deterministic crash boundary interrupted commit.
+    #[cfg(feature = "durability-qualification")]
+    #[error("injected crash at {0:?}")]
+    InjectedCrash(CommitFault),
     /// Pre-commit validation rejected the visible state.
     #[error("transaction validation failed: {0}")]
     Validation(String),

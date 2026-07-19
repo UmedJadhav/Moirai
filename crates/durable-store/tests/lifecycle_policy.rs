@@ -10,6 +10,12 @@ use moirai_durable_store::{
 use moirai_tensor_store::KeyValueStore;
 use tempfile::TempDir;
 
+#[cfg(feature = "durability-qualification")]
+use moirai_durable_store::{
+    DurableError, StorageFailure, StorageFaultEffect, StorageFaultPlan, StorageFaultPoint,
+    StorageOperation, StorageTarget,
+};
+
 fn record(value: i64) -> TensorData {
     let mut data = TensorData::new();
     data.insert("value", TensorValue::Scalar(ScalarValue::Int(value)))
@@ -254,4 +260,236 @@ fn startup_removes_dangling_known_temporary_symlink_without_following_it() {
     assert!(!temporary.exists());
     assert!(fs::symlink_metadata(&temporary).is_err());
     assert!(!dangling_target.exists());
+}
+
+#[cfg(feature = "durability-qualification")]
+#[test]
+fn cleanup_failure_is_non_destructive_and_releases_the_lease() {
+    let directory = TempDir::new().expect("temporary directory");
+    let store = open(&directory);
+    store.put("key".to_owned(), record(5)).expect("commit");
+    drop(store);
+    let wal_before = fs::read(directory.path().join("store.wal")).expect("read WAL");
+    let temporary = directory.path().join("snapshot.tmp");
+    fs::write(&temporary, b"abandoned").expect("write temporary file");
+    let plan = StorageFaultPlan::new().once(
+        StorageFaultPoint::new(StorageOperation::Remove, StorageTarget::SnapshotTemporary),
+        StorageFaultEffect::Error(StorageFailure::PermissionDenied),
+    );
+
+    let error = DurableStore::open_with_faults(directory.path(), DurabilityLevel::Sync, plan)
+        .expect_err("cleanup must fail");
+    assert!(
+        matches!(error, DurableError::Io(source) if source.kind() == std::io::ErrorKind::PermissionDenied)
+    );
+    assert_eq!(
+        fs::read(&temporary).expect("temporary preserved"),
+        b"abandoned"
+    );
+    assert_eq!(
+        fs::read(directory.path().join("store.wal")).expect("WAL preserved"),
+        wal_before
+    );
+
+    let recovered = open(&directory);
+    assert_eq!(recovered.len().expect("record count"), 1);
+    assert!(!temporary.exists());
+}
+
+#[cfg(feature = "durability-qualification")]
+#[test]
+fn cleanup_metadata_and_directory_sync_failures_are_retryable() {
+    let metadata_directory = TempDir::new().expect("metadata directory");
+    let metadata_temporary = metadata_directory.path().join("snapshot.tmp");
+    fs::write(&metadata_temporary, b"abandoned").expect("write temporary file");
+    let metadata_plan = StorageFaultPlan::new().once(
+        StorageFaultPoint::new(StorageOperation::Metadata, StorageTarget::SnapshotTemporary),
+        StorageFaultEffect::Error(StorageFailure::PermissionDenied),
+    );
+    assert!(matches!(
+        DurableStore::open_with_faults(
+            metadata_directory.path(),
+            DurabilityLevel::Sync,
+            metadata_plan,
+        ),
+        Err(DurableError::Io(source)) if source.kind() == std::io::ErrorKind::PermissionDenied
+    ));
+    assert_eq!(
+        fs::read(&metadata_temporary).expect("temporary preserved"),
+        b"abandoned"
+    );
+    drop(open(&metadata_directory));
+    assert!(!metadata_temporary.exists());
+
+    let sync_directory = TempDir::new().expect("sync directory");
+    let sync_temporary = sync_directory.path().join("snapshot.tmp");
+    fs::write(&sync_temporary, b"abandoned").expect("write temporary file");
+    let sync_point = StorageFaultPoint::new(
+        StorageOperation::DirectorySync,
+        StorageTarget::StoreDirectory,
+    );
+    let sync_plan = StorageFaultPlan::new().once(
+        sync_point,
+        StorageFaultEffect::Error(StorageFailure::InputOutput),
+    );
+    assert!(
+        DurableStore::open_with_faults(sync_directory.path(), DurabilityLevel::Sync, sync_plan,)
+            .is_err()
+    );
+    assert!(!sync_temporary.exists());
+
+    let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observed = std::sync::Arc::clone(&events);
+    let retry_plan = StorageFaultPlan::new().with_observer(move |event| {
+        observed.lock().expect("event lock").push(event);
+    });
+    let retry =
+        DurableStore::open_with_faults(sync_directory.path(), DurabilityLevel::Sync, retry_plan)
+            .expect("retry cleanup")
+            .0;
+    assert!(retry.is_empty().expect("empty store"));
+    assert!(events.lock().expect("event lock").iter().any(|event| {
+        event.point == sync_point
+            && event.moment == moirai_durable_store::StorageEventMoment::AfterSuccess
+    }));
+}
+
+#[cfg(feature = "durability-qualification")]
+#[test]
+fn post_rename_open_and_seek_failures_poison_handle_and_diagnostics() {
+    for operation in [StorageOperation::Open, StorageOperation::Seek] {
+        let directory = TempDir::new().expect("temporary directory");
+        let seeded = open(&directory);
+        seeded.put("key".to_owned(), record(8)).expect("commit");
+        drop(seeded);
+        let plan = StorageFaultPlan::new().once(
+            StorageFaultPoint::new(operation, StorageTarget::Wal),
+            StorageFaultEffect::Error(StorageFailure::InputOutput),
+        );
+        let store = DurableStore::open_with_faults(directory.path(), DurabilityLevel::Sync, plan)
+            .expect("open with plan")
+            .0;
+
+        assert!(matches!(
+            store.run_lifecycle(&LifecyclePolicy::reclaiming(SnapshotTrigger::Always)),
+            Err(DurableError::LifecyclePublicationUncertain { .. })
+        ));
+        assert!(matches!(store.begin(), Err(DurableError::StorePoisoned)));
+        assert!(matches!(
+            store.lifecycle_diagnostics(),
+            Err(DurableError::StorePoisoned)
+        ));
+        drop(store);
+
+        let recovered = open(&directory);
+        assert!(recovered.get("key").expect("read recovered key").is_some());
+        assert_eq!(
+            recovered
+                .lifecycle_diagnostics()
+                .expect("recovered diagnostics")
+                .wal_bytes,
+            0
+        );
+    }
+}
+
+#[cfg(feature = "durability-qualification")]
+#[test]
+fn prepublication_reclamation_failure_restores_wal_cursor_for_reuse() {
+    let directory = TempDir::new().expect("temporary directory");
+    let seeded = open(&directory);
+    seeded.put("before".to_owned(), record(1)).expect("commit");
+    drop(seeded);
+    let plan = StorageFaultPlan::new().once(
+        StorageFaultPoint::new(
+            StorageOperation::SyncData,
+            StorageTarget::WalRecoveryTemporary,
+        ),
+        StorageFaultEffect::Error(StorageFailure::InputOutput),
+    );
+    let store = DurableStore::open_with_faults(directory.path(), DurabilityLevel::Sync, plan)
+        .expect("open with plan")
+        .0;
+
+    assert!(
+        store
+            .run_lifecycle(&LifecyclePolicy::reclaiming(SnapshotTrigger::Always))
+            .is_err()
+    );
+    store
+        .put("after".to_owned(), record(2))
+        .expect("safe handle remains appendable");
+    drop(store);
+
+    let recovered = open(&directory);
+    assert!(recovered.get("before").expect("read before").is_some());
+    assert!(recovered.get("after").expect("read after").is_some());
+}
+
+#[cfg(feature = "durability-qualification")]
+#[test]
+fn interrupted_reclamation_recovers_through_the_prepared_snapshot() {
+    let cases = [
+        (
+            StorageFaultPoint::new(
+                StorageOperation::DirectorySync,
+                StorageTarget::StoreDirectory,
+            ),
+            6,
+        ),
+        (
+            StorageFaultPoint::new(StorageOperation::Rename, StorageTarget::Snapshot),
+            2,
+        ),
+        (
+            StorageFaultPoint::new(
+                StorageOperation::DirectorySync,
+                StorageTarget::StoreDirectory,
+            ),
+            7,
+        ),
+    ];
+
+    for (point, occurrence) in cases {
+        let directory = TempDir::new().expect("temporary directory");
+        let seeded = open(&directory);
+        seeded.put("a".to_owned(), record(1)).expect("first commit");
+        seeded
+            .put("b".to_owned(), record(2))
+            .expect("second commit");
+        let expected = seeded.scan_prefix("").expect("expected state");
+        drop(seeded);
+        let plan = StorageFaultPlan::new().on_occurrence(
+            point,
+            occurrence,
+            StorageFaultEffect::Error(StorageFailure::InputOutput),
+        );
+        let store = DurableStore::open_with_faults(directory.path(), DurabilityLevel::Sync, plan)
+            .expect("open with fault plan")
+            .0;
+
+        assert!(matches!(
+            store.run_lifecycle(&LifecyclePolicy::reclaiming(SnapshotTrigger::Always)),
+            Err(DurableError::LifecyclePublicationUncertain { .. })
+        ));
+        drop(store);
+
+        let recovered = open(&directory);
+        assert_eq!(
+            recovered.scan_prefix("").expect("recovered state"),
+            expected
+        );
+        let diagnostics = recovered
+            .lifecycle_diagnostics()
+            .expect("recovered diagnostics");
+        assert_eq!(diagnostics.wal_bytes, 0);
+        assert_eq!(diagnostics.recovery_floor, 0);
+        assert_eq!(
+            diagnostics
+                .last_successful_snapshot
+                .expect("snapshot info")
+                .wal_position,
+            0
+        );
+    }
 }
