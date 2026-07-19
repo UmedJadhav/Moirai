@@ -377,9 +377,13 @@ dependencies = [
 name = "moirai-durable-store"
 version = "0.1.0"
 dependencies = [
+ "criterion",
  "moirai-core-types",
+ "moirai-graph-engine",
  "moirai-observability",
+ "moirai-relational-engine",
  "moirai-tensor-store",
+ "proptest",
  "rustix",
  "serde",
  "serde_json",

@@ -21,7 +21,15 @@ serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
+moirai-graph-engine.workspace = true
+moirai-relational-engine.workspace = true
+proptest.workspace = true
 tempfile.workspace = true
+
+[[bench]]
+name = "commit_latency"
+harness = false
 
 [[test]]
 name = "storage_faults"

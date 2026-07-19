@@ -12,6 +12,7 @@ publish = false
 
 [workspace.dependencies]
 moirai-core-types = { path = "crates/core-types" }
+moirai-graph-engine = { path = "crates/graph-engine" }
 moirai-observability = { path = "crates/observability" }
 moirai-query-language = { path = "crates/query-language" }
 moirai-relational-engine = { path = "crates/relational-engine" }
