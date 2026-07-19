@@ -24,8 +24,11 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 const WAL_MAGIC: [u8; 4] = *b"MRWL";
+const SNAPSHOT_MAGIC: [u8; 4] = *b"MRSP";
 /// Current write-ahead log format version.
 pub const WAL_FORMAT_VERSION: u16 = 1;
+/// Current snapshot format version.
+pub const SNAPSHOT_FORMAT_VERSION: u16 = 1;
 const BATCH_OPERATION: u8 = 1;
 const HEADER_BYTES: usize = 4 + 2 + 4 + 8 + 1;
 const CRC_BYTES: usize = 4;
@@ -36,8 +39,11 @@ pub const MAX_TRANSACTION_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_DATABASE_STATE_BYTES: u64 = 512 * 1024 * 1024;
 /// Maximum valid WAL bytes following the installed snapshot position.
 pub const MAX_WAL_BYTES_AFTER_RECOVERY_FLOOR: u64 = 512 * 1024 * 1024;
+const MAX_RECOVERY_BYTES: u64 = 1024 * 1024 * 1024;
 const WAL_FILE: &str = "store.wal";
 const WAL_RECOVERY_FILE: &str = "store.wal.recovery.tmp";
+const SNAPSHOT_FILE: &str = "snapshot.bin";
+const SNAPSHOT_TEMPORARY_FILE: &str = "snapshot.tmp";
 
 /// Reason a durable-store directory was rejected at its local trust boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
@@ -65,6 +71,10 @@ mod storage_target {
         Wal,
         /// A synchronized replacement WAL prepared during recovery.
         WalRecoveryTemporary,
+        /// The installed snapshot.
+        Snapshot,
+        /// The temporary snapshot written before installation.
+        SnapshotTemporary,
     }
 }
 
@@ -146,6 +156,13 @@ impl FileSystem {
         })
     }
 
+    fn sync_all(&self, file: &File, _target: StorageTarget) -> Result<(), OperationFailure> {
+        file.sync_all().map_err(|source| OperationFailure {
+            source,
+            may_have_modified: true,
+        })
+    }
+
     fn set_len(
         &self,
         file: &File,
@@ -215,6 +232,26 @@ pub enum RecoveryStop {
     Corrupt,
 }
 
+/// Structural reason a present snapshot cannot be trusted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotCorruption {
+    /// The fixed snapshot header is incomplete.
+    TruncatedHeader,
+    /// The file does not begin with the snapshot marker.
+    InvalidMagic,
+    /// The declared payload length does not match the file length.
+    InvalidLength {
+        /// Payload bytes declared in the header.
+        declared_payload_bytes: u32,
+        /// Complete bytes present in the file.
+        actual_file_bytes: u64,
+    },
+    /// The encoded checksum does not match the snapshot bytes.
+    ChecksumMismatch,
+    /// The framed payload is not a valid snapshot value.
+    InvalidPayload,
+}
+
 /// Result of opening and recovering a durable store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecoveryReport {
@@ -239,6 +276,17 @@ pub struct CommitInfo {
     pub wal_position: u64,
 }
 
+/// Metadata for the last valid snapshot observed or published by this handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotInfo {
+    /// WAL byte position from which recovery continues.
+    pub wal_position: u64,
+    /// Number of authoritative records encoded in the snapshot.
+    pub record_count: usize,
+    /// Encoded snapshot file size.
+    pub file_bytes: u64,
+}
+
 /// A decoded WAL summary suitable for codec fuzzing and diagnostics.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WalInspection {
@@ -253,10 +301,6 @@ pub struct WalInspection {
 #[derive(Debug)]
 struct Shared {
     memory: MemoryStore,
-    #[expect(
-        dead_code,
-        reason = "course: snapshot publication writes beside the WAL next"
-    )]
     root: PathBuf,
     file_system: FileSystem,
     wal: Mutex<File>,
@@ -428,14 +472,15 @@ pub struct DurableStore {
 }
 
 impl DurableStore {
-    /// Opens a store, replays complete WAL batches, and truncates any torn or
-    /// corrupt tail written in the supported format.
+    /// Opens a store, loads a valid snapshot, replays complete WAL batches, and
+    /// truncates any torn or corrupt tail written in the supported format.
     ///
     /// # Errors
     ///
-    /// Returns [`DurableError::UnsupportedWalVersion`] without rewriting the
-    /// WAL when its version is not supported. Other failures include
-    /// directory, file, WAL, codec, and storage errors.
+    /// Returns [`DurableError::UnsupportedWalVersion`] or
+    /// [`DurableError::UnsupportedSnapshotVersion`] without rewriting either
+    /// input file when its version is not supported. Other failures include
+    /// directory, file, snapshot, WAL, codec, and storage errors.
     pub fn open(
         root: impl AsRef<Path>,
         durability: DurabilityLevel,
@@ -474,7 +519,11 @@ impl DurableStore {
         prepare_store_directory(&root)?;
         let root = root.canonicalize()?;
         let lease = acquire_directory(&root)?;
-        cleanup_abandoned_files(&root, &[WAL_RECOVERY_FILE], &file_system)?;
+        cleanup_abandoned_files(
+            &root,
+            &[SNAPSHOT_TEMPORARY_FILE, WAL_RECOVERY_FILE],
+            &file_system,
+        )?;
         let wal_path = root.join(WAL_FILE);
         let wal_existed = file_system.try_exists(&wal_path, StorageTarget::Wal)?;
         let wal_length = if wal_existed {
@@ -482,7 +531,23 @@ impl DurableStore {
         } else {
             0
         };
+        let snapshot = read_snapshot(
+            &root.join(SNAPSHOT_FILE),
+            &file_system,
+            resource_limits.database_state_bytes,
+        )?;
         let memory = MemoryStore::new();
+        let (snapshot_records, snapshot_position, snapshot_next_id) =
+            if let Some(snapshot) = snapshot {
+                apply_loaded_snapshot(&memory, &snapshot)?;
+                (
+                    snapshot.info.record_count,
+                    snapshot.info.wal_position,
+                    snapshot.next_transaction_id,
+                )
+            } else {
+                (0, 0, initial_transaction_id())
+            };
         let mut wal = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -492,12 +557,18 @@ impl DurableStore {
         if !wal_existed {
             file_system.sync_directory(&root)?;
         }
+        if snapshot_position > wal_length {
+            return Err(DurableError::InvalidSnapshotPosition {
+                position: snapshot_position,
+                wal_length,
+            });
+        }
         ensure_wal_extent_within_limit(
             wal_length,
-            0,
+            snapshot_position,
             resource_limits.wal_bytes_after_recovery_floor,
         )?;
-        let start = 0;
+        let start = snapshot_position;
         wal.seek(SeekFrom::Start(start))?;
         let mut tail = Vec::new();
         wal.read_to_end(&mut tail)?;
@@ -530,7 +601,7 @@ impl DurableStore {
             .unwrap_or(0)
             .checked_add(1)
             .ok_or(DurableError::TransactionIdExhausted)?;
-        let next_id = initial_transaction_id().max(replay_next_id);
+        let next_id = snapshot_next_id.max(replay_next_id);
         let store = Self {
             shared: Arc::new(Shared {
                 memory,
@@ -541,7 +612,7 @@ impl DurableStore {
                 poisoned: AtomicBool::new(false),
                 next_transaction_id: AtomicU64::new(next_id),
                 wal_position: AtomicU64::new(valid_wal_bytes),
-                recovery_floor: AtomicU64::new(0),
+                recovery_floor: AtomicU64::new(snapshot_position),
                 resource_limits,
                 durability,
                 _lease: lease,
@@ -550,7 +621,7 @@ impl DurableStore {
         Ok((
             store,
             RecoveryReport {
-                snapshot_records: 0,
+                snapshot_records,
                 replayed_transactions: decoded.frames.len(),
                 valid_wal_bytes,
                 stop: decoded.stop,
@@ -602,6 +673,22 @@ impl DurableStore {
         })
     }
 
+    /// Writes an atomic snapshot at the current WAL position.
+    ///
+    /// The file is fully written and synchronized before an atomic rename.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when another writer is active or snapshot I/O fails.
+    pub fn create_snapshot(&self) -> Result<u64, DurableError> {
+        let transaction = self.begin()?;
+        let position = self.shared.wal_position.load(Ordering::Acquire);
+        let (bytes, info) = self.encode_snapshot_view(&transaction.snapshot, position)?;
+        self.publish_snapshot(&bytes, SNAPSHOT_TEMPORARY_FILE, info)?;
+        transaction.abort();
+        Ok(position)
+    }
+
     /// Returns the current in-memory record count.
     ///
     /// # Errors
@@ -636,6 +723,78 @@ impl DurableStore {
     #[must_use]
     pub fn is_poisoned(&self) -> bool {
         self.shared.poisoned.load(Ordering::Acquire)
+    }
+
+    fn encode_snapshot_view(
+        &self,
+        records: &BTreeMap<String, TensorData>,
+        wal_position: u64,
+    ) -> Result<(Vec<u8>, SnapshotInfo), DurableError> {
+        ensure_database_state_within_limit(
+            records,
+            self.shared.resource_limits.database_state_bytes,
+        )?;
+        let snapshot = SnapshotPayload {
+            log_position: wal_position,
+            next_transaction_id: self.shared.next_transaction_id.load(Ordering::Acquire),
+            records: records
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+        };
+        let payload = serde_json::to_vec(&snapshot)?;
+        let bytes = encode_snapshot(&payload)?;
+        let file_bytes = u64::try_from(bytes.len()).map_err(|_| DurableError::SizeOverflow)?;
+        if file_bytes > MAX_RECOVERY_BYTES {
+            return Err(DurableError::RecoveryInputTooLarge(file_bytes));
+        }
+        Ok((
+            bytes,
+            SnapshotInfo {
+                wal_position,
+                record_count: records.len(),
+                file_bytes,
+            },
+        ))
+    }
+
+    fn write_snapshot_temporary(
+        &self,
+        bytes: &[u8],
+        temporary_name: &str,
+    ) -> Result<(), DurableError> {
+        let temporary = self.shared.root.join(temporary_name);
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(temporary)?;
+        self.shared
+            .file_system
+            .write_all(&mut file, StorageTarget::SnapshotTemporary, bytes)?;
+        self.shared
+            .file_system
+            .sync_all(&file, StorageTarget::SnapshotTemporary)?;
+        Ok(())
+    }
+
+    fn publish_snapshot(
+        &self,
+        bytes: &[u8],
+        temporary_name: &str,
+        info: SnapshotInfo,
+    ) -> Result<(), DurableError> {
+        self.write_snapshot_temporary(bytes, temporary_name)?;
+        let temporary = self.shared.root.join(temporary_name);
+        let final_path = self.shared.root.join(SNAPSHOT_FILE);
+        self.shared
+            .file_system
+            .rename(&temporary, &final_path, StorageTarget::Snapshot)?;
+        self.shared.file_system.sync_directory(&self.shared.root)?;
+        self.shared
+            .recovery_floor
+            .store(info.wal_position, Ordering::Release);
+        Ok(())
     }
 
     fn ensure_usable(&self) -> Result<(), DurableError> {
@@ -961,6 +1120,14 @@ impl Drop for Transaction {
     }
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct SnapshotPayload {
+    log_position: u64,
+    #[serde(default = "initial_transaction_id")]
+    next_transaction_id: u64,
+    records: Vec<(String, TensorData)>,
+}
+
 const fn initial_transaction_id() -> u64 {
     1
 }
@@ -1213,6 +1380,14 @@ fn ensure_database_state_within_limit(
     ensure_database_state_bytes_within_limit(bytes, maximum)
 }
 
+fn ensure_database_state_slice_within_limit(
+    records: &[(String, TensorData)],
+    maximum: u64,
+) -> Result<(), DurableError> {
+    let bytes = serialized_database_state_bytes(records)?;
+    ensure_database_state_bytes_within_limit(bytes, maximum)
+}
+
 fn ensure_wal_extent_within_limit(
     wal_position: u64,
     recovery_floor: u64,
@@ -1227,6 +1402,18 @@ fn ensure_wal_extent_within_limit(
     Ok(())
 }
 
+fn encode_snapshot(payload: &[u8]) -> Result<Vec<u8>, DurableError> {
+    let length = u32::try_from(payload.len()).map_err(|_| DurableError::SizeOverflow)?;
+    let mut bytes = Vec::with_capacity(4 + 2 + 4 + payload.len() + CRC_BYTES);
+    bytes.extend_from_slice(&SNAPSHOT_MAGIC);
+    bytes.extend_from_slice(&SNAPSHOT_FORMAT_VERSION.to_le_bytes());
+    bytes.extend_from_slice(&length.to_le_bytes());
+    bytes.extend_from_slice(payload);
+    let checksum = crc32(&bytes);
+    bytes.extend_from_slice(&checksum.to_le_bytes());
+    Ok(bytes)
+}
+
 #[allow(clippy::trivially_copy_pass_by_ref)]
 fn cleanup_abandoned_files(
     root: &Path,
@@ -1236,6 +1423,7 @@ fn cleanup_abandoned_files(
     for name in names {
         let path = root.join(name);
         let target = match *name {
+            SNAPSHOT_TEMPORARY_FILE => StorageTarget::SnapshotTemporary,
             WAL_RECOVERY_FILE => StorageTarget::WalRecoveryTemporary,
             _ => {
                 return Err(io::Error::new(
@@ -1315,6 +1503,131 @@ fn replace_wal_prefix(
         .write(true)
         .open(wal_path)
         .map_err(|source| DurableError::RecoveryPublicationUncertain { source })
+}
+
+#[derive(Debug)]
+struct LoadedSnapshot {
+    info: SnapshotInfo,
+    next_transaction_id: u64,
+    records: Vec<(String, TensorData)>,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn read_snapshot(
+    path: &Path,
+    file_system: &FileSystem,
+    maximum_database_state_bytes: u64,
+) -> Result<Option<LoadedSnapshot>, DurableError> {
+    if !file_system.directory_entry_exists(path, StorageTarget::Snapshot)? {
+        return Ok(None);
+    }
+    if fs::symlink_metadata(path)?.file_type().is_symlink() {
+        return Err(DurableError::InvalidSnapshot(
+            SnapshotCorruption::InvalidMagic,
+        ));
+    }
+    let metadata = file_system.metadata(path, StorageTarget::Snapshot)?;
+    let file_bytes = metadata.len();
+    if file_bytes > MAX_RECOVERY_BYTES {
+        return Err(DurableError::RecoveryInputTooLarge(file_bytes));
+    }
+    let bytes = fs::read(path)?;
+    let Some(magic) = bytes.get(..SNAPSHOT_MAGIC.len()) else {
+        return Err(DurableError::InvalidSnapshot(
+            SnapshotCorruption::TruncatedHeader,
+        ));
+    };
+    if magic != SNAPSHOT_MAGIC {
+        return Err(DurableError::InvalidSnapshot(
+            SnapshotCorruption::InvalidMagic,
+        ));
+    }
+    let Some(version_bytes) = bytes.get(4..6) else {
+        return Err(DurableError::InvalidSnapshot(
+            SnapshotCorruption::TruncatedHeader,
+        ));
+    };
+    let found = u16::from_le_bytes([version_bytes[0], version_bytes[1]]);
+    if found != SNAPSHOT_FORMAT_VERSION {
+        return Err(DurableError::UnsupportedSnapshotVersion {
+            found,
+            supported: SNAPSHOT_FORMAT_VERSION,
+        });
+    }
+    let Some(header) = bytes.get(..10) else {
+        return Err(DurableError::InvalidSnapshot(
+            SnapshotCorruption::TruncatedHeader,
+        ));
+    };
+    let declared_length = u32::from_le_bytes([header[6], header[7], header[8], header[9]]);
+    let length = usize::try_from(declared_length).map_err(|_| DurableError::SizeOverflow)?;
+    let expected_length = 10_usize
+        .checked_add(length)
+        .and_then(|value| value.checked_add(CRC_BYTES))
+        .ok_or(DurableError::SizeOverflow)?;
+    if bytes.len() != expected_length {
+        return Err(DurableError::InvalidSnapshot(
+            SnapshotCorruption::InvalidLength {
+                declared_payload_bytes: declared_length,
+                actual_file_bytes: file_bytes,
+            },
+        ));
+    }
+    let checksum_offset = bytes.len() - CRC_BYTES;
+    let expected = u32::from_le_bytes([
+        bytes[checksum_offset],
+        bytes[checksum_offset + 1],
+        bytes[checksum_offset + 2],
+        bytes[checksum_offset + 3],
+    ]);
+    if crc32(&bytes[..checksum_offset]) != expected {
+        return Err(DurableError::InvalidSnapshot(
+            SnapshotCorruption::ChecksumMismatch,
+        ));
+    }
+    let snapshot: SnapshotPayload = match serde_json::from_slice(&bytes[10..checksum_offset]) {
+        Ok(snapshot) => snapshot,
+        Err(_) => {
+            return Err(DurableError::InvalidSnapshot(
+                SnapshotCorruption::InvalidPayload,
+            ));
+        }
+    };
+    if snapshot
+        .records
+        .iter()
+        .any(|(key, value)| validate_store_key(key).is_err() || validate_value(value).is_err())
+    {
+        return Err(DurableError::InvalidSnapshot(
+            SnapshotCorruption::InvalidPayload,
+        ));
+    }
+    ensure_database_state_slice_within_limit(&snapshot.records, maximum_database_state_bytes)?;
+    Ok(Some(LoadedSnapshot {
+        info: SnapshotInfo {
+            wal_position: snapshot.log_position,
+            record_count: snapshot.records.len(),
+            file_bytes,
+        },
+        next_transaction_id: snapshot.next_transaction_id,
+        records: snapshot.records,
+    }))
+}
+
+fn apply_loaded_snapshot(
+    memory: &MemoryStore,
+    snapshot: &LoadedSnapshot,
+) -> Result<(), DurableError> {
+    let mutations = snapshot
+        .records
+        .iter()
+        .map(|(key, value)| StoreMutation::Put {
+            key: key.clone(),
+            value: value.clone(),
+        })
+        .collect::<Vec<_>>();
+    memory.apply_batch(&mutations)?;
+    Ok(())
 }
 
 fn validate_key(key: &str) -> Result<(), DurableError> {
@@ -1407,6 +1720,9 @@ pub enum DurableError {
     /// A WAL frame exceeds the supported write-transaction limit.
     #[error("WAL frame is too large: {0} bytes")]
     FrameTooLarge(usize),
+    /// Recovery input exceeded the configured total byte bound.
+    #[error("recovery input is too large: {0} bytes")]
+    RecoveryInputTooLarge(u64),
     /// Serialized authoritative record state exceeds the configured bound.
     #[error("serialized database state is too large: {bytes} bytes; maximum is {maximum} bytes")]
     DatabaseStateTooLarge {
@@ -1423,9 +1739,28 @@ pub enum DurableError {
         /// Version this build can read.
         supported: u16,
     },
+    /// A snapshot declares a format version this build cannot read.
+    #[error("unsupported snapshot format version {found}; supported version is {supported}")]
+    UnsupportedSnapshotVersion {
+        /// Version declared by the snapshot.
+        found: u16,
+        /// Version this build can read.
+        supported: u16,
+    },
+    /// A present snapshot is structurally invalid.
+    #[error("invalid snapshot: {0:?}")]
+    InvalidSnapshot(SnapshotCorruption),
     /// The WAL extent after the recovery floor reached its configured bound.
     #[error("WAL tail reached its configured size limit; create a snapshot")]
     WalLimitExceeded,
+    /// A snapshot refers beyond the available WAL.
+    #[error("snapshot WAL position {position} exceeds WAL length {wal_length}")]
+    InvalidSnapshotPosition {
+        /// Position recorded by the snapshot.
+        position: u64,
+        /// Current WAL length.
+        wal_length: u64,
+    },
     /// A recovered WAL replacement was renamed but its publication could not
     /// be fully confirmed. Reopening determines the authoritative contents.
     #[error("recovered WAL publication could not be confirmed; reopen required")]
@@ -1547,6 +1882,39 @@ mod resource_limit_tests {
         );
         assert_eq!(store.get("second").expect("read store"), None);
         assert!(!store.is_poisoned());
+    }
+
+    #[test]
+    fn snapshot_recovery_rejects_oversized_authoritative_state_without_rewrite() {
+        let directory = tempdir().expect("temporary directory");
+        let (store, _) = DurableStore::open(directory.path(), DurabilityLevel::Memory)
+            .expect("open durable store");
+        store
+            .put("record".to_owned(), TensorData::new())
+            .expect("commit record");
+        store.create_snapshot().expect("create snapshot");
+        drop(store);
+        let snapshot_path = directory.path().join(SNAPSHOT_FILE);
+        let snapshot_before = fs::read(&snapshot_path).expect("read snapshot");
+        let limits = ResourceLimits {
+            database_state_bytes: 2,
+            wal_bytes_after_recovery_floor: MAX_WAL_BYTES_AFTER_RECOVERY_FLOOR,
+        };
+
+        let error = DurableStore::open_with_resource_limits(
+            directory.path(),
+            DurabilityLevel::Memory,
+            limits,
+        )
+        .expect_err("oversized snapshot state must be rejected");
+        assert!(matches!(
+            error,
+            DurableError::DatabaseStateTooLarge { maximum: 2, .. }
+        ));
+        assert_eq!(
+            fs::read(&snapshot_path).expect("read snapshot after rejection"),
+            snapshot_before
+        );
     }
 
     #[test]
@@ -1892,5 +2260,40 @@ mod tests {
         assert_eq!(store.wal_position(), 0);
         assert_eq!(store.len().expect("length"), 0);
         assert!(store.begin().is_ok());
+    }
+
+    #[test]
+    fn stage_snapshot_bounds_replay_and_rejects_damage() {
+        use moirai_tensor_store::KeyValueStore;
+
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let (store, _) = super::DurableStore::open(directory.path(), super::DurabilityLevel::Sync)
+            .expect("open");
+        store.put("a".into(), record(1)).expect("put a");
+        let floor = store.create_snapshot().expect("snapshot");
+        assert_eq!(floor, store.wal_position());
+        store.put("b".into(), record(2)).expect("put b");
+        drop(store);
+
+        let (store, report) =
+            super::DurableStore::open(directory.path(), super::DurabilityLevel::Sync)
+                .expect("reopen");
+        assert_eq!(report.snapshot_records, 1);
+        assert_eq!(report.replayed_transactions, 1);
+        assert_eq!(store.get("b").expect("read"), Some(record(2)));
+        drop(store);
+
+        let snapshot = directory.path().join("snapshot.bin");
+        let mut bytes = std::fs::read(&snapshot).expect("read snapshot");
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        std::fs::write(&snapshot, &bytes).expect("damage snapshot");
+        assert!(matches!(
+            super::DurableStore::open(directory.path(), super::DurabilityLevel::Sync),
+            Err(DurableError::InvalidSnapshot(
+                super::SnapshotCorruption::ChecksumMismatch
+            ))
+        ));
+        assert_eq!(std::fs::read(&snapshot).expect("reread"), bytes);
     }
 }
