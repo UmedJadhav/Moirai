@@ -1,20 +1,23 @@
 //! Single-writer transactions with framed write-ahead logging and snapshots.
 
-#[cfg(test)]
 use std::{
     collections::BTreeSet,
     fs::{self, File, OpenOptions},
-    path::Path,
-    sync::{Mutex, OnceLock},
+    io::{self, Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
 };
-use std::{io, path::PathBuf};
 
-#[cfg(all(unix, test))]
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 
 use moirai_core_types::TensorData;
-use moirai_tensor_store::{StoreError, StoreMutation, validate_mutation};
-#[cfg(test)]
+use moirai_tensor_store::{
+    KeyValueStore, MemoryStore, StoreError, StoreMutation, validate_mutation,
+};
 use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -28,6 +31,8 @@ const CRC_BYTES: usize = 4;
 const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum encoded WAL body produced for one write transaction.
 pub const MAX_TRANSACTION_BYTES: usize = 8 * 1024 * 1024;
+const WAL_FILE: &str = "store.wal";
+const WAL_RECOVERY_FILE: &str = "store.wal.recovery.tmp";
 
 /// Reason a durable-store directory was rejected at its local trust boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
@@ -47,6 +52,154 @@ pub enum StoreDirectoryTrustViolation {
     WritableByOthers,
 }
 
+mod storage_target {
+    /// Storage object affected by a filesystem operation.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum StorageTarget {
+        /// The write-ahead log.
+        Wal,
+        /// A synchronized replacement WAL prepared during recovery.
+        WalRecoveryTemporary,
+    }
+}
+
+use storage_target::StorageTarget;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct FileSystem;
+
+#[derive(Debug)]
+struct OperationFailure {
+    source: io::Error,
+    may_have_modified: bool,
+}
+
+// Keep this interface identical to the stateful qualification implementation so
+// production call sites exercise the same storage boundaries in either build.
+#[allow(clippy::trivially_copy_pass_by_ref, clippy::unused_self)]
+impl FileSystem {
+    const fn standard() -> Self {
+        Self
+    }
+
+    fn write_all(
+        &self,
+        file: &mut File,
+        _target: StorageTarget,
+        bytes: &[u8],
+    ) -> Result<(), OperationFailure> {
+        file.write_all(bytes).map_err(|source| OperationFailure {
+            source,
+            may_have_modified: true,
+        })
+    }
+
+    fn metadata(
+        &self,
+        path: &Path,
+        _target: StorageTarget,
+    ) -> Result<fs::Metadata, OperationFailure> {
+        path.metadata().map_err(|source| OperationFailure {
+            source,
+            may_have_modified: false,
+        })
+    }
+
+    fn try_exists(&self, path: &Path, _target: StorageTarget) -> Result<bool, OperationFailure> {
+        path.try_exists().map_err(|source| OperationFailure {
+            source,
+            may_have_modified: false,
+        })
+    }
+
+    fn directory_entry_exists(
+        &self,
+        path: &Path,
+        _target: StorageTarget,
+    ) -> Result<bool, OperationFailure> {
+        match fs::symlink_metadata(path) {
+            Ok(_) => Ok(true),
+            Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(source) => Err(OperationFailure {
+                source,
+                may_have_modified: false,
+            }),
+        }
+    }
+
+    #[expect(dead_code, reason = "course: Flush durability arrives with commits")]
+    fn flush(&self, file: &mut File, _target: StorageTarget) -> Result<(), OperationFailure> {
+        file.flush().map_err(|source| OperationFailure {
+            source,
+            may_have_modified: true,
+        })
+    }
+
+    fn sync_data(&self, file: &File, _target: StorageTarget) -> Result<(), OperationFailure> {
+        file.sync_data().map_err(|source| OperationFailure {
+            source,
+            may_have_modified: true,
+        })
+    }
+
+    fn set_len(
+        &self,
+        file: &File,
+        _target: StorageTarget,
+        length: u64,
+    ) -> Result<(), OperationFailure> {
+        file.set_len(length).map_err(|source| OperationFailure {
+            source,
+            may_have_modified: true,
+        })
+    }
+
+    fn rename(
+        &self,
+        from: &Path,
+        to: &Path,
+        _target: StorageTarget,
+    ) -> Result<(), OperationFailure> {
+        fs::rename(from, to).map_err(|source| OperationFailure {
+            source,
+            may_have_modified: true,
+        })
+    }
+
+    fn remove_file(&self, path: &Path, _target: StorageTarget) -> Result<(), OperationFailure> {
+        fs::remove_file(path).map_err(|source| OperationFailure {
+            source,
+            may_have_modified: false,
+        })
+    }
+
+    fn sync_directory(&self, root: &Path) -> Result<(), OperationFailure> {
+        File::open(root)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|source| OperationFailure {
+                source,
+                may_have_modified: true,
+            })
+    }
+}
+
+impl From<OperationFailure> for DurableError {
+    fn from(failure: OperationFailure) -> Self {
+        Self::Io(failure.source)
+    }
+}
+
+/// Persistence guarantee requested for committed WAL bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DurabilityLevel {
+    /// Write to the operating-system file cache.
+    Memory,
+    /// Flush the file handle without requesting stable-media persistence.
+    Flush,
+    /// Request stable storage with `sync_data`.
+    Sync,
+}
+
 /// Why sequential WAL decoding stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecoveryStop {
@@ -56,6 +209,19 @@ pub enum RecoveryStop {
     Truncated,
     /// A frame had invalid magic, version, length, operation, payload, or CRC.
     Corrupt,
+}
+
+/// Result of opening and recovering a durable store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecoveryReport {
+    /// Valid snapshot records loaded before WAL replay.
+    pub snapshot_records: usize,
+    /// Complete WAL transactions replayed.
+    pub replayed_transactions: usize,
+    /// Byte position immediately after the last valid WAL frame.
+    pub valid_wal_bytes: u64,
+    /// Decoder stop reason.
+    pub stop: RecoveryStop,
 }
 
 /// A decoded WAL summary suitable for codec fuzzing and diagnostics.
@@ -69,17 +235,36 @@ pub struct WalInspection {
     pub stop: RecoveryStop,
 }
 
-#[cfg(test)]
+#[derive(Debug)]
+#[expect(
+    dead_code,
+    reason = "course: writer transactions read these fields in the next lesson"
+)]
+struct Shared {
+    memory: MemoryStore,
+    #[expect(
+        dead_code,
+        reason = "course: snapshot publication writes beside the WAL next"
+    )]
+    root: PathBuf,
+    file_system: FileSystem,
+    wal: Mutex<File>,
+    writer_active: AtomicBool,
+    poisoned: AtomicBool,
+    next_transaction_id: AtomicU64,
+    wal_position: AtomicU64,
+    durability: DurabilityLevel,
+    _lease: DirectoryLease,
+}
+
 static OPEN_DIRECTORIES: OnceLock<Mutex<BTreeSet<PathBuf>>> = OnceLock::new();
 
-#[cfg(test)]
 #[derive(Debug)]
 struct DirectoryLease {
     root: PathBuf,
     _lock_file: File,
 }
 
-#[cfg(test)]
 impl Drop for DirectoryLease {
     fn drop(&mut self) {
         if let Ok(mut directories) = OPEN_DIRECTORIES
@@ -91,7 +276,6 @@ impl Drop for DirectoryLease {
     }
 }
 
-#[cfg(test)]
 fn prepare_store_directory(path: &Path) -> Result<(), DurableError> {
     if path
         .components()
@@ -128,7 +312,6 @@ fn prepare_store_directory(path: &Path) -> Result<(), DurableError> {
     Ok(())
 }
 
-#[cfg(test)]
 fn validate_directory_path_type(path: &Path, metadata: &fs::Metadata) -> Result<(), DurableError> {
     let reason = if metadata.file_type().is_symlink() {
         Some(StoreDirectoryTrustViolation::SymbolicLink)
@@ -142,14 +325,12 @@ fn validate_directory_path_type(path: &Path, metadata: &fs::Metadata) -> Result<
     })
 }
 
-#[cfg(test)]
 fn validate_store_directory(path: &Path, metadata: &fs::Metadata) -> Result<(), DurableError> {
     validate_directory_path_type(path, metadata)?;
     validate_store_directory_metadata(path, metadata)
 }
 
 #[cfg(unix)]
-#[cfg(test)]
 fn validate_store_directory_metadata(
     path: &Path,
     metadata: &fs::Metadata,
@@ -167,7 +348,6 @@ fn validate_store_directory_metadata(
 }
 
 #[cfg(not(unix))]
-#[cfg(test)]
 fn validate_store_directory_metadata(
     _path: &Path,
     _metadata: &fs::Metadata,
@@ -176,7 +356,6 @@ fn validate_store_directory_metadata(
 }
 
 #[cfg(unix)]
-#[cfg(test)]
 fn create_private_store_directory(path: &Path) -> Result<(), DurableError> {
     let mut builder = fs::DirBuilder::new();
     builder.mode(0o700);
@@ -195,7 +374,6 @@ fn create_private_store_directory(path: &Path) -> Result<(), DurableError> {
 }
 
 #[cfg(not(unix))]
-#[cfg(test)]
 fn create_private_store_directory(path: &Path) -> Result<(), DurableError> {
     match fs::create_dir(path) {
         Ok(()) => {
@@ -210,12 +388,172 @@ fn create_private_store_directory(path: &Path) -> Result<(), DurableError> {
     }
 }
 
-#[cfg(test)]
 fn untrusted_store_directory(path: &Path, reason: StoreDirectoryTrustViolation) -> DurableError {
     DurableError::UntrustedDirectory {
         path: path.to_path_buf(),
         reason,
     }
+}
+
+/// A cloneable store whose writes commit through a framed WAL.
+#[derive(Debug, Clone)]
+pub struct DurableStore {
+    shared: Arc<Shared>,
+}
+
+impl DurableStore {
+    /// Opens a store, replays complete WAL batches, and truncates any torn or
+    /// corrupt tail written in the supported format.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DurableError::UnsupportedWalVersion`] without rewriting the
+    /// WAL when its version is not supported. Other failures include
+    /// directory, file, WAL, codec, and storage errors.
+    pub fn open(
+        root: impl AsRef<Path>,
+        durability: DurabilityLevel,
+    ) -> Result<(Self, RecoveryReport), DurableError> {
+        Self::open_with_file_system(root, durability, FileSystem::standard())
+    }
+
+    fn open_with_file_system(
+        root: impl AsRef<Path>,
+        durability: DurabilityLevel,
+        file_system: FileSystem,
+    ) -> Result<(Self, RecoveryReport), DurableError> {
+        Self::open_with_file_system_inner(root, durability, file_system)
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the ordered lease, cleanup, marker, snapshot, and WAL recovery protocol is kept linear for auditability"
+    )]
+    fn open_with_file_system_inner(
+        root: impl AsRef<Path>,
+        durability: DurabilityLevel,
+        file_system: FileSystem,
+    ) -> Result<(Self, RecoveryReport), DurableError> {
+        let root = root.as_ref().to_path_buf();
+        prepare_store_directory(&root)?;
+        let root = root.canonicalize()?;
+        let lease = acquire_directory(&root)?;
+        cleanup_abandoned_files(&root, &[WAL_RECOVERY_FILE], &file_system)?;
+        let wal_path = root.join(WAL_FILE);
+        let wal_existed = file_system.try_exists(&wal_path, StorageTarget::Wal)?;
+        let wal_length = if wal_existed {
+            file_system.metadata(&wal_path, StorageTarget::Wal)?.len()
+        } else {
+            0
+        };
+        let memory = MemoryStore::new();
+        let mut wal = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&wal_path)?;
+        if !wal_existed {
+            file_system.sync_directory(&root)?;
+        }
+        let start = 0;
+        wal.seek(SeekFrom::Start(start))?;
+        let mut tail = Vec::new();
+        wal.read_to_end(&mut tail)?;
+        let decoded = decode_frames(&tail, UnsupportedVersionPolicy::Reject)?;
+        for frame in &decoded.frames {
+            memory.apply_batch(&frame.mutations)?;
+        }
+        let valid_wal_bytes = start
+            .checked_add(
+                u64::try_from(decoded.valid_bytes).map_err(|_| DurableError::SizeOverflow)?,
+            )
+            .ok_or(DurableError::SizeOverflow)?;
+        if valid_wal_bytes < wal_length {
+            wal = replace_wal_prefix(&root, &wal_path, wal, valid_wal_bytes, &file_system)?;
+        }
+        wal.seek(SeekFrom::Start(valid_wal_bytes))?;
+        let replay_next_id = decoded
+            .frames
+            .iter()
+            .map(|frame| frame.transaction_id)
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or(DurableError::TransactionIdExhausted)?;
+        let next_id = initial_transaction_id().max(replay_next_id);
+        let store = Self {
+            shared: Arc::new(Shared {
+                memory,
+                root,
+                file_system,
+                wal: Mutex::new(wal),
+                writer_active: AtomicBool::new(false),
+                poisoned: AtomicBool::new(false),
+                next_transaction_id: AtomicU64::new(next_id),
+                wal_position: AtomicU64::new(valid_wal_bytes),
+                durability,
+                _lease: lease,
+            }),
+        };
+        Ok((
+            store,
+            RecoveryReport {
+                snapshot_records: 0,
+                replayed_transactions: decoded.frames.len(),
+                valid_wal_bytes,
+                stop: decoded.stop,
+            },
+        ))
+    }
+
+    /// Returns the current in-memory record count.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the memory store cannot be accessed.
+    pub fn len(&self) -> Result<usize, DurableError> {
+        self.ensure_usable()?;
+        Ok(self.shared.memory.len()?)
+    }
+
+    /// Reports whether the recovered store has no records.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the memory store cannot be accessed.
+    pub fn is_empty(&self) -> Result<bool, DurableError> {
+        self.ensure_usable()?;
+        Ok(self.shared.memory.is_empty()?)
+    }
+
+    /// Returns the current valid WAL position.
+    #[must_use]
+    pub fn wal_position(&self) -> u64 {
+        self.shared.wal_position.load(Ordering::Acquire)
+    }
+
+    /// Reports whether a storage operation left this handle unsafe to use.
+    ///
+    /// A poisoned handle must be dropped and reopened through normal recovery.
+    /// The value is suitable for closing an external admission gate immediately
+    /// after a failed operation; it does not replace recovery or validation.
+    #[must_use]
+    pub fn is_poisoned(&self) -> bool {
+        self.shared.poisoned.load(Ordering::Acquire)
+    }
+
+    fn ensure_usable(&self) -> Result<(), DurableError> {
+        if self.shared.poisoned.load(Ordering::Acquire) {
+            Err(DurableError::StorePoisoned)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+const fn initial_transaction_id() -> u64 {
+    1
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -227,10 +565,6 @@ enum WalMutation {
 #[derive(Debug)]
 struct WalFrame {
     transaction_id: u64,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "course: replay reads mutations in a later lesson")
-    )]
     mutations: Vec<StoreMutation>,
 }
 
@@ -426,7 +760,96 @@ fn corrupt(frames: Vec<WalFrame>, valid_bytes: usize) -> DecodedFrames {
     }
 }
 
-#[cfg(test)]
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn cleanup_abandoned_files(
+    root: &Path,
+    names: &[&str],
+    file_system: &FileSystem,
+) -> Result<(), DurableError> {
+    for name in names {
+        let path = root.join(name);
+        let target = match *name {
+            WAL_RECOVERY_FILE => StorageTarget::WalRecoveryTemporary,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "unknown durable-store temporary file",
+                )
+                .into());
+            }
+        };
+        if file_system.directory_entry_exists(&path, target)? {
+            file_system.remove_file(&path, target)?;
+        }
+    }
+    file_system.sync_directory(root)?;
+    Ok(())
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn replace_wal_prefix(
+    root: &Path,
+    wal_path: &Path,
+    mut wal: File,
+    valid_wal_bytes: u64,
+    file_system: &FileSystem,
+) -> Result<File, DurableError> {
+    let temporary_path = root.join(WAL_RECOVERY_FILE);
+    let mut temporary = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&temporary_path)?;
+    file_system.set_len(&temporary, StorageTarget::WalRecoveryTemporary, 0)?;
+    wal.seek(SeekFrom::Start(0))?;
+    let mut prefix = (&mut wal).take(valid_wal_bytes);
+    let mut buffer = [0_u8; 16 * 1024];
+    let mut copied = 0_u64;
+    loop {
+        let read = prefix.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        file_system.write_all(
+            &mut temporary,
+            StorageTarget::WalRecoveryTemporary,
+            &buffer[..read],
+        )?;
+        copied = copied
+            .checked_add(u64::try_from(read).map_err(|_| DurableError::SizeOverflow)?)
+            .ok_or(DurableError::SizeOverflow)?;
+    }
+    if copied != valid_wal_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "WAL changed while preparing its recovery replacement",
+        )
+        .into());
+    }
+    file_system.sync_data(&temporary, StorageTarget::WalRecoveryTemporary)?;
+    drop(temporary);
+    drop(wal);
+    if let Err(failure) = file_system.rename(&temporary_path, wal_path, StorageTarget::Wal) {
+        if failure.may_have_modified {
+            return Err(DurableError::RecoveryPublicationUncertain {
+                source: failure.source,
+            });
+        }
+        return Err(failure.into());
+    }
+    if let Err(failure) = file_system.sync_directory(root) {
+        return Err(DurableError::RecoveryPublicationUncertain {
+            source: failure.source,
+        });
+    }
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(wal_path)
+        .map_err(|source| DurableError::RecoveryPublicationUncertain { source })
+}
+
 fn acquire_directory(root: &Path) -> Result<DirectoryLease, DurableError> {
     let mut directories = OPEN_DIRECTORIES
         .get_or_init(|| Mutex::new(BTreeSet::new()))
@@ -474,6 +897,15 @@ fn crc32(bytes: &[u8]) -> u32 {
 /// Errors raised by transactions, WAL operations, snapshots, and recovery.
 #[derive(Debug, Error)]
 pub enum DurableError {
+    /// Only one writer transaction may be active.
+    #[error("another writer transaction is active")]
+    TransactionBusy,
+    /// The transaction has already committed, aborted, or failed.
+    #[error("transaction is finished")]
+    TransactionFinished,
+    /// A failed commit requires reopening the store before more work.
+    #[error("durable store requires recovery before reuse")]
+    StorePoisoned,
     /// Another live store instance already owns the directory.
     #[error("durable store directory is already open: {0}")]
     DirectoryAlreadyOpen(PathBuf),
@@ -488,6 +920,9 @@ pub enum DurableError {
         /// Stable reason the directory cannot be trusted.
         reason: StoreDirectoryTrustViolation,
     },
+    /// No more transaction identifiers are available.
+    #[error("transaction identifier space is exhausted")]
+    TransactionIdExhausted,
     /// A size calculation overflowed.
     #[error("encoded size overflow")]
     SizeOverflow,
@@ -501,6 +936,14 @@ pub enum DurableError {
         found: u16,
         /// Version this build can read.
         supported: u16,
+    },
+    /// A recovered WAL replacement was renamed but its publication could not
+    /// be fully confirmed. Reopening determines the authoritative contents.
+    #[error("recovered WAL publication could not be confirmed; reopen required")]
+    RecoveryPublicationUncertain {
+        /// I/O failure encountered after publication may have begun.
+        #[source]
+        source: io::Error,
     },
     /// A synchronization primitive was poisoned.
     #[error("durable store lock is poisoned")]
@@ -653,5 +1096,51 @@ mod tests {
             Err(DurableError::InvalidDirectoryPath(path)) if path == traversal
         ));
         assert!(!directory.path().join("a").join("c").exists());
+    }
+
+    #[test]
+    fn stage_open_replays_a_written_wal_and_truncates_its_torn_tail() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let first = encode_frame(
+            1,
+            &[StoreMutation::Put {
+                key: "a".into(),
+                value: record(1),
+            }],
+        )
+        .expect("first frame");
+        let second =
+            encode_frame(2, &[StoreMutation::Delete { key: "a".into() }]).expect("second frame");
+        let wal = directory.path().join("store.wal");
+        std::fs::write(
+            &wal,
+            [first.as_slice(), &second[..second.len() - 1]].concat(),
+        )
+        .expect("write torn WAL");
+
+        let (store, report) =
+            super::DurableStore::open(directory.path(), super::DurabilityLevel::Memory)
+                .expect("recover");
+        assert_eq!(report.replayed_transactions, 1);
+        assert_eq!(report.stop, RecoveryStop::Truncated);
+        assert_eq!(report.valid_wal_bytes, first.len() as u64);
+        assert_eq!(store.len().expect("length"), 1);
+        assert_eq!(store.wal_position(), first.len() as u64);
+        assert_eq!(std::fs::read(&wal).expect("read WAL"), first);
+    }
+
+    #[test]
+    fn stage_unsupported_wal_version_is_rejected_without_rewrite() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let mut frame =
+            encode_frame(1, &[StoreMutation::Delete { key: "a".into() }]).expect("frame");
+        frame[4..6].copy_from_slice(&2_u16.to_le_bytes());
+        let wal = directory.path().join("store.wal");
+        std::fs::write(&wal, &frame).expect("write WAL");
+        assert!(matches!(
+            super::DurableStore::open(directory.path(), super::DurabilityLevel::Memory),
+            Err(DurableError::UnsupportedWalVersion { found: 2, .. })
+        ));
+        assert_eq!(std::fs::read(&wal).expect("read WAL"), frame);
     }
 }
