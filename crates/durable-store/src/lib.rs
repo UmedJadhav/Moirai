@@ -16,7 +16,8 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 
 use moirai_core_types::TensorData;
 use moirai_tensor_store::{
-    KeyValueStore, MemoryStore, StoreError, StoreMutation, validate_mutation,
+    KeyValueStore, MemoryStore, StoreError, StoreMutation, validate_key as validate_store_key,
+    validate_mutation, validate_value,
 };
 use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
@@ -131,7 +132,6 @@ impl FileSystem {
         }
     }
 
-    #[expect(dead_code, reason = "course: Flush durability arrives with commits")]
     fn flush(&self, file: &mut File, _target: StorageTarget) -> Result<(), OperationFailure> {
         file.flush().map_err(|source| OperationFailure {
             source,
@@ -228,6 +228,17 @@ pub struct RecoveryReport {
     pub stop: RecoveryStop,
 }
 
+/// Metadata returned by a successful commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommitInfo {
+    /// Monotonic transaction identifier.
+    pub transaction_id: u64,
+    /// Number of published key mutations.
+    pub mutations: usize,
+    /// WAL byte position immediately after this commit.
+    pub wal_position: u64,
+}
+
 /// A decoded WAL summary suitable for codec fuzzing and diagnostics.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WalInspection {
@@ -240,10 +251,6 @@ pub struct WalInspection {
 }
 
 #[derive(Debug)]
-#[expect(
-    dead_code,
-    reason = "course: writer transactions read these fields in the next lesson"
-)]
 struct Shared {
     memory: MemoryStore,
     #[expect(
@@ -436,6 +443,15 @@ impl DurableStore {
         Self::open_with_file_system(root, durability, FileSystem::standard())
     }
 
+    #[cfg(test)]
+    fn open_with_resource_limits(
+        root: impl AsRef<Path>,
+        durability: DurabilityLevel,
+        resource_limits: ResourceLimits,
+    ) -> Result<(Self, RecoveryReport), DurableError> {
+        Self::open_with_file_system_inner(root, durability, FileSystem::standard(), resource_limits)
+    }
+
     fn open_with_file_system(
         root: impl AsRef<Path>,
         durability: DurabilityLevel,
@@ -542,6 +558,50 @@ impl DurableStore {
         ))
     }
 
+    /// Starts the only active writer and captures a stable point-in-time view.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DurableError::TransactionBusy`] when another writer is active
+    /// or a storage error when the snapshot cannot be read.
+    pub fn begin(&self) -> Result<Transaction, DurableError> {
+        if self.shared.poisoned.load(Ordering::Acquire) {
+            return Err(DurableError::StorePoisoned);
+        }
+        if self
+            .shared
+            .writer_active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(DurableError::TransactionBusy);
+        }
+        let snapshot = match self.shared.memory.scan_prefix("") {
+            Ok(records) => records.into_iter().collect(),
+            Err(error) => {
+                self.shared.writer_active.store(false, Ordering::Release);
+                return Err(error.into());
+            }
+        };
+        let transaction_id = self
+            .shared
+            .next_transaction_id
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                value.checked_add(1)
+            })
+            .map_err(|_| {
+                self.shared.writer_active.store(false, Ordering::Release);
+                DurableError::TransactionIdExhausted
+            })?;
+        Ok(Transaction {
+            store: self.clone(),
+            id: transaction_id,
+            snapshot,
+            writes: BTreeMap::new(),
+            finished: false,
+        })
+    }
+
     /// Returns the current in-memory record count.
     ///
     /// # Errors
@@ -584,6 +644,244 @@ impl DurableStore {
         } else {
             Ok(())
         }
+    }
+}
+
+/// A stable-snapshot transaction with read-your-writes behavior.
+#[derive(Debug)]
+pub struct Transaction {
+    store: DurableStore,
+    id: u64,
+    snapshot: BTreeMap<String, TensorData>,
+    writes: BTreeMap<String, Option<TensorData>>,
+    finished: bool,
+}
+
+impl Transaction {
+    /// Returns this transaction's monotonic identifier.
+    #[must_use]
+    pub const fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Reads from buffered writes and then the stable snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an empty key or a finished transaction.
+    pub fn get(&self, key: &str) -> Result<Option<TensorData>, DurableError> {
+        self.ensure_active()?;
+        validate_key(key)?;
+        Ok(self
+            .writes
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| self.snapshot.get(key).cloned()))
+    }
+
+    /// Buffers a value and returns the transaction-visible previous value.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an empty key or a finished transaction.
+    pub fn put(
+        &mut self,
+        key: String,
+        value: TensorData,
+    ) -> Result<Option<TensorData>, DurableError> {
+        self.ensure_active()?;
+        validate_key(&key)?;
+        validate_value(&value)?;
+        let previous = self.get(&key)?;
+        self.writes.insert(key, Some(value));
+        Ok(previous)
+    }
+
+    /// Buffers deletion and returns the transaction-visible previous value.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an empty key or a finished transaction.
+    pub fn delete(&mut self, key: &str) -> Result<Option<TensorData>, DurableError> {
+        self.ensure_active()?;
+        validate_key(key)?;
+        let previous = self.get(key)?;
+        self.writes.insert(key.to_owned(), None);
+        Ok(previous)
+    }
+
+    /// Scans the merged snapshot and buffered writes in lexical key order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a finished transaction.
+    pub fn scan_prefix(&self, prefix: &str) -> Result<Vec<(String, TensorData)>, DurableError> {
+        self.ensure_active()?;
+        let mut merged = self.snapshot.clone();
+        for (key, value) in &self.writes {
+            if let Some(value) = value {
+                merged.insert(key.clone(), value.clone());
+            } else {
+                merged.remove(key);
+            }
+        }
+        Ok(merged
+            .range(prefix.to_owned()..)
+            .take_while(|(key, _)| key.starts_with(prefix))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect())
+    }
+
+    /// Discards buffered writes and releases the writer slot.
+    pub fn abort(mut self) {
+        self.finish();
+    }
+
+    /// Commits buffered writes using the configured durability level.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for WAL encoding, I/O, storage publication, or a
+    /// finished transaction.
+    pub fn commit(self) -> Result<CommitInfo, DurableError> {
+        self.commit_inner()
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the ordered commit protocol and its terminal observation remain linear for auditability"
+    )]
+    fn commit_inner(mut self) -> Result<CommitInfo, DurableError> {
+        self.ensure_active()?;
+        let visible = self.merged_view();
+        ensure_database_state_within_limit(
+            &visible,
+            self.store.shared.resource_limits.database_state_bytes,
+        )?;
+        let mutations = self
+            .writes
+            .iter()
+            .map(|(key, value)| match value {
+                Some(value) => StoreMutation::Put {
+                    key: key.clone(),
+                    value: value.clone(),
+                },
+                None => StoreMutation::Delete { key: key.clone() },
+            })
+            .collect::<Vec<_>>();
+        let frame = encode_frame(self.id, &mutations)?;
+        let wal_position = {
+            let mut wal = self
+                .store
+                .shared
+                .wal
+                .lock()
+                .map_err(|_| DurableError::LockPoisoned)?;
+            let start = wal.stream_position()?;
+            let frame_length =
+                u64::try_from(frame.len()).map_err(|_| DurableError::SizeOverflow)?;
+            let projected = start
+                .checked_add(frame_length)
+                .ok_or(DurableError::SizeOverflow)?;
+            let recovery_floor = self.store.shared.recovery_floor.load(Ordering::Acquire);
+            ensure_wal_extent_within_limit(
+                projected,
+                recovery_floor,
+                self.store
+                    .shared
+                    .resource_limits
+                    .wal_bytes_after_recovery_floor,
+            )?;
+            if let Err(failure) =
+                self.store
+                    .shared
+                    .file_system
+                    .write_all(&mut wal, StorageTarget::Wal, &frame)
+            {
+                if failure.may_have_modified {
+                    self.store.shared.poisoned.store(true, Ordering::Release);
+                }
+                return Err(failure.into());
+            }
+            let position = match wal.stream_position() {
+                Ok(position) => position,
+                Err(error) => {
+                    self.store.shared.poisoned.store(true, Ordering::Release);
+                    return Err(error.into());
+                }
+            };
+            self.store
+                .shared
+                .wal_position
+                .store(position, Ordering::Release);
+            let durability_result = match self.store.shared.durability {
+                DurabilityLevel::Memory => Ok(()),
+                DurabilityLevel::Flush => self
+                    .store
+                    .shared
+                    .file_system
+                    .flush(&mut wal, StorageTarget::Wal),
+                DurabilityLevel::Sync => self
+                    .store
+                    .shared
+                    .file_system
+                    .sync_data(&wal, StorageTarget::Wal),
+            };
+            if let Err(failure) = durability_result {
+                self.store.shared.poisoned.store(true, Ordering::Release);
+                return Err(failure.into());
+            }
+            position
+        };
+        if let Err(error) = self.store.shared.memory.apply_batch(&mutations) {
+            self.store.shared.poisoned.store(true, Ordering::Release);
+            return Err(error.into());
+        }
+        let info = CommitInfo {
+            transaction_id: self.id,
+            mutations: mutations.len(),
+            wal_position,
+        };
+        self.finish();
+        Ok(info)
+    }
+
+    fn merged_view(&self) -> BTreeMap<String, TensorData> {
+        let mut visible = self.snapshot.clone();
+        for (key, value) in &self.writes {
+            if let Some(value) = value {
+                visible.insert(key.clone(), value.clone());
+            } else {
+                visible.remove(key);
+            }
+        }
+        visible
+    }
+
+    fn ensure_active(&self) -> Result<(), DurableError> {
+        if self.finished {
+            Err(DurableError::TransactionFinished)
+        } else if self.store.shared.poisoned.load(Ordering::Acquire) {
+            Err(DurableError::StorePoisoned)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn finish(&mut self) {
+        if !self.finished {
+            self.finished = true;
+            self.store
+                .shared
+                .writer_active
+                .store(false, Ordering::Release);
+        }
+    }
+}
+
+impl Drop for Transaction {
+    fn drop(&mut self) {
+        self.finish();
     }
 }
 
@@ -645,7 +943,6 @@ fn inspection_from_decoded(decoded: &DecodedFrames) -> WalInspection {
     }
 }
 
-#[cfg(test)]
 fn encode_frame(transaction_id: u64, mutations: &[StoreMutation]) -> Result<Vec<u8>, DurableError> {
     let wire = mutations
         .iter()
@@ -942,6 +1239,10 @@ fn replace_wal_prefix(
         .write(true)
         .open(wal_path)
         .map_err(|source| DurableError::RecoveryPublicationUncertain { source })
+}
+
+fn validate_key(key: &str) -> Result<(), DurableError> {
+    validate_store_key(key).map_err(DurableError::Store)
 }
 
 fn acquire_directory(root: &Path) -> Result<DirectoryLease, DurableError> {
@@ -1304,5 +1605,75 @@ mod tests {
             error,
             super::DurableError::DatabaseStateTooLarge { maximum: 8, .. }
         ));
+    }
+
+    #[test]
+    fn stage_committed_transactions_survive_reopen() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let (store, _) = super::DurableStore::open(directory.path(), super::DurabilityLevel::Sync)
+            .expect("open");
+        let mut transaction = store.begin().expect("begin");
+        assert_eq!(transaction.put("a".into(), record(1)).expect("put"), None);
+        assert_eq!(transaction.put("b".into(), record(2)).expect("put"), None);
+        let info = transaction.commit().expect("commit");
+        assert_eq!(info.mutations, 2);
+        assert_eq!(info.wal_position, store.wal_position());
+        let mut transaction = store.begin().expect("begin");
+        assert_eq!(transaction.delete("a").expect("delete"), Some(record(1)));
+        transaction.commit().expect("commit delete");
+        drop(store);
+
+        let (store, report) =
+            super::DurableStore::open(directory.path(), super::DurabilityLevel::Sync)
+                .expect("reopen");
+        assert_eq!(report.replayed_transactions, 2);
+        assert_eq!(report.stop, RecoveryStop::Clean);
+        assert_eq!(store.len().expect("length"), 1);
+        let transaction = store.begin().expect("begin");
+        assert_eq!(transaction.get("a").expect("read"), None);
+        assert_eq!(transaction.get("b").expect("read"), Some(record(2)));
+    }
+
+    #[test]
+    fn stage_one_writer_at_a_time_and_abort_discards_writes() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let (store, _) =
+            super::DurableStore::open(directory.path(), super::DurabilityLevel::Memory)
+                .expect("open");
+        let mut first = store.begin().expect("begin");
+        assert!(matches!(store.begin(), Err(DurableError::TransactionBusy)));
+        first.put("a".into(), record(1)).expect("put");
+        assert_eq!(first.get("a").expect("read own write"), Some(record(1)));
+        assert_eq!(first.scan_prefix("").expect("scan").len(), 1);
+        first.abort();
+
+        let second = store.begin().expect("slot released by abort");
+        assert_eq!(second.get("a").expect("read"), None);
+        assert_eq!(store.len().expect("length"), 0);
+        assert_eq!(store.wal_position(), 0);
+    }
+
+    #[test]
+    fn stage_rejected_commit_appends_nothing() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let limits = super::ResourceLimits {
+            database_state_bytes: 8,
+            wal_bytes_after_recovery_floor: super::MAX_WAL_BYTES_AFTER_RECOVERY_FLOOR,
+        };
+        let (store, _) = super::DurableStore::open_with_resource_limits(
+            directory.path(),
+            super::DurabilityLevel::Memory,
+            limits,
+        )
+        .expect("open");
+        let mut transaction = store.begin().expect("begin");
+        transaction.put("a".into(), record(1)).expect("put");
+        assert!(matches!(
+            transaction.commit(),
+            Err(DurableError::DatabaseStateTooLarge { maximum: 8, .. })
+        ));
+        assert_eq!(store.wal_position(), 0);
+        assert_eq!(store.len().expect("length"), 0);
+        assert!(store.begin().is_ok());
     }
 }
