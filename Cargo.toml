@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/core-types", "crates/tensor-store", "crates/relational-engine", "crates/graph-engine", "crates/vector-engine", "crates/unified-engine", "crates/query-language", "crates/observability", "crates/security-audit", "crates/spatial-index", "crates/query-router", "crates/durable-store", "crates/performance-index"]
+members = ["crates/core-types", "crates/tensor-store", "crates/relational-engine", "crates/graph-engine", "crates/vector-engine", "crates/unified-engine", "crates/query-language", "crates/observability", "crates/security-audit", "crates/spatial-index", "crates/query-router", "crates/durable-store", "crates/performance-index", "crates/store-validator"]
 exclude = ["fuzz"]
 resolver = "3"
 
@@ -17,6 +17,7 @@ moirai-observability = { path = "crates/observability" }
 moirai-query-language = { path = "crates/query-language" }
 moirai-relational-engine = { path = "crates/relational-engine" }
 moirai-spatial-index = { path = "crates/spatial-index" }
+moirai-store-validator = { path = "crates/store-validator" }
 moirai-tensor-store = { path = "crates/tensor-store" }
 moirai-unified-engine = { path = "crates/unified-engine" }
 moirai-vector-engine = { path = "crates/vector-engine" }
