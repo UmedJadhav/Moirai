@@ -3,16 +3,39 @@
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque},
+    time::Instant,
 };
 
 use moirai_core_types::{FiniteF64, ScalarValue, VectorRef, cosine_similarity};
 use moirai_graph_engine::{GraphEngine, GraphError, NodeId};
+use moirai_observability::{
+    EventName, Labels, Layer, Measurement, MetricName, Observation, Observer, Operation, Outcome,
+    SpanName, SpanOutcome, SpanSpec, Subject, current_correlation, duration_micros,
+};
 use moirai_relational_engine::{
     ColumnType, Condition, RelationalEngine, RelationalError, RowId, StoredRow,
 };
 use moirai_tensor_store::KeyValueStore;
 use moirai_vector_engine::{Embedding, VectorEngine, VectorEngineError, VectorItem};
 use thiserror::Error;
+
+/// Maximum exact-result keys accepted by one recall sample.
+pub const MAX_RECALL_SAMPLE_RESULTS: usize = 1_024;
+
+/// Maximum retained index entries scanned by one exact recall baseline.
+///
+/// Keeping this independent of the database envelope prevents quality
+/// qualification from turning one sampled lookup into unbounded work.
+pub const MAX_RECALL_BASELINE_CANDIDATES: usize = 4_096;
+
+/// Deterministic interval used by the qualification recall sampler.
+///
+/// Sequence numbers divisible by this value are eligible for sampling. The
+/// first sequence number is zero, which lets a bounded campaign collect one
+/// sample without issuing a full interval of warm-up queries.
+pub const RECALL_SAMPLE_INTERVAL: u64 = 128;
+
+const PERFECT_RECALL_BASIS_POINTS: u64 = 10_000;
 
 /// Monotonic source generation recorded by a derived index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -172,6 +195,27 @@ pub struct RelationalRangeIndex {
 }
 
 impl RelationalRangeIndex {
+    /// Rebuilds the complete index and emits one bounded terminal observation.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::rebuild`]. Observation delivery
+    /// failures never change the rebuild result.
+    pub fn rebuild_with_observer<S: KeyValueStore>(
+        engine: &RelationalEngine<S>,
+        table: &str,
+        column: &str,
+        generation: IndexGeneration,
+        observer: &Observer,
+    ) -> Result<Self, IndexError> {
+        observe_rebuild(
+            observer,
+            Subject::RelationalRangeIndex,
+            || Self::rebuild(engine, table, column, generation),
+            |index| index.entries.len(),
+        )
+    }
+
     /// Rebuilds the complete index from authoritative rows.
     ///
     /// # Errors
@@ -321,6 +365,26 @@ pub struct ColumnarSnapshot {
 }
 
 impl ColumnarSnapshot {
+    /// Rebuilds the snapshot and emits one bounded terminal observation.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::rebuild`]. Observation delivery
+    /// failures never change the rebuild result.
+    pub fn rebuild_with_observer<S: KeyValueStore>(
+        engine: &RelationalEngine<S>,
+        table: &str,
+        generation: IndexGeneration,
+        observer: &Observer,
+    ) -> Result<Self, IndexError> {
+        observe_rebuild(
+            observer,
+            Subject::ColumnarIndex,
+            || Self::rebuild(engine, table, generation),
+            |index| index.row_ids.len(),
+        )
+    }
+
     /// Rebuilds columns from authoritative rows and schema order.
     ///
     /// # Errors
@@ -415,6 +479,25 @@ pub struct CsrGraph {
 }
 
 impl CsrGraph {
+    /// Rebuilds the graph snapshot and emits one bounded terminal observation.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::rebuild`]. Observation delivery
+    /// failures never change the rebuild result.
+    pub fn rebuild_with_observer<S: KeyValueStore>(
+        engine: &GraphEngine<S>,
+        generation: IndexGeneration,
+        observer: &Observer,
+    ) -> Result<Self, IndexError> {
+        observe_rebuild(
+            observer,
+            Subject::GraphCsrIndex,
+            || Self::rebuild(engine, generation),
+            |index| index.neighbors.len(),
+        )
+    }
+
     /// Rebuilds the snapshot from authoritative nodes and edges.
     ///
     /// # Errors
@@ -581,6 +664,31 @@ pub struct SearchOutcome {
     pub visited: usize,
 }
 
+/// Why a deterministic qualification lookup did or did not measure recall.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RecallSampleDisposition {
+    /// The lookup was not selected by the fixed sampling interval.
+    NotScheduled,
+    /// The exact baseline would exceed the fixed retained-entry bound.
+    CandidateLimitExceeded,
+    /// The effective result count cannot fit in a bounded recall sample.
+    ResultLimitExceeded,
+    /// The live index was empty, so recall would not be meaningful.
+    EmptyIndex,
+    /// A complete exact baseline was computed and compared.
+    Sampled,
+}
+
+/// Approximate-search output plus the deterministic recall-sampling decision.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecallSampleOutcome {
+    /// The approximate result returned regardless of sampling eligibility.
+    pub search: SearchOutcome,
+    /// Whether a complete exact baseline was measured.
+    pub disposition: RecallSampleDisposition,
+}
+
 /// An optional, derived hierarchical navigable small-world index.
 #[derive(Debug, Clone)]
 pub struct HnswIndex {
@@ -594,6 +702,27 @@ pub struct HnswIndex {
 }
 
 impl HnswIndex {
+    /// Rebuilds the index and emits one bounded terminal observation.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::rebuild`]. Observation delivery
+    /// failures never change the rebuild result.
+    pub fn rebuild_with_observer<S: KeyValueStore>(
+        engine: &VectorEngine<S>,
+        collection: &str,
+        generation: IndexGeneration,
+        config: HnswConfig,
+        observer: &Observer,
+    ) -> Result<Self, IndexError> {
+        observe_rebuild(
+            observer,
+            Subject::VectorHnswIndex,
+            || Self::rebuild(engine, collection, generation, config),
+            |index| index.nodes.len(),
+        )
+    }
+
     /// Rebuilds the complete index deterministically from a vector collection.
     ///
     /// # Errors
@@ -763,6 +892,190 @@ impl HnswIndex {
         Ok(SearchOutcome { results, visited })
     }
 
+    /// Searches and emits bounded terminal work and result measurements.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::search_with_stats`]. Observation
+    /// delivery failures never change the search result.
+    pub fn search_with_stats_and_observer(
+        &self,
+        query: &Embedding,
+        k: usize,
+        ef_search: usize,
+        observer: &Observer,
+    ) -> Result<SearchOutcome, IndexError> {
+        let started = Instant::now();
+        let result = self.search_with_stats(query, k, ef_search);
+        let (outcome, visited, results) = match &result {
+            Ok(search) => (Outcome::Success, search.visited, search.results.len()),
+            Err(_) => (Outcome::Error, 0, 0),
+        };
+        record_index_observation(
+            observer,
+            EventName::ApproximateSearch,
+            Labels::new(Layer::Index, Operation::Search, outcome)
+                .with_subject(Subject::VectorHnswIndex),
+            [
+                Measurement::new(MetricName::ApproximateSearches, 1),
+                Measurement::new(
+                    MetricName::ApproximateSearchDuration,
+                    duration_micros(started.elapsed()),
+                ),
+                Measurement::new(
+                    MetricName::ApproximateSearchVisited,
+                    u64::try_from(visited).unwrap_or(u64::MAX),
+                ),
+                Measurement::new(
+                    MetricName::ApproximateSearchResults,
+                    u64::try_from(results).unwrap_or(u64::MAX),
+                ),
+            ],
+        );
+        result
+    }
+
+    /// Searches and emits a terminal observation with sampled recall against an
+    /// exact top-k baseline selected by the caller.
+    ///
+    /// This method is intended only for requests selected by a bounded sampling
+    /// policy. `exact_keys` must be the complete, non-empty set of distinct keys
+    /// from the exact result for the same query. Its length must equal `k` or,
+    /// when the live index contains fewer than `k` entries, the live entry count,
+    /// and may not exceed [`MAX_RECALL_SAMPLE_RESULTS`]. The comparison does not
+    /// allocate an intermediate collection.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::search_with_stats`], or
+    /// [`IndexError::InvalidRecallSample`] when the baseline is empty,
+    /// incomplete, too large, or contains duplicates. Observation delivery
+    /// failures never change the search result.
+    pub fn search_with_recall_sample_and_observer(
+        &self,
+        query: &Embedding,
+        k: usize,
+        ef_search: usize,
+        exact_keys: &[String],
+        observer: &Observer,
+    ) -> Result<SearchOutcome, IndexError> {
+        let started = Instant::now();
+        let expected_exact_results =
+            k.min(self.nodes.values().filter(|node| !node.deleted).count());
+        let result = validate_recall_sample(exact_keys, expected_exact_results)
+            .and_then(|()| self.search_with_stats(query, k, ef_search));
+        let (outcome, visited, results, recall_samples, recall) = match &result {
+            Ok(search) => (
+                Outcome::Success,
+                search.visited,
+                search.results.len(),
+                1,
+                recall_basis_points(&search.results, exact_keys),
+            ),
+            Err(_) => (Outcome::Error, 0, 0, 0, 0),
+        };
+        record_index_observation(
+            observer,
+            EventName::ApproximateSearch,
+            Labels::new(Layer::Index, Operation::Search, outcome)
+                .with_subject(Subject::VectorHnswIndex),
+            [
+                Measurement::new(MetricName::ApproximateSearches, 1),
+                Measurement::new(
+                    MetricName::ApproximateSearchDuration,
+                    duration_micros(started.elapsed()),
+                ),
+                Measurement::new(
+                    MetricName::ApproximateSearchVisited,
+                    u64::try_from(visited).unwrap_or(u64::MAX),
+                ),
+                Measurement::new(
+                    MetricName::ApproximateSearchResults,
+                    u64::try_from(results).unwrap_or(u64::MAX),
+                ),
+                Measurement::new(MetricName::ApproximateSearchRecallSamples, recall_samples),
+                Measurement::new(MetricName::ApproximateSearchRecall, recall),
+            ],
+        );
+        result
+    }
+
+    /// Searches with a fixed, bounded recall-sampling policy for qualification.
+    ///
+    /// `query_sequence` must be a stable zero-based sequence assigned by the
+    /// qualification workload. Every [`RECALL_SAMPLE_INTERVAL`]th eligible
+    /// lookup computes a complete exact top-k baseline from the live index and
+    /// delegates observation to [`Self::search_with_recall_sample_and_observer`].
+    /// Other lookups still emit the ordinary approximate-search observation.
+    /// Sampling is skipped when the retained index entry count exceeds
+    /// [`MAX_RECALL_BASELINE_CANDIDATES`], when the effective result count
+    /// exceeds [`MAX_RECALL_SAMPLE_RESULTS`], or when the index is empty. The
+    /// returned approximate result is produced by the same search in every
+    /// case.
+    ///
+    /// This API is for controlled qualification workloads. The shipped query
+    /// router does not currently execute approximate vector searches, so using
+    /// it there would not represent live-service traffic.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::search_with_stats_and_observer`] or
+    /// [`Self::search_with_recall_sample_and_observer`]. Observation delivery
+    /// failures never change the result.
+    pub fn search_with_qualification_recall_sampling_and_observer(
+        &self,
+        query: &Embedding,
+        k: usize,
+        ef_search: usize,
+        query_sequence: u64,
+        observer: &Observer,
+    ) -> Result<RecallSampleOutcome, IndexError> {
+        let disposition = if query_sequence % RECALL_SAMPLE_INTERVAL != 0 {
+            RecallSampleDisposition::NotScheduled
+        } else if self.nodes.len() > MAX_RECALL_BASELINE_CANDIDATES {
+            RecallSampleDisposition::CandidateLimitExceeded
+        } else {
+            let live_candidates = self
+                .nodes
+                .values()
+                .filter(|candidate| !candidate.deleted)
+                .count();
+            if live_candidates == 0 {
+                return self
+                    .search_with_stats_and_observer(query, k, ef_search, observer)
+                    .map(|search| RecallSampleOutcome {
+                        search,
+                        disposition: RecallSampleDisposition::EmptyIndex,
+                    });
+            }
+            if k == 0 || k.min(live_candidates) > MAX_RECALL_SAMPLE_RESULTS {
+                return self
+                    .search_with_stats_and_observer(query, k, ef_search, observer)
+                    .map(|search| RecallSampleOutcome {
+                        search,
+                        disposition: RecallSampleDisposition::ResultLimitExceeded,
+                    });
+            }
+            let exact_keys = self.exact_top_k_keys(query, k)?;
+            let search = self.search_with_recall_sample_and_observer(
+                query,
+                k,
+                ef_search,
+                &exact_keys,
+                observer,
+            )?;
+            return Ok(RecallSampleOutcome {
+                search,
+                disposition: RecallSampleDisposition::Sampled,
+            });
+        };
+        self.search_with_stats_and_observer(query, k, ef_search, observer)
+            .map(|search| RecallSampleOutcome {
+                search,
+                disposition,
+            })
+    }
+
     /// Estimates heap bytes owned by graph keys, embeddings, and adjacency.
     #[must_use]
     pub fn estimated_heap_bytes(&self) -> usize {
@@ -856,6 +1169,25 @@ impl HnswIndex {
             self.highest_level = level;
         }
         Ok(())
+    }
+
+    fn exact_top_k_keys(&self, query: &Embedding, k: usize) -> Result<Vec<String>, IndexError> {
+        if query.dimension() != self.dimension {
+            return Err(IndexError::DimensionMismatch {
+                expected: self.dimension,
+                actual: query.dimension(),
+            });
+        }
+        let mut exact = Vec::with_capacity(self.nodes.len());
+        for (key, node) in self.nodes.iter().filter(|(_, node)| !node.deleted) {
+            exact.push(ApproximateResult {
+                key: key.clone(),
+                score: similarity(query, &node.embedding)?,
+            });
+        }
+        exact.sort_by(best_approximate_order);
+        exact.truncate(k);
+        Ok(exact.into_iter().map(|candidate| candidate.key).collect())
     }
 
     fn add_and_prune(
@@ -975,6 +1307,42 @@ pub fn recall_at_k(approximate: &[ApproximateResult], exact_keys: &[String]) -> 
         })
         .count();
     hits as f64 / exact_keys.len() as f64
+}
+
+fn recall_basis_points(approximate: &[ApproximateResult], exact_keys: &[String]) -> u64 {
+    if exact_keys.is_empty() {
+        return 0;
+    }
+    let hits = exact_keys
+        .iter()
+        .filter(|exact| {
+            approximate
+                .iter()
+                .any(|candidate| candidate.key == exact.as_str())
+        })
+        .count();
+    let hits = u128::try_from(hits).unwrap_or(u128::MAX);
+    let denominator = u128::try_from(exact_keys.len()).unwrap_or(u128::MAX);
+    let basis_points = hits.saturating_mul(u128::from(PERFECT_RECALL_BASIS_POINTS)) / denominator;
+    u64::try_from(basis_points).unwrap_or(PERFECT_RECALL_BASIS_POINTS)
+}
+
+fn validate_recall_sample(
+    exact_keys: &[String],
+    expected_results: usize,
+) -> Result<(), IndexError> {
+    if exact_keys.is_empty()
+        || exact_keys.len() > MAX_RECALL_SAMPLE_RESULTS
+        || exact_keys.len() != expected_results
+    {
+        return Err(IndexError::InvalidRecallSample);
+    }
+    for (position, key) in exact_keys.iter().enumerate() {
+        if exact_keys[..position].contains(key) {
+            return Err(IndexError::InvalidRecallSample);
+        }
+    }
+    Ok(())
 }
 
 fn deterministic_level(key: &str, maximum: usize) -> usize {
@@ -1156,9 +1524,70 @@ fn evaluate_columnar(
     }
 }
 
+fn observe_rebuild<T>(
+    observer: &Observer,
+    subject: Subject,
+    rebuild: impl FnOnce() -> Result<T, IndexError>,
+    entry_count: impl FnOnce(&T) -> usize,
+) -> Result<T, IndexError> {
+    let mut span = observer.start_span(
+        SpanSpec::new(
+            SpanName::DerivedIndexRebuild,
+            Layer::Index,
+            Operation::Rebuild,
+        )
+        .with_subject(subject),
+        current_correlation(),
+    );
+    let started = Instant::now();
+    let result = rebuild();
+    let outcome = if result.is_ok() {
+        Outcome::Success
+    } else {
+        Outcome::Error
+    };
+    let entries = result.as_ref().map_or(0, entry_count);
+    record_index_observation(
+        observer,
+        EventName::DerivedIndexRebuild,
+        Labels::new(Layer::Index, Operation::Rebuild, outcome).with_subject(subject),
+        [
+            Measurement::new(MetricName::DerivedIndexRebuilds, 1),
+            Measurement::new(
+                MetricName::DerivedIndexRebuildDuration,
+                duration_micros(started.elapsed()),
+            ),
+            Measurement::new(
+                MetricName::DerivedIndexEntries,
+                u64::try_from(entries).unwrap_or(u64::MAX),
+            ),
+        ],
+    );
+    if result.is_ok() {
+        span.finish(SpanOutcome::Success);
+    }
+    result
+}
+
+fn record_index_observation<const N: usize>(
+    observer: &Observer,
+    event: EventName,
+    labels: Labels,
+    measurements: [Measurement; N],
+) {
+    if let Ok(observation) =
+        Observation::with_measurements(event, labels, current_correlation(), measurements)
+    {
+        let _delivery = observer.record(observation);
+    }
+}
+
 /// Errors raised by derived index construction and search.
 #[derive(Debug, Error)]
 pub enum IndexError {
+    /// A sampled exact baseline was empty, incomplete, too large, or contained duplicate keys.
+    #[error("invalid approximate-search recall sample")]
+    InvalidRecallSample,
     /// A relational column does not exist.
     #[error("unknown column `{0}`")]
     UnknownColumn(String),
@@ -1202,10 +1631,11 @@ pub enum IndexError {
 #[cfg(test)]
 mod invariant_tests {
     use super::*;
-    use std::collections::BTreeMap;
+    use std::{collections::BTreeMap, num::NonZeroUsize, sync::Arc};
 
     use moirai_core_types::DenseVector;
     use moirai_graph_engine::Properties;
+    use moirai_observability::{InMemorySink, MetricName, SpanBoundary};
     use moirai_relational_engine::{Column, Row, Schema};
     use moirai_tensor_store::MemoryStore;
     use moirai_vector_engine::DistanceMetric;
@@ -1360,6 +1790,368 @@ mod invariant_tests {
                 .identifier(),
             "items"
         );
+    }
+
+    #[test]
+    fn rebuild_and_search_emit_bounded_terminal_observations() {
+        let sink = Arc::new(InMemorySink::new(
+            NonZeroUsize::new(8).expect("non-zero capacity"),
+        ));
+        let observer = Observer::new(sink.clone()).expect("observer namespace");
+        let vectors = VectorEngine::new(MemoryStore::new());
+        vectors
+            .create_collection("items", 2, DistanceMetric::Cosine)
+            .expect("collection");
+        vectors
+            .upsert(
+                "items",
+                "item:1",
+                Embedding::Dense(DenseVector::new(vec![1.0, 0.0]).expect("embedding")),
+                BTreeMap::new(),
+            )
+            .expect("vector");
+        let index = HnswIndex::rebuild_with_observer(
+            &vectors,
+            "items",
+            IndexGeneration::new(1),
+            HnswConfig::default(),
+            &observer,
+        )
+        .expect("index");
+        index
+            .search_with_stats_and_observer(
+                &Embedding::Dense(DenseVector::new(vec![1.0, 0.0]).expect("query")),
+                1,
+                1,
+                &observer,
+            )
+            .expect("search");
+        index
+            .search_with_recall_sample_and_observer(
+                &Embedding::Dense(DenseVector::new(vec![1.0, 0.0]).expect("sample query")),
+                1,
+                1,
+                &["item:1".to_owned()],
+                &observer,
+            )
+            .expect("sampled search");
+
+        let observations = sink.observations().expect("observation snapshot");
+        let rebuild = observations
+            .iter()
+            .find(|observation| observation.event() == EventName::DerivedIndexRebuild)
+            .expect("rebuild observation");
+        let searches = observations
+            .iter()
+            .filter(|observation| observation.event() == EventName::ApproximateSearch)
+            .collect::<Vec<_>>();
+        assert_eq!(searches.len(), 2);
+        assert!(observations.iter().all(|observation| {
+            observation.labels().subject() == Subject::VectorHnswIndex
+                && (observation.event() == EventName::SpanLifecycle
+                    || observation.labels().outcome() == Outcome::Success)
+        }));
+        let spans = observations
+            .iter()
+            .filter_map(|observation| observation.span().map(|span| (observation, span)))
+            .collect::<Vec<_>>();
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].1.name(), SpanName::DerivedIndexRebuild);
+        assert_eq!(spans[0].1.boundary(), SpanBoundary::Started);
+        assert_eq!(spans[1].1.boundary(), SpanBoundary::Finished);
+        assert_eq!(spans[1].0.labels().outcome(), Outcome::Success);
+        assert_eq!(
+            spans[0].1.context().span_id(),
+            spans[1].1.context().span_id()
+        );
+        assert_eq!(rebuild.labels().subject(), Subject::VectorHnswIndex);
+        assert_eq!(
+            searches[0]
+                .measurements()
+                .iter()
+                .find(|measurement| measurement.name() == MetricName::ApproximateSearchResults)
+                .expect("result count")
+                .value(),
+            1
+        );
+        assert_eq!(
+            searches[1]
+                .measurements()
+                .iter()
+                .find(|measurement| {
+                    measurement.name() == MetricName::ApproximateSearchRecallSamples
+                })
+                .expect("recall sample count")
+                .value(),
+            1
+        );
+        assert_eq!(
+            searches[1]
+                .measurements()
+                .iter()
+                .find(|measurement| measurement.name() == MetricName::ApproximateSearchRecall)
+                .expect("sampled recall")
+                .value(),
+            PERFECT_RECALL_BASIS_POINTS
+        );
+    }
+
+    #[test]
+    fn recall_sampling_is_bounded_and_does_not_change_search_on_delivery_failure() {
+        let sink = Arc::new(InMemorySink::new(
+            NonZeroUsize::new(1).expect("non-zero capacity"),
+        ));
+        let observer = Observer::new(sink).expect("observer namespace");
+        let vectors = VectorEngine::new(MemoryStore::new());
+        vectors
+            .create_collection("items", 2, DistanceMetric::Cosine)
+            .expect("collection");
+        vectors
+            .upsert(
+                "items",
+                "item:1",
+                Embedding::Dense(DenseVector::new(vec![1.0, 0.0]).expect("embedding")),
+                BTreeMap::new(),
+            )
+            .expect("vector");
+        let index = HnswIndex::rebuild_with_observer(
+            &vectors,
+            "items",
+            IndexGeneration::new(1),
+            HnswConfig::default(),
+            &observer,
+        )
+        .expect("index");
+        let result = index
+            .search_with_recall_sample_and_observer(
+                &Embedding::Dense(DenseVector::new(vec![1.0, 0.0]).expect("query")),
+                1,
+                1,
+                &["item:1".to_owned()],
+                &observer,
+            )
+            .expect("search survives full sink");
+        assert_eq!(result.results[0].key, "item:1");
+        assert!(observer.dropped() >= 1);
+
+        let duplicate = ["item:1".to_owned(), "item:1".to_owned()];
+        assert!(matches!(
+            index.search_with_recall_sample_and_observer(
+                &Embedding::Dense(DenseVector::new(vec![1.0, 0.0]).expect("duplicate query")),
+                2,
+                2,
+                &duplicate,
+                &Observer::default(),
+            ),
+            Err(IndexError::InvalidRecallSample)
+        ));
+        let oversized = vec![String::new(); MAX_RECALL_SAMPLE_RESULTS + 1];
+        assert!(matches!(
+            validate_recall_sample(&oversized, oversized.len()),
+            Err(IndexError::InvalidRecallSample)
+        ));
+        assert!(matches!(
+            index.search_with_recall_sample_and_observer(
+                &Embedding::Dense(DenseVector::new(vec![1.0, 0.0]).expect("empty query")),
+                1,
+                1,
+                &[],
+                &Observer::default(),
+            ),
+            Err(IndexError::InvalidRecallSample)
+        ));
+        assert!(matches!(
+            validate_recall_sample(&["item:1".to_owned()], 2),
+            Err(IndexError::InvalidRecallSample)
+        ));
+    }
+
+    #[test]
+    fn qualification_sampling_is_deterministic_complete_and_bounded() {
+        let sink = Arc::new(InMemorySink::new(
+            NonZeroUsize::new(8).expect("non-zero capacity"),
+        ));
+        let observer = Observer::new(sink.clone()).expect("observer namespace");
+        let vectors = VectorEngine::new(MemoryStore::new());
+        vectors
+            .create_collection("items", 2, DistanceMetric::Cosine)
+            .expect("collection");
+        for (key, values) in [
+            ("item:a", vec![1.0, 0.0]),
+            ("item:b", vec![0.8, 0.2]),
+            ("item:c", vec![0.0, 1.0]),
+        ] {
+            vectors
+                .upsert(
+                    "items",
+                    key,
+                    Embedding::Dense(DenseVector::new(values).expect("embedding")),
+                    BTreeMap::new(),
+                )
+                .expect("vector");
+        }
+        let index = HnswIndex::rebuild(
+            &vectors,
+            "items",
+            IndexGeneration::new(1),
+            HnswConfig::default(),
+        )
+        .expect("small-world index");
+        let query = Embedding::Dense(DenseVector::new(vec![1.0, 0.0]).expect("query"));
+        let ordinary = index
+            .search_with_stats(&query, 2, 3)
+            .expect("ordinary search");
+
+        let sampled = index
+            .search_with_qualification_recall_sampling_and_observer(&query, 2, 3, 0, &observer)
+            .expect("sampled search");
+        assert_eq!(sampled.search, ordinary);
+        assert_eq!(sampled.disposition, RecallSampleDisposition::Sampled);
+
+        let skipped = index
+            .search_with_qualification_recall_sampling_and_observer(
+                &query,
+                2,
+                3,
+                RECALL_SAMPLE_INTERVAL - 1,
+                &observer,
+            )
+            .expect("unsampled search");
+        assert_eq!(skipped.search, ordinary);
+        assert_eq!(skipped.disposition, RecallSampleDisposition::NotScheduled);
+
+        let observations = sink.observations().expect("observation snapshot");
+        assert_eq!(observations.len(), 2);
+        assert!(observations[0].measurements().iter().any(|measurement| {
+            measurement.name() == MetricName::ApproximateSearchRecallSamples
+                && measurement.value() == 1
+        }));
+        assert!(observations[1].measurements().iter().all(|measurement| {
+            measurement.name() != MetricName::ApproximateSearchRecallSamples
+                && measurement.name() != MetricName::ApproximateSearchRecall
+        }));
+    }
+
+    #[test]
+    fn qualification_sampling_skips_exact_work_above_candidate_bound() {
+        let vectors = VectorEngine::new(MemoryStore::new());
+        vectors
+            .create_collection("items", 2, DistanceMetric::Cosine)
+            .expect("collection");
+        vectors
+            .upsert(
+                "items",
+                "item:seed",
+                Embedding::Dense(DenseVector::new(vec![1.0, 0.0]).expect("embedding")),
+                BTreeMap::new(),
+            )
+            .expect("vector");
+        let mut index = HnswIndex::rebuild(
+            &vectors,
+            "items",
+            IndexGeneration::new(1),
+            HnswConfig::default(),
+        )
+        .expect("small-world index");
+        let node = index.nodes["item:seed"].clone();
+        for ordinal in 0..MAX_RECALL_BASELINE_CANDIDATES {
+            index
+                .nodes
+                .insert(format!("item:extra:{ordinal}"), node.clone());
+        }
+        let query = Embedding::Dense(DenseVector::new(vec![1.0, 0.0]).expect("query"));
+
+        let outcome = index
+            .search_with_qualification_recall_sampling_and_observer(
+                &query,
+                1,
+                1,
+                0,
+                &Observer::default(),
+            )
+            .expect("bounded search");
+        assert_eq!(
+            outcome.disposition,
+            RecallSampleDisposition::CandidateLimitExceeded
+        );
+        assert_eq!(outcome.search.results[0].key, "item:seed");
+    }
+
+    #[test]
+    fn qualification_sampling_builds_exact_baseline_from_every_live_candidate() {
+        let sink = Arc::new(InMemorySink::new(
+            NonZeroUsize::new(2).expect("non-zero capacity"),
+        ));
+        let observer = Observer::new(sink.clone()).expect("observer namespace");
+        let vectors = VectorEngine::new(MemoryStore::new());
+        vectors
+            .create_collection("items", 2, DistanceMetric::Cosine)
+            .expect("collection");
+        for (key, values) in [
+            ("item:best", vec![1.0, 0.0]),
+            ("item:entry", vec![0.0, 1.0]),
+        ] {
+            vectors
+                .upsert(
+                    "items",
+                    key,
+                    Embedding::Dense(DenseVector::new(values).expect("embedding")),
+                    BTreeMap::new(),
+                )
+                .expect("vector");
+        }
+        let mut index = HnswIndex::rebuild(
+            &vectors,
+            "items",
+            IndexGeneration::new(1),
+            HnswConfig::default(),
+        )
+        .expect("small-world index");
+        index.entry = Some("item:entry".to_owned());
+        index.highest_level = 0;
+        for node in index.nodes.values_mut() {
+            node.neighbors = vec![Vec::new()];
+        }
+        let query = Embedding::Dense(DenseVector::new(vec![1.0, 0.0]).expect("query"));
+
+        let outcome = index
+            .search_with_qualification_recall_sampling_and_observer(&query, 1, 1, 0, &observer)
+            .expect("sampled search");
+        assert_eq!(outcome.search.results[0].key, "item:entry");
+        assert_eq!(outcome.disposition, RecallSampleDisposition::Sampled);
+        let observation = sink
+            .observations()
+            .expect("observation snapshot")
+            .into_iter()
+            .next()
+            .expect("sample observation");
+        assert_eq!(
+            observation
+                .measurements()
+                .iter()
+                .find(|measurement| measurement.name() == MetricName::ApproximateSearchRecall)
+                .expect("recall measurement")
+                .value(),
+            0
+        );
+    }
+
+    #[test]
+    fn recall_basis_points_are_deterministic_without_intermediate_sets() {
+        let approximate = vec![
+            ApproximateResult {
+                key: "a".to_owned(),
+                score: 1.0,
+            },
+            ApproximateResult {
+                key: "b".to_owned(),
+                score: 0.5,
+            },
+        ];
+        let exact = vec!["a".to_owned(), "c".to_owned()];
+        assert_eq!(recall_basis_points(&approximate, &exact), 5_000);
+        assert!((recall_at_k(&approximate, &exact) - 0.5).abs() < f64::EPSILON);
+        assert_eq!(recall_basis_points(&approximate, &[]), 0);
     }
 }
 

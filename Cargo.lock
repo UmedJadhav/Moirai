@@ -420,6 +420,7 @@ version = "0.1.0"
 dependencies = [
  "moirai-core-types",
  "moirai-graph-engine",
+ "moirai-observability",
  "moirai-relational-engine",
  "moirai-tensor-store",
  "moirai-vector-engine",
