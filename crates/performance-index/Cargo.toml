@@ -16,5 +16,13 @@ moirai-vector-engine.workspace = true
 moirai-tensor-store.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+criterion.workspace = true
+moirai-tensor-store.workspace = true
+
+[[bench]]
+name = "derived_indexes"
+harness = false
+
 [lints]
 workspace = true
