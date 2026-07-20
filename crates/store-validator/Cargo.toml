@@ -10,7 +10,9 @@ description = "Whole-store invariant validation across Moirai engines"
 [dependencies]
 moirai-core-types.workspace = true
 moirai-graph-engine.workspace = true
+moirai-performance-index.workspace = true
 moirai-relational-engine.workspace = true
+moirai-spatial-index.workspace = true
 moirai-tensor-store.workspace = true
 moirai-unified-engine.workspace = true
 moirai-vector-engine.workspace = true

@@ -14,6 +14,7 @@ publish = false
 moirai-core-types = { path = "crates/core-types" }
 moirai-graph-engine = { path = "crates/graph-engine" }
 moirai-observability = { path = "crates/observability" }
+moirai-performance-index = { path = "crates/performance-index" }
 moirai-query-language = { path = "crates/query-language" }
 moirai-relational-engine = { path = "crates/relational-engine" }
 moirai-spatial-index = { path = "crates/spatial-index" }

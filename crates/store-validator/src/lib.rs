@@ -5,9 +5,14 @@ use std::{collections::BTreeSet, num::NonZeroUsize};
 use moirai_graph_engine::{
     GraphEngine, GraphError, GraphInvariantCode, InvariantReport as GraphInvariantReport,
 };
+use moirai_performance_index::{
+    ColumnarSnapshot, CsrGraph, DerivedIndexInvariantCode, DerivedIndexInvariantReport, HnswIndex,
+    IndexGeneration, RelationalRangeIndex,
+};
 use moirai_relational_engine::{
     RelationalEngine, RelationalError, RelationalInvariantCode, RelationalInvariantReport,
 };
+use moirai_spatial_index::{SpatialIndex, SpatialInvariantCode, SpatialInvariantReport};
 use moirai_tensor_store::KeyValueStore;
 use moirai_unified_engine::{
     UnifiedEngine, UnifiedError, UnifiedInvariantCode, UnifiedInvariantReport,
@@ -188,6 +193,160 @@ pub enum ValidationEngine {
     SpatialIndex,
 }
 
+/// Kind of live derived structure included in a validation run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum LiveIndexKind {
+    /// Ordered relational range index.
+    RelationalRange,
+    /// Column-oriented relational snapshot.
+    Columnar,
+    /// Compact graph adjacency snapshot.
+    GraphCsr,
+    /// Hierarchical approximate-vector index.
+    VectorHnsw,
+    /// Two-dimensional point index.
+    Spatial,
+}
+
+impl LiveIndexKind {
+    /// Returns the authoritative namespace from which this index is rebuilt
+    /// and against which it must be validated.
+    #[must_use]
+    pub const fn source_namespace(self) -> AuthoritativeNamespace {
+        match self {
+            Self::RelationalRange | Self::Columnar => AuthoritativeNamespace::Relational,
+            Self::GraphCsr => AuthoritativeNamespace::Graph,
+            Self::VectorHnsw => AuthoritativeNamespace::Vector,
+            Self::Spatial => AuthoritativeNamespace::Unified,
+        }
+    }
+}
+
+/// One borrowed live index and the current generation of its authoritative
+/// source.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub enum LiveIndexAudit<'a> {
+    /// Audit an ordered relational range index.
+    RelationalRange {
+        /// Live index to inspect.
+        index: &'a RelationalRangeIndex,
+        /// Current authoritative table generation.
+        source_generation: IndexGeneration,
+    },
+    /// Audit a column-oriented relational snapshot.
+    Columnar {
+        /// Live snapshot to inspect.
+        index: &'a ColumnarSnapshot,
+        /// Current authoritative table generation.
+        source_generation: IndexGeneration,
+    },
+    /// Audit a compact graph adjacency snapshot.
+    GraphCsr {
+        /// Live snapshot to inspect.
+        index: &'a CsrGraph,
+        /// Current authoritative graph generation.
+        source_generation: IndexGeneration,
+    },
+    /// Audit a hierarchical approximate-vector index.
+    VectorHnsw {
+        /// Live index to inspect.
+        index: &'a HnswIndex,
+        /// Current authoritative collection generation.
+        source_generation: IndexGeneration,
+    },
+    /// Audit a spatial point index.
+    Spatial {
+        /// Live index to inspect.
+        index: &'a SpatialIndex,
+        /// Current authoritative entity generation.
+        source_generation: u64,
+    },
+}
+
+/// A rebuilt collection of derived indexes that can expose borrowed audit
+/// targets after durable recovery.
+pub trait RecoveredIndexSet {
+    /// Returns every live index that must match the recovered authoritative
+    /// state before startup may complete.
+    fn validation_targets(&self) -> Vec<LiveIndexAudit<'_>>;
+}
+
+impl LiveIndexAudit<'_> {
+    /// Returns the kind of live structure represented by this target.
+    #[must_use]
+    pub const fn kind(&self) -> LiveIndexKind {
+        match self {
+            Self::RelationalRange { .. } => LiveIndexKind::RelationalRange,
+            Self::Columnar { .. } => LiveIndexKind::Columnar,
+            Self::GraphCsr { .. } => LiveIndexKind::GraphCsr,
+            Self::VectorHnsw { .. } => LiveIndexKind::VectorHnsw,
+            Self::Spatial { .. } => LiveIndexKind::Spatial,
+        }
+    }
+
+    fn identifier(&self) -> String {
+        match self {
+            Self::RelationalRange { index, .. } => {
+                format!("{}.{}", index.table(), index.column())
+            }
+            Self::Columnar { index, .. } => index.table().to_owned(),
+            Self::GraphCsr { .. } => "graph".to_owned(),
+            Self::VectorHnsw { index, .. } => index.collection().to_owned(),
+            Self::Spatial { .. } => "spatial".to_owned(),
+        }
+    }
+}
+
+/// Structured result from one live-index audit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiveIndexInvariantReport {
+    /// Report from a relational, graph, or vector derived index.
+    Derived(DerivedIndexInvariantReport),
+    /// Report from a spatial index.
+    Spatial(SpatialInvariantReport),
+}
+
+impl LiveIndexInvariantReport {
+    /// Reports whether the live index matches its authoritative source.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        match self {
+            Self::Derived(report) => report.is_valid(),
+            Self::Spatial(report) => report.is_valid(),
+        }
+    }
+}
+
+/// Result and identity for one live-index audit target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveIndexValidationReport {
+    kind: LiveIndexKind,
+    identifier: String,
+    report: LiveIndexInvariantReport,
+}
+
+impl LiveIndexValidationReport {
+    /// Returns the audited structure kind.
+    #[must_use]
+    pub const fn kind(&self) -> LiveIndexKind {
+        self.kind
+    }
+
+    /// Returns the safe logical index identifier.
+    #[must_use]
+    pub fn identifier(&self) -> &str {
+        &self.identifier
+    }
+
+    /// Returns the underlying structured audit report.
+    #[must_use]
+    pub const fn report(&self) -> &LiveIndexInvariantReport {
+        &self.report
+    }
+}
+
 /// Selects which engine views a validation run inspects.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidationPolicy {
@@ -344,6 +503,7 @@ pub struct ValidationReport {
     graph: Option<GraphInvariantReport>,
     vector: Option<VectorInvariantReport>,
     unified: Option<UnifiedInvariantReport>,
+    live_indexes: Vec<LiveIndexValidationReport>,
     issues: Vec<ValidationIssue>,
     issues_truncated: bool,
 }
@@ -379,6 +539,12 @@ impl ValidationReport {
         self.unified
             .as_ref()
             .is_some_and(UnifiedInvariantReport::is_valid)
+    }
+
+    /// Returns live-index reports in the same order as their audit targets.
+    #[must_use]
+    pub fn live_indexes(&self) -> &[LiveIndexValidationReport] {
+        &self.live_indexes
     }
 
     /// Returns issues in deterministic engine order.
@@ -446,6 +612,27 @@ pub fn validate_store<S: KeyValueStore>(
     policy: &ValidationPolicy,
 ) -> Result<ValidationReport, ValidationError> {
     finish_report(validate_authoritative_store(store, policy))
+}
+
+/// Validates authoritative engine state and each supplied live derived index
+/// against the same quiescent store view.
+///
+/// Targets run in slice order after authoritative engine audits. The caller
+/// must keep both the store and every target generation stable for the complete
+/// call.
+///
+/// # Errors
+///
+/// Returns [`ValidationError`] when authoritative state or a live index is
+/// malformed, inconsistent, stale, or cannot be inspected.
+pub fn validate_store_with_indexes<S: KeyValueStore>(
+    store: &S,
+    policy: &ValidationPolicy,
+    indexes: &[LiveIndexAudit<'_>],
+) -> Result<ValidationReport, ValidationError> {
+    let mut report = validate_authoritative_store(store, policy);
+    validate_live_indexes(store, policy, indexes, &mut report);
+    finish_report(report)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -577,6 +764,161 @@ fn finish_report(report: ValidationReport) -> Result<ValidationReport, Validatio
     }
 }
 
+fn validate_live_indexes<S: KeyValueStore>(
+    store: &S,
+    policy: &ValidationPolicy,
+    indexes: &[LiveIndexAudit<'_>],
+    validation: &mut ValidationReport,
+) {
+    let relational = RelationalEngine::new(store.clone());
+    let graph = GraphEngine::new(store.clone());
+    let vector = VectorEngine::new(store.clone());
+    let unified = UnifiedEngine::new(store.clone());
+
+    for target in indexes {
+        let identifier = target.identifier();
+        match target {
+            LiveIndexAudit::RelationalRange {
+                index,
+                source_generation,
+            } if policy.includes(ValidationEngine::DerivedIndex) => {
+                record_derived_result(
+                    target.kind(),
+                    identifier,
+                    index.check_invariants(&relational, *source_generation),
+                    validation,
+                    policy.issue_limit,
+                );
+            }
+            LiveIndexAudit::Columnar {
+                index,
+                source_generation,
+            } if policy.includes(ValidationEngine::DerivedIndex) => {
+                record_derived_result(
+                    target.kind(),
+                    identifier,
+                    index.check_invariants(&relational, *source_generation),
+                    validation,
+                    policy.issue_limit,
+                );
+            }
+            LiveIndexAudit::GraphCsr {
+                index,
+                source_generation,
+            } if policy.includes(ValidationEngine::DerivedIndex) => {
+                record_derived_result(
+                    target.kind(),
+                    identifier,
+                    index.check_invariants(&graph, *source_generation),
+                    validation,
+                    policy.issue_limit,
+                );
+            }
+            LiveIndexAudit::VectorHnsw {
+                index,
+                source_generation,
+            } if policy.includes(ValidationEngine::DerivedIndex) => {
+                record_derived_result(
+                    target.kind(),
+                    identifier,
+                    index.check_invariants(&vector, *source_generation),
+                    validation,
+                    policy.issue_limit,
+                );
+            }
+            LiveIndexAudit::Spatial {
+                index,
+                source_generation,
+            } if policy.includes(ValidationEngine::SpatialIndex) => {
+                record_spatial_result(
+                    target.kind(),
+                    identifier,
+                    index.check_invariants(&unified, *source_generation),
+                    validation,
+                    policy.issue_limit,
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+fn record_derived_result<E: std::fmt::Display>(
+    kind: LiveIndexKind,
+    identifier: String,
+    result: Result<DerivedIndexInvariantReport, E>,
+    validation: &mut ValidationReport,
+    issue_limit: usize,
+) {
+    match result {
+        Ok(report) => {
+            for violation in report.violations() {
+                validation.record_issue(
+                    ValidationIssue::new(
+                        ValidationEngine::DerivedIndex,
+                        derived_index_code(violation.code()),
+                        Some(violation.identifier().to_owned()),
+                        violation.message(),
+                    ),
+                    issue_limit,
+                );
+            }
+            validation.live_indexes.push(LiveIndexValidationReport {
+                kind,
+                identifier,
+                report: LiveIndexInvariantReport::Derived(report),
+            });
+        }
+        Err(error) => validation.record_issue(
+            ValidationIssue::new(
+                ValidationEngine::DerivedIndex,
+                "inspection_failed",
+                Some(identifier),
+                error.to_string(),
+            ),
+            issue_limit,
+        ),
+    }
+}
+
+fn record_spatial_result<E: std::fmt::Display>(
+    kind: LiveIndexKind,
+    identifier: String,
+    result: Result<SpatialInvariantReport, E>,
+    validation: &mut ValidationReport,
+    issue_limit: usize,
+) {
+    match result {
+        Ok(report) => {
+            for violation in report.violations() {
+                validation.record_issue(
+                    ValidationIssue::new(
+                        ValidationEngine::SpatialIndex,
+                        spatial_index_code(violation.code()),
+                        Some(violation.identifier().to_owned()),
+                        violation.message(),
+                    ),
+                    issue_limit,
+                );
+            }
+            validation.live_indexes.push(LiveIndexValidationReport {
+                kind,
+                identifier,
+                report: LiveIndexInvariantReport::Spatial(report),
+            });
+        }
+        Err(error) => validation.record_issue(
+            ValidationIssue::new(
+                ValidationEngine::SpatialIndex,
+                "inspection_failed",
+                Some(identifier),
+                error.to_string(),
+            ),
+            issue_limit,
+        ),
+    }
+}
+
 fn validate_reserved_namespaces<S: KeyValueStore>(
     store: &S,
     report: &mut ValidationReport,
@@ -688,6 +1030,29 @@ const fn unified_code(code: UnifiedInvariantCode) -> &'static str {
     code.machine_label()
 }
 
+const fn derived_index_code(code: DerivedIndexInvariantCode) -> &'static str {
+    match code {
+        DerivedIndexInvariantCode::GenerationMismatch => "generation_mismatch",
+        DerivedIndexInvariantCode::ContentsMismatch => "contents_mismatch",
+        _ => "unknown_invariant",
+    }
+}
+
+const fn spatial_index_code(code: SpatialInvariantCode) -> &'static str {
+    match code {
+        SpatialInvariantCode::GenerationMismatch => "generation_mismatch",
+        SpatialInvariantCode::MissingPoint => "missing_point",
+        SpatialInvariantCode::UnexpectedPoint => "unexpected_point",
+        SpatialInvariantCode::PointMismatch => "point_mismatch",
+        SpatialInvariantCode::DuplicatePoint => "duplicate_point",
+        SpatialInvariantCode::MissingBounds => "missing_bounds",
+        SpatialInvariantCode::UnexpectedBounds => "unexpected_bounds",
+        SpatialInvariantCode::BoundsMismatch => "bounds_mismatch",
+        SpatialInvariantCode::DuplicateBounds => "duplicate_bounds",
+        _ => "unknown_invariant",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroUsize;
@@ -695,9 +1060,17 @@ mod tests {
     use moirai_core_types::TensorData;
     use moirai_tensor_store::{KeyValueStore, MemoryStore};
 
+    use moirai_core_types::ScalarValue;
+    use moirai_graph_engine::GraphEngine;
+    use moirai_performance_index::{CsrGraph, IndexGeneration, RelationalRangeIndex};
+    use moirai_relational_engine::{Column, ColumnType, RelationalEngine, Row, Schema};
+    use moirai_spatial_index::SpatialIndex;
+    use moirai_unified_engine::UnifiedEngine;
+
     use super::{
-        AuthoritativeNamespace, NamespaceRelationship, ValidationEngine, ValidationPolicy,
-        validate_store,
+        AuthoritativeNamespace, LiveIndexAudit, LiveIndexInvariantReport, LiveIndexKind,
+        NamespaceRelationship, ValidationEngine, ValidationPolicy, validate_store,
+        validate_store_with_indexes,
     };
 
     fn inject(store: &MemoryStore, key: &str) {
@@ -775,5 +1148,96 @@ mod tests {
         assert_eq!(error.report().issues().len(), 1);
         assert!(error.report().issues_truncated());
         assert!(error.report().unified_checked());
+    }
+
+    #[test]
+    fn stage_every_live_index_names_its_source_namespace() {
+        assert_eq!(
+            LiveIndexKind::Columnar.source_namespace(),
+            AuthoritativeNamespace::Relational
+        );
+        assert_eq!(
+            LiveIndexKind::GraphCsr.source_namespace(),
+            AuthoritativeNamespace::Graph
+        );
+        assert_eq!(
+            LiveIndexKind::Spatial.source_namespace(),
+            AuthoritativeNamespace::Unified
+        );
+    }
+
+    #[test]
+    fn stage_fresh_range_index_passes_and_stale_one_fails() {
+        let store = MemoryStore::new();
+        let relational = RelationalEngine::new(store.clone());
+        relational
+            .create_table(
+                "scores",
+                Schema::new(vec![
+                    Column::new("score", ColumnType::Integer, false).expect("valid column"),
+                ])
+                .expect("valid schema"),
+            )
+            .expect("create table");
+        let generation = IndexGeneration::new(1);
+        let range = RelationalRangeIndex::rebuild(&relational, "scores", "score", generation)
+            .expect("range index");
+        let targets = [LiveIndexAudit::RelationalRange {
+            index: &range,
+            source_generation: generation,
+        }];
+        let report = validate_store_with_indexes(&store, &ValidationPolicy::all(), &targets)
+            .expect("fresh index is valid");
+        assert_eq!(report.live_indexes()[0].identifier(), "scores.score");
+
+        let mut row = Row::new();
+        row.insert("score", ScalarValue::Int(4)).expect("row value");
+        relational.insert("scores", row).expect("insert row");
+        let error = validate_store_with_indexes(&store, &ValidationPolicy::all(), &targets)
+            .expect_err("source moved past the index");
+        assert_eq!(error.report().issues()[0].code(), "contents_mismatch");
+        assert!(error.report().relational().is_some());
+    }
+
+    #[test]
+    fn stage_generation_mismatch_is_a_derived_issue() {
+        let store = MemoryStore::new();
+        let graph = GraphEngine::new(store.clone());
+        let csr = CsrGraph::rebuild(&graph, IndexGeneration::new(2)).expect("graph snapshot");
+        let targets = [LiveIndexAudit::GraphCsr {
+            index: &csr,
+            source_generation: IndexGeneration::new(3),
+        }];
+        let error = validate_store_with_indexes(&store, &ValidationPolicy::all(), &targets)
+            .expect_err("generation mismatch");
+        let issue = &error.report().issues()[0];
+        assert_eq!(issue.engine(), ValidationEngine::DerivedIndex);
+        assert_eq!(issue.code(), "generation_mismatch");
+        assert!(matches!(
+            error.report().live_indexes()[0].report(),
+            LiveIndexInvariantReport::Derived(_)
+        ));
+    }
+
+    #[test]
+    fn stage_spatial_policy_switch_skips_spatial_targets() {
+        let store = MemoryStore::new();
+        let unified = UnifiedEngine::new(store.clone());
+        let mut spatial = SpatialIndex::new("x", "y").expect("spatial fields");
+        spatial.rebuild(&unified, 1).expect("spatial index");
+        let targets = [LiveIndexAudit::Spatial {
+            index: &spatial,
+            source_generation: 2,
+        }];
+        let skipped = ValidationPolicy::all().with_spatial_indexes(false);
+        let report =
+            validate_store_with_indexes(&store, &skipped, &targets).expect("target excluded");
+        assert!(report.live_indexes().is_empty());
+        let error = validate_store_with_indexes(&store, &ValidationPolicy::all(), &targets)
+            .expect_err("stale spatial generation");
+        assert_eq!(
+            error.report().issues()[0].engine(),
+            ValidationEngine::SpatialIndex
+        );
     }
 }
