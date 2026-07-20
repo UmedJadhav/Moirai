@@ -32,6 +32,115 @@ impl IndexGeneration {
     }
 }
 
+/// Stable categories reported when a derived index diverges from its source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DerivedIndexInvariantCode {
+    /// The index was built from a different source generation.
+    GenerationMismatch,
+    /// The indexed contents differ from a fresh authoritative scan.
+    ContentsMismatch,
+}
+
+/// Structured context for one derived-index invariant violation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DerivedIndexInvariantViolation {
+    code: DerivedIndexInvariantCode,
+    identifier: String,
+    message: String,
+}
+
+impl DerivedIndexInvariantViolation {
+    fn new(
+        code: DerivedIndexInvariantCode,
+        identifier: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            code,
+            identifier: identifier.into(),
+            message: message.into(),
+        }
+    }
+
+    /// Returns the stable machine-readable invariant code.
+    #[must_use]
+    pub const fn code(&self) -> DerivedIndexInvariantCode {
+        self.code
+    }
+
+    /// Returns a safe logical identifier for the checked index.
+    #[must_use]
+    pub fn identifier(&self) -> &str {
+        &self.identifier
+    }
+
+    /// Returns the diagnostic message.
+    #[must_use]
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+/// Deterministic result of checking one derived index against its source.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DerivedIndexInvariantReport {
+    checked_entries: usize,
+    violations: Vec<DerivedIndexInvariantViolation>,
+}
+
+impl DerivedIndexInvariantReport {
+    fn for_index(
+        identifier: &str,
+        indexed_generation: IndexGeneration,
+        current_generation: IndexGeneration,
+        checked_entries: usize,
+        contents_match: bool,
+    ) -> Self {
+        let mut violations = Vec::new();
+        if indexed_generation != current_generation {
+            violations.push(DerivedIndexInvariantViolation::new(
+                DerivedIndexInvariantCode::GenerationMismatch,
+                identifier,
+                format!(
+                    "index generation {} does not match source generation {}",
+                    indexed_generation.get(),
+                    current_generation.get()
+                ),
+            ));
+        }
+        if !contents_match {
+            violations.push(DerivedIndexInvariantViolation::new(
+                DerivedIndexInvariantCode::ContentsMismatch,
+                identifier,
+                "indexed contents do not match an authoritative source scan",
+            ));
+        }
+        Self {
+            checked_entries,
+            violations,
+        }
+    }
+
+    /// Reports whether all checked invariants hold.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.violations.is_empty()
+    }
+
+    /// Returns the number of entries checked in the existing index.
+    #[must_use]
+    pub const fn checked_entries(&self) -> usize {
+        self.checked_entries
+    }
+
+    /// Returns violations in stable check order.
+    #[must_use]
+    pub fn violations(&self) -> &[DerivedIndexInvariantViolation] {
+        &self.violations
+    }
+}
+
 /// Inclusive or exclusive scalar range bounds.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RangeQuery {
@@ -161,6 +270,30 @@ impl RelationalRangeIndex {
         }
         Ok(self.entries[start..end].iter().map(|(_, id)| *id).collect())
     }
+
+    /// Checks generation and contents against a fresh authoritative table scan.
+    ///
+    /// Callers must prevent concurrent source mutations for the duration of the
+    /// check so the scan represents one stable source state.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the authoritative table cannot be scanned.
+    pub fn check_invariants<S: KeyValueStore>(
+        &self,
+        engine: &RelationalEngine<S>,
+        current_generation: IndexGeneration,
+    ) -> Result<DerivedIndexInvariantReport, IndexError> {
+        let expected = Self::rebuild(engine, &self.table, &self.column, current_generation)?;
+        let identifier = format!("{}.{}", self.table, self.column);
+        Ok(DerivedIndexInvariantReport::for_index(
+            &identifier,
+            self.generation,
+            current_generation,
+            self.entries.len(),
+            self.column_type == expected.column_type && self.entries == expected.entries,
+        ))
+    }
 }
 
 /// Type-homogeneous values used by a columnar snapshot.
@@ -246,6 +379,29 @@ impl ColumnarSnapshot {
             }
         }
         Ok(selected)
+    }
+
+    /// Checks generation and columns against a fresh authoritative table scan.
+    ///
+    /// Callers must prevent concurrent source mutations for the duration of the
+    /// check so the scan represents one stable source state.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the authoritative table cannot be scanned.
+    pub fn check_invariants<S: KeyValueStore>(
+        &self,
+        engine: &RelationalEngine<S>,
+        current_generation: IndexGeneration,
+    ) -> Result<DerivedIndexInvariantReport, IndexError> {
+        let expected = Self::rebuild(engine, &self.table, current_generation)?;
+        Ok(DerivedIndexInvariantReport::for_index(
+            &self.table,
+            self.generation,
+            current_generation,
+            self.row_ids.len(),
+            self.row_ids == expected.row_ids && self.columns == expected.columns,
+        ))
     }
 }
 
@@ -353,6 +509,31 @@ impl CsrGraph {
             }
         }
         Ok(order)
+    }
+
+    /// Checks generation and adjacency against fresh authoritative graph scans.
+    ///
+    /// Callers must prevent concurrent source mutations for the duration of the
+    /// check so the node and edge scans represent one stable source state.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the authoritative graph cannot be scanned.
+    pub fn check_invariants<S: KeyValueStore>(
+        &self,
+        engine: &GraphEngine<S>,
+        current_generation: IndexGeneration,
+    ) -> Result<DerivedIndexInvariantReport, IndexError> {
+        let expected = Self::rebuild(engine, current_generation)?;
+        Ok(DerivedIndexInvariantReport::for_index(
+            "graph",
+            self.generation,
+            current_generation,
+            self.neighbors.len(),
+            self.nodes == expected.nodes
+                && self.offsets == expected.offsets
+                && self.neighbors == expected.neighbors,
+        ))
     }
 }
 
@@ -603,6 +784,33 @@ impl HnswIndex {
                 .saturating_add(embedding)
                 .saturating_add(adjacency)
         })
+    }
+
+    /// Checks generation and topology against a deterministic source rebuild.
+    ///
+    /// Callers must prevent concurrent source mutations for the duration of the
+    /// check so the item scan represents one stable source state.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the authoritative collection cannot be scanned.
+    pub fn check_invariants<S: KeyValueStore>(
+        &self,
+        engine: &VectorEngine<S>,
+        current_generation: IndexGeneration,
+    ) -> Result<DerivedIndexInvariantReport, IndexError> {
+        let expected = Self::rebuild(engine, &self.collection, current_generation, self.config)?;
+        let contents_match = self.dimension == expected.dimension
+            && self.entry == expected.entry
+            && self.highest_level == expected.highest_level
+            && self.nodes == expected.nodes;
+        Ok(DerivedIndexInvariantReport::for_index(
+            &self.collection,
+            self.generation,
+            current_generation,
+            self.nodes.len(),
+            contents_match,
+        ))
     }
 
     fn insert(&mut self, item: &VectorItem) -> Result<(), IndexError> {
@@ -989,6 +1197,170 @@ pub enum IndexError {
     /// Vector mathematics failed.
     #[error(transparent)]
     Vector(#[from] moirai_core_types::VectorError),
+}
+
+#[cfg(test)]
+mod invariant_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    use moirai_core_types::DenseVector;
+    use moirai_graph_engine::Properties;
+    use moirai_relational_engine::{Column, Row, Schema};
+    use moirai_tensor_store::MemoryStore;
+    use moirai_vector_engine::DistanceMetric;
+
+    fn relational_source() -> RelationalEngine<MemoryStore> {
+        let engine = RelationalEngine::new(MemoryStore::new());
+        engine
+            .create_table(
+                "items",
+                Schema::new(vec![
+                    Column::new("value", ColumnType::Integer, false).expect("column"),
+                ])
+                .expect("schema"),
+            )
+            .expect("table");
+        let mut row = Row::new();
+        row.insert("value", ScalarValue::Int(7)).expect("value");
+        engine.insert("items", row).expect("row");
+        engine
+    }
+
+    #[test]
+    fn valid_reports_are_deterministic_for_empty_and_populated_indexes() {
+        let generation = IndexGeneration::new(4);
+        let graph = GraphEngine::new(MemoryStore::new());
+        let csr = CsrGraph::rebuild(&graph, generation).expect("empty graph index");
+        let empty = csr
+            .check_invariants(&graph, generation)
+            .expect("empty graph audit");
+        assert!(empty.is_valid());
+        assert_eq!(empty.checked_entries(), 0);
+        assert_eq!(
+            csr.check_invariants(&graph, generation)
+                .expect("repeat empty graph audit"),
+            empty
+        );
+
+        let relational = relational_source();
+        let range = RelationalRangeIndex::rebuild(&relational, "items", "value", generation)
+            .expect("range index");
+        let range_report = range
+            .check_invariants(&relational, generation)
+            .expect("range audit");
+        assert!(range_report.is_valid());
+        assert_eq!(range_report.checked_entries(), 1);
+
+        let columnar =
+            ColumnarSnapshot::rebuild(&relational, "items", generation).expect("columnar index");
+        assert!(
+            columnar
+                .check_invariants(&relational, generation)
+                .expect("columnar audit")
+                .is_valid()
+        );
+
+        let vectors = VectorEngine::new(MemoryStore::new());
+        vectors
+            .create_collection("items", 2, DistanceMetric::Cosine)
+            .expect("collection");
+        vectors
+            .upsert(
+                "items",
+                "item:1",
+                Embedding::Dense(DenseVector::new(vec![1.0, 0.0]).expect("embedding")),
+                BTreeMap::new(),
+            )
+            .expect("vector");
+        let hnsw = HnswIndex::rebuild(&vectors, "items", generation, HnswConfig::default())
+            .expect("small-world index");
+        let first = hnsw
+            .check_invariants(&vectors, generation)
+            .expect("small-world audit");
+        assert!(first.is_valid());
+        assert_eq!(
+            hnsw.check_invariants(&vectors, generation)
+                .expect("repeat small-world audit"),
+            first
+        );
+    }
+
+    #[test]
+    fn injected_stale_and_mismatched_states_have_stable_diagnostics() {
+        let source_generation = IndexGeneration::new(9);
+        let relational = relational_source();
+        let mut range =
+            RelationalRangeIndex::rebuild(&relational, "items", "value", IndexGeneration::new(8))
+                .expect("range index");
+        range.entries.clear();
+        let report = range
+            .check_invariants(&relational, source_generation)
+            .expect("range audit");
+        assert_eq!(
+            report
+                .violations()
+                .iter()
+                .map(DerivedIndexInvariantViolation::code)
+                .collect::<Vec<_>>(),
+            vec![
+                DerivedIndexInvariantCode::GenerationMismatch,
+                DerivedIndexInvariantCode::ContentsMismatch,
+            ]
+        );
+        assert_eq!(report.violations()[0].identifier(), "items.value");
+        assert!(report.violations()[0].message().contains("generation 8"));
+
+        let mut columnar = ColumnarSnapshot::rebuild(&relational, "items", source_generation)
+            .expect("columnar index");
+        columnar.row_ids.clear();
+        let report = columnar
+            .check_invariants(&relational, source_generation)
+            .expect("columnar audit");
+        assert_eq!(report.violations().len(), 1);
+        assert_eq!(
+            report.violations()[0].code(),
+            DerivedIndexInvariantCode::ContentsMismatch
+        );
+
+        let graph = GraphEngine::new(MemoryStore::new());
+        graph
+            .create_node("node", Properties::new())
+            .expect("graph node");
+        let mut csr = CsrGraph::rebuild(&graph, source_generation).expect("graph index");
+        csr.nodes.clear();
+        assert_eq!(
+            csr.check_invariants(&graph, source_generation)
+                .expect("graph audit")
+                .violations()[0]
+                .code(),
+            DerivedIndexInvariantCode::ContentsMismatch
+        );
+
+        let vectors = VectorEngine::new(MemoryStore::new());
+        vectors
+            .create_collection("items", 2, DistanceMetric::Cosine)
+            .expect("collection");
+        vectors
+            .upsert(
+                "items",
+                "item:1",
+                Embedding::Dense(DenseVector::new(vec![1.0, 0.0]).expect("embedding")),
+                BTreeMap::new(),
+            )
+            .expect("vector");
+        let mut hnsw =
+            HnswIndex::rebuild(&vectors, "items", source_generation, HnswConfig::default())
+                .expect("small-world index");
+        hnsw.nodes.clear();
+        assert_eq!(
+            hnsw.check_invariants(&vectors, source_generation)
+                .expect("small-world audit")
+                .violations()[0]
+                .identifier(),
+            "items"
+        );
+    }
 }
 
 #[cfg(test)]
