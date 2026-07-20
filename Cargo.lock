@@ -422,6 +422,7 @@ dependencies = [
  "moirai-graph-engine",
  "moirai-relational-engine",
  "moirai-tensor-store",
+ "moirai-vector-engine",
  "thiserror",
 ]
 

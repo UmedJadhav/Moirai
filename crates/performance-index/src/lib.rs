@@ -2,15 +2,16 @@
 
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque},
 };
 
-use moirai_core_types::{FiniteF64, ScalarValue};
+use moirai_core_types::{FiniteF64, ScalarValue, VectorRef, cosine_similarity};
 use moirai_graph_engine::{GraphEngine, GraphError, NodeId};
 use moirai_relational_engine::{
     ColumnType, Condition, RelationalEngine, RelationalError, RowId, StoredRow,
 };
 use moirai_tensor_store::KeyValueStore;
+use moirai_vector_engine::{Embedding, VectorEngine, VectorEngineError, VectorItem};
 use thiserror::Error;
 
 /// Monotonic source generation recorded by a derived index.
@@ -355,6 +356,449 @@ impl CsrGraph {
     }
 }
 
+/// Configuration for a derived hierarchical small-world index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HnswConfig {
+    /// Maximum retained neighbors per node and layer.
+    pub max_neighbors: usize,
+    /// Maximum deterministic random level.
+    pub max_level: usize,
+}
+
+impl Default for HnswConfig {
+    fn default() -> Self {
+        Self {
+            max_neighbors: 8,
+            max_level: 8,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct HnswNode {
+    embedding: Embedding,
+    level: usize,
+    neighbors: Vec<Vec<String>>,
+    deleted: bool,
+}
+
+/// One approximate cosine-search result.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApproximateResult {
+    /// Stable vector item key.
+    pub key: String,
+    /// Exact cosine score used by the approximate traversal.
+    pub score: f64,
+}
+
+/// Approximate results with observable layer-zero search work.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchOutcome {
+    /// Ranked approximate results.
+    pub results: Vec<ApproximateResult>,
+    /// Distinct layer-zero nodes admitted to the bounded search.
+    pub visited: usize,
+}
+
+/// An optional, derived hierarchical navigable small-world index.
+#[derive(Debug, Clone)]
+pub struct HnswIndex {
+    collection: String,
+    generation: IndexGeneration,
+    dimension: usize,
+    config: HnswConfig,
+    entry: Option<String>,
+    highest_level: usize,
+    nodes: BTreeMap<String, HnswNode>,
+}
+
+impl HnswIndex {
+    /// Rebuilds the complete index deterministically from a vector collection.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid configuration, malformed items, or vector
+    /// storage failures.
+    pub fn rebuild<S: KeyValueStore>(
+        engine: &VectorEngine<S>,
+        collection: &str,
+        generation: IndexGeneration,
+        config: HnswConfig,
+    ) -> Result<Self, IndexError> {
+        if config.max_neighbors == 0 {
+            return Err(IndexError::InvalidHnswConfiguration);
+        }
+        let info = engine.collection(collection)?;
+        let mut index = Self {
+            collection: collection.to_owned(),
+            generation,
+            dimension: info.dimension(),
+            config,
+            entry: None,
+            highest_level: 0,
+            nodes: BTreeMap::new(),
+        };
+        for item in engine.items(collection)? {
+            index.insert(&item)?;
+        }
+        Ok(index)
+    }
+
+    /// Returns the source generation.
+    #[must_use]
+    pub const fn generation(&self) -> IndexGeneration {
+        self.generation
+    }
+
+    /// Returns the source collection represented by this index.
+    #[must_use]
+    pub fn collection(&self) -> &str {
+        &self.collection
+    }
+
+    /// Marks a key as deleted without changing graph topology.
+    pub fn delete(&mut self, key: &str) -> bool {
+        self.nodes.get_mut(key).is_some_and(|node| {
+            let was_live = !node.deleted;
+            node.deleted = true;
+            was_live
+        })
+    }
+
+    /// Searches with bounded candidate expansion and an optional key filter.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for incompatible dimensions or invalid cosine inputs.
+    pub fn search_filtered(
+        &self,
+        query: &Embedding,
+        k: usize,
+        ef_search: usize,
+        accept: impl Fn(&str) -> bool,
+    ) -> Result<Vec<ApproximateResult>, IndexError> {
+        self.search_filtered_with_count(query, k, ef_search, accept)
+            .map(|(results, _)| results)
+    }
+
+    fn search_filtered_with_count(
+        &self,
+        query: &Embedding,
+        k: usize,
+        ef_search: usize,
+        accept: impl Fn(&str) -> bool,
+    ) -> Result<(Vec<ApproximateResult>, usize), IndexError> {
+        if query.dimension() != self.dimension {
+            return Err(IndexError::DimensionMismatch {
+                expected: self.dimension,
+                actual: query.dimension(),
+            });
+        }
+        let Some(mut current) = self.entry.clone() else {
+            return Ok((Vec::new(), 0));
+        };
+        let mut current_score = self.score(query, &current)?;
+        for layer in (1..=self.highest_level).rev() {
+            loop {
+                let mut improved = false;
+                for neighbor in self.layer_neighbors(&current, layer) {
+                    let score = self.score(query, neighbor)?;
+                    if score
+                        .total_cmp(&current_score)
+                        .then_with(|| current.cmp(neighbor))
+                        == Ordering::Greater
+                    {
+                        current.clone_from(neighbor);
+                        current_score = score;
+                        improved = true;
+                    }
+                }
+                if !improved {
+                    break;
+                }
+            }
+        }
+        let bound = ef_search.max(k).max(1);
+        let mut frontier = BinaryHeap::from([ScoredKey::new(current_score, current.clone())]);
+        let mut visited = BTreeSet::from([current]);
+        let mut scored = Vec::new();
+        while let Some(candidate) = frontier.pop() {
+            let node = self
+                .nodes
+                .get(&candidate.key)
+                .ok_or_else(|| IndexError::MissingVectorNode(candidate.key.clone()))?;
+            if !node.deleted && accept(&candidate.key) {
+                scored.push(ApproximateResult {
+                    key: candidate.key.clone(),
+                    score: candidate.score,
+                });
+            }
+            if visited.len() >= bound {
+                continue;
+            }
+            for neighbor in self.layer_neighbors(&candidate.key, 0) {
+                if visited.len() >= bound {
+                    break;
+                }
+                if visited.insert(neighbor.clone()) {
+                    frontier.push(ScoredKey::new(
+                        self.score(query, neighbor)?,
+                        neighbor.clone(),
+                    ));
+                }
+            }
+        }
+        scored.sort_by(best_approximate_order);
+        scored.truncate(k);
+        Ok((scored, visited.len()))
+    }
+
+    /// Searches without a key filter.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for incompatible dimensions or invalid cosine inputs.
+    pub fn search(
+        &self,
+        query: &Embedding,
+        k: usize,
+        ef_search: usize,
+    ) -> Result<Vec<ApproximateResult>, IndexError> {
+        self.search_filtered(query, k, ef_search, |_| true)
+    }
+
+    /// Searches and returns the measured layer-zero candidate count.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for incompatible dimensions or invalid cosine inputs.
+    pub fn search_with_stats(
+        &self,
+        query: &Embedding,
+        k: usize,
+        ef_search: usize,
+    ) -> Result<SearchOutcome, IndexError> {
+        let (results, visited) = self.search_filtered_with_count(query, k, ef_search, |_| true)?;
+        Ok(SearchOutcome { results, visited })
+    }
+
+    /// Estimates heap bytes owned by graph keys, embeddings, and adjacency.
+    #[must_use]
+    pub fn estimated_heap_bytes(&self) -> usize {
+        self.nodes.iter().fold(0, |total, (key, node)| {
+            let embedding = match &node.embedding {
+                Embedding::Dense(vector) => vector.len().saturating_mul(size_of::<f32>()),
+                Embedding::Sparse(vector) => vector
+                    .len()
+                    .saturating_mul(size_of::<u32>() + size_of::<f32>()),
+            };
+            let adjacency = node
+                .neighbors
+                .iter()
+                .flatten()
+                .map(String::len)
+                .sum::<usize>();
+            total
+                .saturating_add(key.len())
+                .saturating_add(embedding)
+                .saturating_add(adjacency)
+        })
+    }
+
+    fn insert(&mut self, item: &VectorItem) -> Result<(), IndexError> {
+        let key = item.key().to_owned();
+        let level = deterministic_level(&key, self.config.max_level);
+        let mut node = HnswNode {
+            embedding: item.embedding().clone(),
+            level,
+            neighbors: vec![Vec::new(); level + 1],
+            deleted: false,
+        };
+        for layer in 0..=level.min(self.highest_level) {
+            let mut candidates = self
+                .nodes
+                .iter()
+                .filter(|(_, existing)| existing.level >= layer && !existing.deleted)
+                .map(|(candidate, existing)| {
+                    similarity(&node.embedding, &existing.embedding)
+                        .map(|score| (candidate.clone(), score))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            candidates.sort_by(|left, right| {
+                right
+                    .1
+                    .total_cmp(&left.1)
+                    .then_with(|| left.0.cmp(&right.0))
+            });
+            node.neighbors[layer] = candidates
+                .into_iter()
+                .take(self.config.max_neighbors)
+                .map(|(candidate, _)| candidate)
+                .collect();
+        }
+        let reciprocal = node.neighbors.clone();
+        self.nodes.insert(key.clone(), node);
+        for (layer, neighbors) in reciprocal.into_iter().enumerate() {
+            for neighbor in neighbors {
+                self.add_and_prune(&neighbor, &key, layer)?;
+            }
+        }
+        if self.entry.is_none() || level > self.highest_level {
+            self.entry = Some(key);
+            self.highest_level = level;
+        }
+        Ok(())
+    }
+
+    fn add_and_prune(
+        &mut self,
+        owner: &str,
+        candidate: &str,
+        layer: usize,
+    ) -> Result<(), IndexError> {
+        let owner_embedding = self
+            .nodes
+            .get(owner)
+            .ok_or_else(|| IndexError::MissingVectorNode(owner.to_owned()))?
+            .embedding
+            .clone();
+        let mut neighbors = self
+            .nodes
+            .get(owner)
+            .and_then(|node| node.neighbors.get(layer))
+            .cloned()
+            .unwrap_or_default();
+        if !neighbors.iter().any(|value| value == candidate) {
+            neighbors.push(candidate.to_owned());
+        }
+        let mut scored = neighbors
+            .into_iter()
+            .map(|key| {
+                let embedding = &self
+                    .nodes
+                    .get(&key)
+                    .ok_or_else(|| IndexError::MissingVectorNode(key.clone()))?
+                    .embedding;
+                Ok((key, similarity(&owner_embedding, embedding)?))
+            })
+            .collect::<Result<Vec<_>, IndexError>>()?;
+        scored.sort_by(|left, right| {
+            right
+                .1
+                .total_cmp(&left.1)
+                .then_with(|| left.0.cmp(&right.0))
+        });
+        let pruned = scored
+            .into_iter()
+            .take(self.config.max_neighbors)
+            .map(|(key, _)| key)
+            .collect();
+        if let Some(owner) = self.nodes.get_mut(owner) {
+            if let Some(layer_neighbors) = owner.neighbors.get_mut(layer) {
+                *layer_neighbors = pruned;
+            }
+        }
+        Ok(())
+    }
+
+    fn score(&self, query: &Embedding, key: &str) -> Result<f64, IndexError> {
+        let node = self
+            .nodes
+            .get(key)
+            .ok_or_else(|| IndexError::MissingVectorNode(key.to_owned()))?;
+        similarity(query, &node.embedding)
+    }
+
+    fn layer_neighbors(&self, key: &str, layer: usize) -> &[String] {
+        self.nodes
+            .get(key)
+            .and_then(|node| node.neighbors.get(layer))
+            .map_or(&[], Vec::as_slice)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ScoredKey {
+    score: f64,
+    key: String,
+}
+
+impl ScoredKey {
+    const fn new(score: f64, key: String) -> Self {
+        Self { score, key }
+    }
+}
+
+impl PartialEq for ScoredKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.score.total_cmp(&other.score) == Ordering::Equal && self.key == other.key
+    }
+}
+
+impl Eq for ScoredKey {}
+
+impl PartialOrd for ScoredKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ScoredKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.score
+            .total_cmp(&other.score)
+            .then_with(|| other.key.cmp(&self.key))
+    }
+}
+
+/// Computes set recall for approximate results against exact top-k keys.
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn recall_at_k(approximate: &[ApproximateResult], exact_keys: &[String]) -> f64 {
+    if exact_keys.is_empty() {
+        return 1.0;
+    }
+    let hits = exact_keys
+        .iter()
+        .filter(|exact| {
+            approximate
+                .iter()
+                .any(|candidate| candidate.key == exact.as_str())
+        })
+        .count();
+    hits as f64 / exact_keys.len() as f64
+}
+
+fn deterministic_level(key: &str, maximum: usize) -> usize {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in key.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    usize::try_from(hash.trailing_zeros())
+        .unwrap_or(maximum)
+        .min(maximum)
+}
+
+fn similarity(left: &Embedding, right: &Embedding) -> Result<f64, IndexError> {
+    let left = match left {
+        Embedding::Dense(vector) => VectorRef::from(vector),
+        Embedding::Sparse(vector) => VectorRef::from(vector),
+    };
+    let right = match right {
+        Embedding::Dense(vector) => VectorRef::from(vector),
+        Embedding::Sparse(vector) => VectorRef::from(vector),
+    };
+    Ok(cosine_similarity(left, right)?)
+}
+
+fn best_approximate_order(left: &ApproximateResult, right: &ApproximateResult) -> Ordering {
+    right
+        .score
+        .total_cmp(&left.score)
+        .then_with(|| left.key.cmp(&right.key))
+}
+
 fn compare_scalar(left: &ScalarValue, right: &ScalarValue) -> Result<Ordering, IndexError> {
     match (left, right) {
         (ScalarValue::Int(left), ScalarValue::Int(right)) => Ok(left.cmp(right)),
@@ -519,25 +963,49 @@ pub enum IndexError {
     /// A graph endpoint is absent.
     #[error("graph endpoint {} is absent", .0.get())]
     MissingGraphEndpoint(NodeId),
+    /// HNSW configuration requires at least one neighbor.
+    #[error("small-world index requires at least one neighbor")]
+    InvalidHnswConfiguration,
+    /// A vector node expected by adjacency is absent.
+    #[error("vector node `{0}` is absent")]
+    MissingVectorNode(String),
+    /// A query embedding has the wrong dimension.
+    #[error("query dimension {actual} does not match index dimension {expected}")]
+    DimensionMismatch {
+        /// Index dimension.
+        expected: usize,
+        /// Query dimension.
+        actual: usize,
+    },
     /// Relational source access failed.
     #[error(transparent)]
     Relational(#[from] RelationalError),
     /// Graph source access failed.
     #[error(transparent)]
     Graph(#[from] GraphError),
+    /// Vector source access failed.
+    #[error(transparent)]
+    VectorEngine(#[from] VectorEngineError),
+    /// Vector mathematics failed.
+    #[error(transparent)]
+    Vector(#[from] moirai_core_types::VectorError),
 }
 
 #[cfg(test)]
 mod tests {
-    use moirai_core_types::ScalarValue;
+    use std::collections::BTreeMap;
+
+    use moirai_core_types::{DenseVector, ScalarValue};
     use moirai_graph_engine::{Direction, GraphEngine, NodeId, Properties};
     use moirai_relational_engine::{
         Column, ColumnType, Condition, RelationalEngine, Row, RowId, Schema,
     };
     use moirai_tensor_store::MemoryStore;
+    use moirai_vector_engine::{DistanceMetric, Embedding, VectorEngine};
 
     use super::{
-        ColumnarSnapshot, CsrGraph, IndexError, IndexGeneration, RangeQuery, RelationalRangeIndex,
+        ColumnarSnapshot, CsrGraph, HnswConfig, HnswIndex, IndexError, IndexGeneration, RangeQuery,
+        RelationalRangeIndex, recall_at_k,
     };
 
     fn engine(values: &[i64]) -> RelationalEngine<MemoryStore> {
@@ -730,6 +1198,76 @@ mod tests {
         assert!(matches!(
             csr.neighbors(NodeId::new(999)),
             Err(IndexError::MissingGraphEndpoint(_))
+        ));
+    }
+
+    fn dense(values: &[f32]) -> Embedding {
+        Embedding::Dense(DenseVector::new(values.to_vec()).expect("embedding"))
+    }
+
+    #[test]
+    fn stage_small_world_search_is_deterministic_and_honors_tombstones() {
+        let engine = VectorEngine::new(MemoryStore::new());
+        engine
+            .create_collection("points", 3, DistanceMetric::Cosine)
+            .expect("collection");
+        for index in 0_u8..40 {
+            let angle = f32::from(index) / 10.0;
+            engine
+                .upsert(
+                    "points",
+                    format!("p{index:02}"),
+                    dense(&[angle.cos() + 1.5, angle.sin() + 1.5, 1.0]),
+                    BTreeMap::new(),
+                )
+                .expect("item");
+        }
+        let config = HnswConfig::default();
+        let mut index =
+            HnswIndex::rebuild(&engine, "points", IndexGeneration::new(5), config).expect("index");
+        let again = HnswIndex::rebuild(&engine, "points", IndexGeneration::new(5), config)
+            .expect("same index");
+        assert_eq!(index.collection(), "points");
+        let query = dense(&[2.5, 1.5, 1.0]);
+        let exact = engine
+            .search("points", &query, 5, None)
+            .expect("exact")
+            .into_iter()
+            .map(|result| result.key().to_owned())
+            .collect::<Vec<_>>();
+        let found = index.search(&query, 5, 40).expect("search");
+        assert_eq!(found, again.search(&query, 5, 40).expect("repeat"));
+        assert!((recall_at_k(&found, &exact) - 1.0).abs() < f64::EPSILON);
+        assert!(found.windows(2).all(|pair| pair[0].score >= pair[1].score));
+
+        let best = found[0].key.clone();
+        assert!(index.delete(&best));
+        assert!(!index.delete(&best));
+        assert!(
+            index
+                .search(&query, 5, 40)
+                .expect("search")
+                .iter()
+                .all(|r| r.key != best)
+        );
+        assert!(matches!(
+            index.search(&dense(&[1.0, 1.0]), 1, 4),
+            Err(IndexError::DimensionMismatch {
+                expected: 3,
+                actual: 2
+            })
+        ));
+        assert!(matches!(
+            HnswIndex::rebuild(
+                &engine,
+                "points",
+                IndexGeneration::new(5),
+                HnswConfig {
+                    max_neighbors: 0,
+                    max_level: 1
+                },
+            ),
+            Err(IndexError::InvalidHnswConfiguration)
         ));
     }
 }
