@@ -493,6 +493,7 @@ name = "moirai-store-validator"
 version = "0.1.0"
 dependencies = [
  "moirai-core-types",
+ "moirai-durable-store",
  "moirai-graph-engine",
  "moirai-performance-index",
  "moirai-relational-engine",
@@ -500,6 +501,7 @@ dependencies = [
  "moirai-tensor-store",
  "moirai-unified-engine",
  "moirai-vector-engine",
+ "tempfile",
  "thiserror",
 ]
 

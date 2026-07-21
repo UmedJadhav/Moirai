@@ -1,7 +1,15 @@
 //! Whole-store validation across every authoritative engine view.
 
-use std::{collections::BTreeSet, num::NonZeroUsize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroUsize,
+    path::Path,
+};
 
+use moirai_core_types::TensorData;
+use moirai_durable_store::{
+    CommitInfo, DurabilityLevel, DurableError, DurableStore, RecoveryReport, Transaction,
+};
 use moirai_graph_engine::{
     GraphEngine, GraphError, GraphInvariantCode, InvariantReport as GraphInvariantReport,
 };
@@ -13,7 +21,7 @@ use moirai_relational_engine::{
     RelationalEngine, RelationalError, RelationalInvariantCode, RelationalInvariantReport,
 };
 use moirai_spatial_index::{SpatialIndex, SpatialInvariantCode, SpatialInvariantReport};
-use moirai_tensor_store::KeyValueStore;
+use moirai_tensor_store::{KeyValueStore, MemoryStore, StoreMutation};
 use moirai_unified_engine::{
     UnifiedEngine, UnifiedError, UnifiedInvariantCode, UnifiedInvariantReport,
 };
@@ -960,6 +968,147 @@ fn validate_reserved_namespaces<S: KeyValueStore>(
             1
         }
     }
+}
+
+/// Opens a durable store and validates its recovered logical state before
+/// returning the handle.
+///
+/// # Errors
+///
+/// Returns storage and recovery errors unchanged. Invariant failures are
+/// returned as [`DurableError::RecoveryValidation`].
+pub fn open_durable_store_validated(
+    root: impl AsRef<Path>,
+    durability: DurabilityLevel,
+    policy: &ValidationPolicy,
+) -> Result<(DurableStore, RecoveryReport), DurableError> {
+    open_durable_store_validated_with_indexes(root, durability, policy, &[])
+}
+
+/// Opens a durable store and validates recovered authoritative state together
+/// with supplied live derived indexes before returning the handle.
+///
+/// The indexes must describe the state expected after recovery. A stale index
+/// rejects startup rather than becoming visible beside newer authoritative
+/// records.
+///
+/// # Errors
+///
+/// Returns storage and recovery errors unchanged. Authoritative or live-index
+/// violations are returned as [`DurableError::RecoveryValidation`].
+pub fn open_durable_store_validated_with_indexes(
+    root: impl AsRef<Path>,
+    durability: DurabilityLevel,
+    policy: &ValidationPolicy,
+    indexes: &[LiveIndexAudit<'_>],
+) -> Result<(DurableStore, RecoveryReport), DurableError> {
+    DurableStore::open_validated(root, durability, |store| {
+        validate_store_with_indexes(store, policy, indexes)
+            .map(|_| ())
+            .map_err(|error| validation_summary(&error))
+    })
+}
+
+/// Opens and validates authoritative state, rebuilds derived indexes from the
+/// recovered store, validates the rebuilt set, and returns both together.
+///
+/// Rebuilding occurs while the newly opened handle is still private to this
+/// call. This gives all validation scans one quiescent source view.
+///
+/// # Errors
+///
+/// Returns storage or recovery errors unchanged. Authoritative validation,
+/// rebuild, and live-index validation failures are returned as
+/// [`DurableError::RecoveryValidation`].
+pub fn open_durable_store_with_rebuilt_indexes<T, E>(
+    root: impl AsRef<Path>,
+    durability: DurabilityLevel,
+    policy: &ValidationPolicy,
+    rebuild: impl FnOnce(&DurableStore) -> Result<T, E>,
+) -> Result<(DurableStore, RecoveryReport, T), DurableError>
+where
+    T: RecoveredIndexSet,
+    E: std::fmt::Display,
+{
+    let (store, recovery) = DurableStore::open(root, durability)?;
+    validate_store(&store, policy)
+        .map_err(|error| DurableError::RecoveryValidation(validation_summary(&error)))?;
+    let indexes =
+        rebuild(&store).map_err(|error| DurableError::RecoveryValidation(error.to_string()))?;
+    let targets = indexes.validation_targets();
+    validate_store_with_indexes(&store, policy, &targets)
+        .map_err(|error| DurableError::RecoveryValidation(validation_summary(&error)))?;
+    Ok((store, recovery, indexes))
+}
+
+/// Validates the complete transaction-visible state and commits it only when
+/// every selected invariant holds.
+///
+/// # Errors
+///
+/// Returns [`DurableError::Validation`] when the merged transaction view is
+/// invalid, or a durable-store error when commit cannot complete.
+pub fn commit_transaction_validated(
+    transaction: Transaction,
+    policy: &ValidationPolicy,
+) -> Result<CommitInfo, DurableError> {
+    transaction.commit_validated(|visible| {
+        validate_visible_records(visible, policy)
+            .map(|_| ())
+            .map_err(|error| validation_summary(&error))
+    })
+}
+
+fn validate_visible_records(
+    records: &BTreeMap<String, TensorData>,
+    policy: &ValidationPolicy,
+) -> Result<ValidationReport, ValidationError> {
+    let snapshot = MemoryStore::new();
+    let mutations = records
+        .iter()
+        .map(|(key, value)| StoreMutation::Put {
+            key: key.clone(),
+            value: value.clone(),
+        })
+        .collect::<Vec<_>>();
+    if let Err(error) = snapshot.apply_batch(&mutations) {
+        let mut report = ValidationReport::default();
+        report.record_issue(
+            ValidationIssue::new(
+                ValidationEngine::Unified,
+                "snapshot_failed",
+                None,
+                error.to_string(),
+            ),
+            policy.issue_limit,
+        );
+        return Err(ValidationError {
+            report: Box::new(report),
+        });
+    }
+    validate_store(&snapshot, policy)
+}
+
+fn validation_summary(error: &ValidationError) -> String {
+    let report = error.report();
+    let mut summary = report
+        .issues()
+        .iter()
+        .map(|issue| match issue.identifier() {
+            Some(identifier) => format!(
+                "{:?}/{} at {identifier}: {}",
+                issue.engine(),
+                issue.code(),
+                issue.message()
+            ),
+            None => format!("{:?}/{}: {}", issue.engine(), issue.code(), issue.message()),
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    if report.issues_truncated() {
+        summary.push_str("; additional issues omitted");
+    }
+    summary
 }
 
 fn relational_issue(error: RelationalError) -> ValidationIssue {
