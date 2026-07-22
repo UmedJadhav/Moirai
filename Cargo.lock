@@ -382,6 +382,7 @@ dependencies = [
  "moirai-graph-engine",
  "moirai-observability",
  "moirai-relational-engine",
+ "moirai-store-validator",
  "moirai-tensor-store",
  "proptest",
  "rustix",

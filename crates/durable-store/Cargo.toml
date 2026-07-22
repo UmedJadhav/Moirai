@@ -24,12 +24,26 @@ thiserror.workspace = true
 criterion.workspace = true
 moirai-graph-engine.workspace = true
 moirai-relational-engine.workspace = true
+moirai-store-validator.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
 
 [[bench]]
 name = "commit_latency"
 harness = false
+
+[[bin]]
+name = "moirai-crash-child"
+path = "src/bin/moirai-crash-child.rs"
+required-features = ["durability-qualification"]
+test = false
+bench = false
+doc = false
+
+[[test]]
+name = "crash_recovery"
+path = "tests/crash_recovery.rs"
+required-features = ["durability-qualification"]
 
 [[test]]
 name = "storage_faults"
