@@ -405,6 +405,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "moirai-network"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "moirai-observability"
 version = "0.1.0"
 dependencies = [

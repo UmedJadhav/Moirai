@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/core-types", "crates/tensor-store", "crates/relational-engine", "crates/graph-engine", "crates/vector-engine", "crates/unified-engine", "crates/query-language", "crates/observability", "crates/security-audit", "crates/spatial-index", "crates/query-router", "crates/durable-store", "crates/performance-index", "crates/store-validator"]
+members = ["crates/core-types", "crates/tensor-store", "crates/relational-engine", "crates/graph-engine", "crates/vector-engine", "crates/unified-engine", "crates/query-language", "crates/observability", "crates/security-audit", "crates/spatial-index", "crates/query-router", "crates/durable-store", "crates/performance-index", "crates/store-validator", "crates/network"]
 exclude = ["fuzz"]
 resolver = "3"
 
