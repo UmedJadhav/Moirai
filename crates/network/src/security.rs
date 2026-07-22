@@ -7,19 +7,33 @@
 use std::{
     collections::{BTreeMap, btree_map::Entry},
     fmt,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
     num::NonZeroUsize,
-    sync::{Arc, Mutex, RwLock},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+#[cfg(unix)]
+use rustix::fs::{Mode, OFlags, open};
+
 use super::CertificatePrincipal;
 
 const MIN_RESPONSE_BYTES_PER_REQUEST: usize = 512;
 /// Maximum number of principals accepted by a runtime policy replacement.
 pub const MAX_POLICY_PRINCIPALS: usize = 1_024;
+const POLICY_FORMAT_VERSION: u8 = 1;
+const MAX_POLICY_FILE_BYTES: usize = 2 * 1024 * 1024;
+const POLICY_TEMP_ATTEMPTS: u64 = 16;
+const POLICY_MARKER_CONTENT: &[u8] = b"moirai-authorization-policy-v1";
+static POLICY_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// A protected operation at the network boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -308,6 +322,452 @@ impl AuthorizationPolicy {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredPolicy {
+    format_version: u8,
+    generation: u64,
+    principals: Vec<StoredPolicyEntry>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredPolicyEntry {
+    principal: CertificatePrincipal,
+    role: Role,
+    max_concurrent_requests: usize,
+    max_requests_per_window: usize,
+    request_window_millis: u64,
+    max_results_per_request: usize,
+    max_response_bytes_per_request: usize,
+}
+
+impl StoredPolicy {
+    fn from_policy(
+        generation: u64,
+        policy: &AuthorizationPolicy,
+    ) -> Result<Self, AuthorizationError> {
+        let principals = policy
+            .principals
+            .iter()
+            .map(|(principal, entry)| {
+                Ok(StoredPolicyEntry {
+                    principal: *principal,
+                    role: entry.role,
+                    max_concurrent_requests: entry.limits.max_concurrent_requests().get(),
+                    max_requests_per_window: entry.limits.max_requests_per_window().get(),
+                    request_window_millis: u64::try_from(entry.limits.request_window().as_millis())
+                        .map_err(|_| AuthorizationError::PolicyPersistenceUnavailable)?,
+                    max_results_per_request: entry.limits.max_results_per_request().get(),
+                    max_response_bytes_per_request: entry
+                        .limits
+                        .max_response_bytes_per_request()
+                        .get(),
+                })
+            })
+            .collect::<Result<Vec<_>, AuthorizationError>>()?;
+        Ok(Self {
+            format_version: POLICY_FORMAT_VERSION,
+            generation,
+            principals,
+        })
+    }
+
+    fn into_policy(self) -> Result<(u64, AuthorizationPolicy), AuthorizationError> {
+        if self.format_version != POLICY_FORMAT_VERSION || self.generation == 0 {
+            return Err(AuthorizationError::InvalidPersistedPolicy);
+        }
+        if !self
+            .principals
+            .windows(2)
+            .all(|pair| pair[0].principal < pair[1].principal)
+        {
+            return Err(AuthorizationError::InvalidPersistedPolicy);
+        }
+        let entries = self
+            .principals
+            .into_iter()
+            .map(|entry| {
+                let limits = PrincipalLimits::new(
+                    NonZeroUsize::new(entry.max_concurrent_requests)
+                        .ok_or(AuthorizationError::InvalidPersistedPolicy)?,
+                    NonZeroUsize::new(entry.max_requests_per_window)
+                        .ok_or(AuthorizationError::InvalidPersistedPolicy)?,
+                    Duration::from_millis(entry.request_window_millis),
+                    NonZeroUsize::new(entry.max_results_per_request)
+                        .ok_or(AuthorizationError::InvalidPersistedPolicy)?,
+                    NonZeroUsize::new(entry.max_response_bytes_per_request)
+                        .ok_or(AuthorizationError::InvalidPersistedPolicy)?,
+                )
+                .map_err(|_| AuthorizationError::InvalidPersistedPolicy)?;
+                Ok(PolicyEntry::new(entry.principal, entry.role, limits))
+            })
+            .collect::<Result<Vec<_>, AuthorizationError>>()?;
+        let policy = AuthorizationPolicy::new(entries)
+            .map_err(|_| AuthorizationError::InvalidPersistedPolicy)?;
+        validate_runtime_policy(&policy).map_err(|_| AuthorizationError::InvalidPersistedPolicy)?;
+        Ok((self.generation, policy))
+    }
+}
+
+struct PolicyFile {
+    path: PathBuf,
+    marker_path: PathBuf,
+    #[cfg(test)]
+    fault_plan: PolicyFaultPlan,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PolicyPublicationFailure {
+    Safe,
+    Uncertain,
+}
+
+impl PolicyPublicationFailure {
+    const fn authorization_error() -> AuthorizationError {
+        AuthorizationError::PolicyPersistenceUnavailable
+    }
+
+    const fn is_uncertain(self) -> bool {
+        matches!(self, Self::Uncertain)
+    }
+}
+
+impl From<io::Error> for PolicyPublicationFailure {
+    fn from(_error: io::Error) -> Self {
+        Self::Safe
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PolicyArtifact {
+    Marker,
+    Policy,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PolicyFaultPoint {
+    Permission,
+    Write,
+    Flush,
+    FileSync,
+    Rename,
+    DirectorySync,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Default)]
+struct PolicyFaultPlan {
+    armed: Arc<Mutex<Option<(PolicyArtifact, PolicyFaultPoint)>>>,
+}
+
+#[cfg(test)]
+impl PolicyFaultPlan {
+    fn once(artifact: PolicyArtifact, point: PolicyFaultPoint) -> Self {
+        Self {
+            armed: Arc::new(Mutex::new(Some((artifact, point)))),
+        }
+    }
+
+    fn check(&self, artifact: PolicyArtifact, point: PolicyFaultPoint) -> io::Result<()> {
+        let mut armed = self
+            .armed
+            .lock()
+            .map_err(|_| io::Error::other("policy fault state unavailable"))?;
+        if *armed == Some((artifact, point)) {
+            *armed = None;
+            return Err(io::Error::other("injected policy persistence fault"));
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for PolicyFile {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PolicyFile")
+            .field("path", &"[redacted]")
+            .finish()
+    }
+}
+
+impl PolicyFile {
+    fn load(
+        path: PathBuf,
+        configured: AuthorizationPolicy,
+    ) -> Result<(Self, u64, AuthorizationPolicy), AuthorizationError> {
+        let marker_path = policy_marker_path(&path)?;
+        let policy_present = path_exists_without_following(&path)?;
+        let marker_present = path_exists_without_following(&marker_path)?;
+        let policy_file = Self {
+            path,
+            marker_path,
+            #[cfg(test)]
+            fault_plan: PolicyFaultPlan::default(),
+        };
+        match (marker_present, policy_present) {
+            (false, false) => {
+                validate_seed_policy(&configured)?;
+                return Ok((policy_file, 0, configured));
+            }
+            (true, false) | (false, true) => {
+                return Err(AuthorizationError::InvalidPersistedPolicy);
+            }
+            (true, true) => {}
+        }
+        let marker = read_private_file(&policy_file.marker_path, POLICY_MARKER_CONTENT.len())?;
+        if marker != POLICY_MARKER_CONTENT {
+            return Err(AuthorizationError::InvalidPersistedPolicy);
+        }
+        let bytes = read_private_file(&policy_file.path, MAX_POLICY_FILE_BYTES)?;
+        let stored: StoredPolicy = serde_json::from_slice(&bytes)
+            .map_err(|_| AuthorizationError::InvalidPersistedPolicy)?;
+        let canonical =
+            serde_json::to_vec(&stored).map_err(|_| AuthorizationError::InvalidPersistedPolicy)?;
+        if canonical != bytes {
+            return Err(AuthorizationError::InvalidPersistedPolicy);
+        }
+        let (generation, policy) = stored.into_policy()?;
+        Ok((policy_file, generation, policy))
+    }
+
+    fn publish(
+        &self,
+        generation: u64,
+        policy: &AuthorizationPolicy,
+    ) -> Result<(), PolicyPublicationFailure> {
+        let stored = StoredPolicy::from_policy(generation, policy)
+            .map_err(|_| PolicyPublicationFailure::Safe)?;
+        let bytes = serde_json::to_vec(&stored).map_err(|_| PolicyPublicationFailure::Safe)?;
+        if bytes.len() > MAX_POLICY_FILE_BYTES {
+            return Err(PolicyPublicationFailure::Safe);
+        }
+        let marker_present = path_exists_without_following(&self.marker_path)
+            .map_err(|_| PolicyPublicationFailure::Safe)?;
+        if marker_present {
+            let marker = read_private_file(&self.marker_path, POLICY_MARKER_CONTENT.len())
+                .map_err(|_| PolicyPublicationFailure::Safe)?;
+            if marker != POLICY_MARKER_CONTENT {
+                return Err(PolicyPublicationFailure::Safe);
+            }
+        } else {
+            publish_private_file(
+                &self.marker_path,
+                POLICY_MARKER_CONTENT,
+                #[cfg(test)]
+                &self.fault_plan,
+                #[cfg(test)]
+                PolicyArtifact::Marker,
+            )?;
+        }
+        publish_private_file(
+            &self.path,
+            &bytes,
+            #[cfg(test)]
+            &self.fault_plan,
+            #[cfg(test)]
+            PolicyArtifact::Policy,
+        )
+        .map_err(|failure| {
+            if marker_present {
+                failure
+            } else {
+                PolicyPublicationFailure::Uncertain
+            }
+        })
+    }
+}
+
+fn policy_marker_path(path: &Path) -> Result<PathBuf, AuthorizationError> {
+    let name = path
+        .file_name()
+        .ok_or(AuthorizationError::PolicyPersistenceUnavailable)?;
+    let mut marker_name = name.to_os_string();
+    marker_name.push(".initialized");
+    Ok(path.with_file_name(marker_name))
+}
+
+fn path_exists_without_following(path: &Path) -> Result<bool, AuthorizationError> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(AuthorizationError::PolicyPersistenceUnavailable),
+    }
+}
+
+fn read_private_file(path: &Path, maximum: usize) -> Result<Vec<u8>, AuthorizationError> {
+    let link_metadata =
+        fs::symlink_metadata(path).map_err(|_| AuthorizationError::PolicyPersistenceUnavailable)?;
+    if !link_metadata.file_type().is_file() {
+        return Err(AuthorizationError::InvalidPersistedPolicy);
+    }
+    let file = open_policy_file(path)?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| AuthorizationError::PolicyPersistenceUnavailable)?;
+    if !metadata.file_type().is_file()
+        || !policy_file_is_private(&metadata)
+        || metadata.len() > u64::try_from(maximum).unwrap_or(u64::MAX)
+    {
+        return Err(AuthorizationError::InvalidPersistedPolicy);
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(maximum));
+    file.take(u64::try_from(maximum.saturating_add(1)).unwrap_or(u64::MAX))
+        .read_to_end(&mut bytes)
+        .map_err(|_| AuthorizationError::PolicyPersistenceUnavailable)?;
+    if bytes.len() > maximum {
+        return Err(AuthorizationError::InvalidPersistedPolicy);
+    }
+    Ok(bytes)
+}
+
+fn publish_private_file(
+    path: &Path,
+    bytes: &[u8],
+    #[cfg(test)] fault_plan: &PolicyFaultPlan,
+    #[cfg(test)] artifact: PolicyArtifact,
+) -> Result<(), PolicyPublicationFailure> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or(PolicyPublicationFailure::Safe)?;
+    let mut temporary = None;
+    for _ in 0..POLICY_TEMP_ATTEMPTS {
+        let sequence = POLICY_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(
+            ".authorization-policy.{}.{}.tmp",
+            std::process::id(),
+            sequence
+        ));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(file) => {
+                #[cfg(test)]
+                if fault_plan
+                    .check(artifact, PolicyFaultPoint::Permission)
+                    .is_err()
+                {
+                    drop(file);
+                    let _cleanup = fs::remove_file(&candidate);
+                    return Err(PolicyPublicationFailure::Safe);
+                }
+                if prepare_private_file(&file).is_err() {
+                    drop(file);
+                    let _cleanup = fs::remove_file(&candidate);
+                    return Err(PolicyPublicationFailure::Safe);
+                }
+                temporary = Some((candidate, file));
+                break;
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(_) => return Err(PolicyPublicationFailure::Safe),
+        }
+    }
+    let (temporary_path, mut file) = temporary.ok_or(PolicyPublicationFailure::Safe)?;
+    let publication = (|| -> Result<(), PolicyPublicationFailure> {
+        #[cfg(test)]
+        fault_plan
+            .check(artifact, PolicyFaultPoint::Write)
+            .map_err(|_| PolicyPublicationFailure::Safe)?;
+        file.write_all(bytes)?;
+        #[cfg(test)]
+        fault_plan
+            .check(artifact, PolicyFaultPoint::Flush)
+            .map_err(|_| PolicyPublicationFailure::Safe)?;
+        file.flush()?;
+        #[cfg(test)]
+        fault_plan
+            .check(artifact, PolicyFaultPoint::FileSync)
+            .map_err(|_| PolicyPublicationFailure::Safe)?;
+        file.sync_all()?;
+        drop(file);
+        #[cfg(test)]
+        fault_plan
+            .check(artifact, PolicyFaultPoint::Rename)
+            .map_err(|_| PolicyPublicationFailure::Safe)?;
+        fs::rename(&temporary_path, path)?;
+        #[cfg(test)]
+        fault_plan
+            .check(artifact, PolicyFaultPoint::DirectorySync)
+            .map_err(|_| PolicyPublicationFailure::Uncertain)?;
+        let directory = File::open(parent).map_err(|_| PolicyPublicationFailure::Uncertain)?;
+        directory
+            .sync_all()
+            .map_err(|_| PolicyPublicationFailure::Uncertain)
+    })();
+    if let Err(failure) = publication {
+        let _cleanup = fs::remove_file(&temporary_path);
+        return Err(failure);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn prepare_private_file(file: &File) -> Result<(), AuthorizationError> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(|_| AuthorizationError::PolicyPersistenceUnavailable)?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| AuthorizationError::PolicyPersistenceUnavailable)?;
+    if !metadata.file_type().is_file()
+        || metadata.uid() != rustix::process::geteuid().as_raw()
+        || metadata.permissions().mode() & 0o777 != 0o600
+    {
+        return Err(AuthorizationError::PolicyPersistenceUnavailable);
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn prepare_private_file(file: &File) -> Result<(), AuthorizationError> {
+    let metadata = file
+        .metadata()
+        .map_err(|_| AuthorizationError::PolicyPersistenceUnavailable)?;
+    if !metadata.file_type().is_file() {
+        return Err(AuthorizationError::PolicyPersistenceUnavailable);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn open_policy_file(path: &Path) -> Result<File, AuthorizationError> {
+    open(
+        path,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )
+    .map(File::from)
+    .map_err(|_| AuthorizationError::PolicyPersistenceUnavailable)
+}
+
+#[cfg(not(unix))]
+fn open_policy_file(path: &Path) -> Result<File, AuthorizationError> {
+    File::open(path).map_err(|_| AuthorizationError::PolicyPersistenceUnavailable)
+}
+
+#[cfg(unix)]
+fn policy_file_is_private(metadata: &fs::Metadata) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    metadata.uid() == rustix::process::geteuid().as_raw()
+        && metadata.permissions().mode() & 0o777 == 0o600
+}
+
+#[cfg(not(unix))]
+fn policy_file_is_private(_metadata: &fs::Metadata) -> bool {
+    true
+}
+
 impl fmt::Debug for AuthorizationPolicy {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -338,12 +798,35 @@ struct GateInner {
     policy: RwLock<VersionedPolicy>,
     states: Mutex<BTreeMap<CertificatePrincipal, PrincipalState>>,
     clock: Arc<dyn MonotonicClock>,
+    policy_file: Option<PolicyFile>,
+    persistence_failed: AtomicBool,
 }
 
 #[derive(Clone)]
 struct VersionedPolicy {
     generation: u64,
     policy: AuthorizationPolicy,
+}
+
+/// Result of one successful runtime policy mutation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PolicyMutation {
+    generation: u64,
+    configured_principals: usize,
+}
+
+impl PolicyMutation {
+    /// Returns the newly installed policy generation.
+    #[must_use]
+    pub const fn generation(self) -> u64 {
+        self.generation
+    }
+
+    /// Returns the number of principals in the newly installed policy.
+    #[must_use]
+    pub const fn configured_principals(self) -> usize {
+        self.configured_principals
+    }
 }
 
 /// Thread-safe per-principal authorization and resource gate.
@@ -355,6 +838,8 @@ pub struct AuthorizationGate {
 impl AuthorizationGate {
     /// Creates a gate backed by the process monotonic clock.
     ///
+    /// This constructor has no durable publication target, so policy mutation
+    /// is rejected. Use [`Self::open_durable`] for mutable service policy.
     #[must_use]
     pub fn new(policy: AuthorizationPolicy) -> Self {
         Self::with_clock(policy, Arc::new(SystemMonotonicClock::new()))
@@ -363,16 +848,75 @@ impl AuthorizationGate {
     /// Creates a gate with an injected monotonic clock.
     ///
     /// This constructor supports deterministic tests without global clock
-    /// mutation.
+    /// mutation. It has no durable publication target, so policy mutation is
+    /// rejected.
     #[must_use]
     pub fn with_clock(policy: AuthorizationPolicy, clock: Arc<dyn MonotonicClock>) -> Self {
-        Self::from_parts(policy, 0, clock)
+        Self::from_parts(policy, 0, clock, None)
+    }
+
+    /// Opens a gate whose successful policy mutations are atomically persisted.
+    ///
+    /// A present policy file supersedes the configured seed policy. The file is
+    /// strictly decoded and must use the canonical encoding produced by this
+    /// implementation. Absence selects the configured policy at generation
+    /// zero until the first successful mutation. That mutation publishes an
+    /// initialization marker before the policy, so later loss of either file
+    /// fails closed. Loss of both artifacts is indistinguishable from a never-
+    /// initialized store and belongs to the host custody boundary; an actor able
+    /// to replace both can replace all policy state owned by the service account.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a present file is not a bounded regular file, is not
+    /// canonical valid policy data, or cannot be read. Startup callers must
+    /// treat every error as fatal.
+    pub fn open_durable(
+        configured: AuthorizationPolicy,
+        path: impl Into<PathBuf>,
+    ) -> Result<Self, AuthorizationError> {
+        Self::open_durable_with_clock(
+            configured,
+            path.into(),
+            Arc::new(SystemMonotonicClock::new()),
+        )
+    }
+
+    fn open_durable_with_clock(
+        configured: AuthorizationPolicy,
+        path: PathBuf,
+        clock: Arc<dyn MonotonicClock>,
+    ) -> Result<Self, AuthorizationError> {
+        let (policy_file, generation, policy) = PolicyFile::load(path, configured)?;
+        Ok(Self::from_parts(
+            policy,
+            generation,
+            clock,
+            Some(policy_file),
+        ))
+    }
+
+    #[cfg(test)]
+    fn open_durable_with_fault_plan(
+        configured: AuthorizationPolicy,
+        path: PathBuf,
+        fault_plan: PolicyFaultPlan,
+    ) -> Result<Self, AuthorizationError> {
+        let (mut policy_file, generation, policy) = PolicyFile::load(path, configured)?;
+        policy_file.fault_plan = fault_plan;
+        Ok(Self::from_parts(
+            policy,
+            generation,
+            Arc::new(SystemMonotonicClock::new()),
+            Some(policy_file),
+        ))
     }
 
     fn from_parts(
         policy: AuthorizationPolicy,
         generation: u64,
         clock: Arc<dyn MonotonicClock>,
+        policy_file: Option<PolicyFile>,
     ) -> Self {
         let states = policy
             .principals
@@ -385,6 +929,8 @@ impl AuthorizationGate {
                 policy: RwLock::new(VersionedPolicy { generation, policy }),
                 states: Mutex::new(states),
                 clock,
+                policy_file,
+                persistence_failed: AtomicBool::new(false),
             }),
         }
     }
@@ -410,6 +956,9 @@ impl AuthorizationGate {
             .policy
             .read()
             .map_err(|_| AuthorizationError::SynchronizationUnavailable)?;
+        if self.inner.persistence_failed.load(Ordering::Acquire) {
+            return Err(AuthorizationError::PolicyPersistenceUnavailable);
+        }
         let principal_policy = policy
             .policy
             .principals
@@ -498,8 +1047,190 @@ impl AuthorizationGate {
             .policy
             .read()
             .map_err(|_| AuthorizationError::SynchronizationUnavailable)?;
+        if self.inner.persistence_failed.load(Ordering::Acquire) {
+            return Err(AuthorizationError::PolicyPersistenceUnavailable);
+        }
         Ok(policy.generation)
     }
+
+    /// Atomically replaces the runtime authorization policy.
+    ///
+    /// Existing quota state is retained for principals that remain present,
+    /// preventing a policy refresh from resetting their current counters.
+    /// Already-admitted work keeps its permit; every later admission, including
+    /// one on an established TLS session, observes the replacement.
+    ///
+    /// # Errors
+    ///
+    /// Fails closed if the expected generation is stale, the replacement is
+    /// empty, too large, contains no operator, overflows the generation, or
+    /// synchronization state is unavailable. Any publication failure poisons
+    /// new admission until restart; restart reloads whichever complete policy
+    /// file the filesystem made authoritative.
+    pub fn replace_policy(
+        &self,
+        expected_generation: u64,
+        replacement: AuthorizationPolicy,
+    ) -> Result<PolicyMutation, AuthorizationError> {
+        validate_runtime_policy(&replacement)?;
+        let mut policy = self
+            .inner
+            .policy
+            .write()
+            .map_err(|_| AuthorizationError::SynchronizationUnavailable)?;
+        if self.inner.persistence_failed.load(Ordering::Acquire) {
+            return Err(AuthorizationError::PolicyPersistenceUnavailable);
+        }
+        if policy.generation != expected_generation {
+            return Err(AuthorizationError::PolicyGenerationMismatch);
+        }
+        let generation = policy
+            .generation
+            .checked_add(1)
+            .ok_or(AuthorizationError::PolicyGenerationExhausted)?;
+        let mut states = self
+            .inner
+            .states
+            .lock()
+            .map_err(|_| AuthorizationError::SynchronizationUnavailable)?;
+        let policy_file = self
+            .inner
+            .policy_file
+            .as_ref()
+            .ok_or(AuthorizationError::PolicyPersistenceUnavailable)?;
+        if let Err(failure) = policy_file.publish(generation, &replacement) {
+            if failure.is_uncertain() {
+                self.inner.persistence_failed.store(true, Ordering::Release);
+            }
+            return Err(PolicyPublicationFailure::authorization_error());
+        }
+        let replacement_states = replacement
+            .principals
+            .keys()
+            .copied()
+            .map(|principal| {
+                let state = states
+                    .get(&principal)
+                    .copied()
+                    .unwrap_or_else(PrincipalState::new);
+                (principal, state)
+            })
+            .collect();
+        let configured_principals = replacement.principals.len();
+        *states = replacement_states;
+        *policy = VersionedPolicy {
+            generation,
+            policy: replacement,
+        };
+        Ok(PolicyMutation {
+            generation,
+            configured_principals,
+        })
+    }
+
+    /// Atomically removes one principal from the runtime authorization policy.
+    ///
+    /// The removed certificate may still complete its TLS handshake when it
+    /// chains to a trusted root, but all later application requests fail policy
+    /// admission, including requests sent on an established TLS session.
+    /// Already-admitted work is not interrupted.
+    ///
+    /// # Errors
+    ///
+    /// Fails closed if the expected generation is stale, the principal is not
+    /// present, removal would leave no operator, the generation is exhausted,
+    /// or synchronization state is unavailable. Any publication failure
+    /// poisons new admission until restart; restart reloads whichever complete
+    /// policy file the filesystem made authoritative.
+    pub fn revoke_principal(
+        &self,
+        expected_generation: u64,
+        principal: &CertificatePrincipal,
+    ) -> Result<PolicyMutation, AuthorizationError> {
+        let mut policy = self
+            .inner
+            .policy
+            .write()
+            .map_err(|_| AuthorizationError::SynchronizationUnavailable)?;
+        if self.inner.persistence_failed.load(Ordering::Acquire) {
+            return Err(AuthorizationError::PolicyPersistenceUnavailable);
+        }
+        if policy.generation != expected_generation {
+            return Err(AuthorizationError::PolicyGenerationMismatch);
+        }
+        if !policy.policy.principals.contains_key(principal) {
+            return Err(AuthorizationError::UnknownPrincipal);
+        }
+        let remaining_operator = policy
+            .policy
+            .principals
+            .iter()
+            .any(|(candidate, entry)| candidate != principal && entry.role == Role::Operator);
+        if !remaining_operator {
+            return Err(AuthorizationError::PolicyRequiresOperator);
+        }
+        let generation = policy
+            .generation
+            .checked_add(1)
+            .ok_or(AuthorizationError::PolicyGenerationExhausted)?;
+        let mut states = self
+            .inner
+            .states
+            .lock()
+            .map_err(|_| AuthorizationError::SynchronizationUnavailable)?;
+        let mut replacement = policy.policy.clone();
+        replacement.principals.remove(principal);
+        let policy_file = self
+            .inner
+            .policy_file
+            .as_ref()
+            .ok_or(AuthorizationError::PolicyPersistenceUnavailable)?;
+        if let Err(failure) = policy_file.publish(generation, &replacement) {
+            if failure.is_uncertain() {
+                self.inner.persistence_failed.store(true, Ordering::Release);
+            }
+            return Err(PolicyPublicationFailure::authorization_error());
+        }
+        policy.policy.principals.remove(principal);
+        states.remove(principal);
+        policy.generation = generation;
+        Ok(PolicyMutation {
+            generation,
+            configured_principals: policy.policy.principals.len(),
+        })
+    }
+}
+
+fn validate_runtime_policy(policy: &AuthorizationPolicy) -> Result<(), AuthorizationError> {
+    validate_seed_policy(policy)?;
+    if !policy
+        .principals
+        .values()
+        .any(|entry| entry.role == Role::Operator)
+    {
+        return Err(AuthorizationError::PolicyRequiresOperator);
+    }
+    Ok(())
+}
+
+fn validate_seed_policy(policy: &AuthorizationPolicy) -> Result<(), AuthorizationError> {
+    if policy.principals.is_empty() {
+        return Err(AuthorizationError::EmptyPolicy);
+    }
+    if policy.principals.len() > MAX_POLICY_PRINCIPALS {
+        return Err(AuthorizationError::TooManyPrincipals);
+    }
+    if policy.principals.values().any(|entry| {
+        entry.limits.max_concurrent_requests().get() > super::MAX_POLICY_CONCURRENT_REQUESTS
+            || entry.limits.max_requests_per_window().get() > super::MAX_POLICY_REQUESTS_PER_WINDOW
+            || entry.limits.request_window() > super::MAX_POLICY_REQUEST_WINDOW
+            || entry.limits.max_results_per_request().get() > super::MAX_POLICY_RESULTS_PER_REQUEST
+            || entry.limits.max_response_bytes_per_request().get()
+                > super::MAX_RESPONSE_STREAM_BYTES
+    }) {
+        return Err(AuthorizationError::PolicyLimitOutOfRange);
+    }
+    Ok(())
 }
 
 impl fmt::Debug for AuthorizationGate {
@@ -645,6 +1376,7 @@ mod tests {
     use std::{
         num::NonZeroUsize,
         panic::{AssertUnwindSafe, catch_unwind},
+        process::Command,
         sync::{
             Arc,
             atomic::{AtomicU64, Ordering},
@@ -707,6 +1439,21 @@ mod tests {
         let clock = Arc::new(ManualClock::default());
         let gate = AuthorizationGate::with_clock(policy, clock.clone());
         (gate, clock)
+    }
+
+    fn durable_gate(
+        entries: impl IntoIterator<Item = PolicyEntry>,
+    ) -> (AuthorizationGate, Arc<ManualClock>, tempfile::TempDir) {
+        let policy = AuthorizationPolicy::new(entries).expect("test policy is valid");
+        let clock = Arc::new(ManualClock::default());
+        let directory = tempfile::tempdir().expect("temporary policy directory");
+        let gate = AuthorizationGate::open_durable_with_clock(
+            policy,
+            directory.path().join("authorization-policy.json"),
+            clock.clone(),
+        )
+        .expect("durable test gate");
+        (gate, clock, directory)
     }
 
     #[test]
@@ -876,6 +1623,719 @@ mod tests {
             AuthorizationPolicy::new([entry, entry]),
             Err(AuthorizationError::DuplicatePrincipal)
         ));
+    }
+
+    #[test]
+    fn policy_replacement_is_atomic_versioned_and_preserves_quota_state() {
+        let operator = principal(1);
+        let reader = principal(2);
+        let newcomer = principal(3);
+        let (gate, _, _directory) = durable_gate([
+            PolicyEntry::new(operator, Role::Operator, limits(2, 10)),
+            PolicyEntry::new(reader, Role::Reader, limits(1, 1)),
+        ]);
+        drop(
+            gate.admit(&reader, Operation::ReadQuery)
+                .expect("reader consumes its rate allowance"),
+        );
+        let replacement = AuthorizationPolicy::new([
+            PolicyEntry::new(operator, Role::Operator, limits(2, 10)),
+            PolicyEntry::new(reader, Role::Writer, limits(1, 1)),
+            PolicyEntry::new(newcomer, Role::Reader, limits(1, 1)),
+        ])
+        .expect("replacement policy");
+        let mutation = gate
+            .replace_policy(0, replacement)
+            .expect("matching generation replaces policy");
+        assert_eq!(mutation.generation(), 1);
+        assert_eq!(mutation.configured_principals(), 3);
+        assert_eq!(gate.generation(), Ok(1));
+        assert!(matches!(
+            gate.admit(&reader, Operation::WriteQuery),
+            Err(AuthorizationError::RequestRateLimitExceeded)
+        ));
+        assert!(gate.admit(&newcomer, Operation::ReadQuery).is_ok());
+
+        let stale = AuthorizationPolicy::new([
+            PolicyEntry::new(operator, Role::Operator, limits(2, 10)),
+            PolicyEntry::new(reader, Role::Reader, limits(1, 1)),
+        ])
+        .expect("stale replacement");
+        assert!(matches!(
+            gate.replace_policy(0, stale),
+            Err(AuthorizationError::PolicyGenerationMismatch)
+        ));
+        assert_eq!(gate.generation(), Ok(1));
+        assert!(gate.admit(&newcomer, Operation::Probe).is_ok());
+    }
+
+    #[test]
+    fn revocation_denies_later_admission_without_invalidating_existing_permit() {
+        let operator = principal(1);
+        let reader = principal(2);
+        let (gate, _, _directory) = durable_gate([
+            PolicyEntry::new(operator, Role::Operator, limits(2, 10)),
+            PolicyEntry::new(reader, Role::Reader, limits(1, 10)),
+        ]);
+        let admitted = gate
+            .admit(&reader, Operation::ReadQuery)
+            .expect("request admitted before revocation");
+        let mutation = gate.revoke_principal(0, &reader).expect("reader revoked");
+        assert_eq!(mutation.generation(), 1);
+        assert_eq!(mutation.configured_principals(), 1);
+        assert!(matches!(
+            gate.admit(&reader, Operation::Probe),
+            Err(AuthorizationError::UnknownPrincipal)
+        ));
+        assert_eq!(admitted.check_result_count(ResultCount::new(1)), Ok(()));
+        drop(admitted);
+        assert_eq!(gate.state_entries(), 1);
+    }
+
+    #[test]
+    fn self_revocation_succeeds_only_when_another_operator_remains() {
+        let first_operator = principal(1);
+        let second_operator = principal(2);
+        let (gate, _, _directory) = durable_gate([
+            PolicyEntry::new(first_operator, Role::Operator, limits(1, 10)),
+            PolicyEntry::new(second_operator, Role::Operator, limits(1, 10)),
+        ]);
+
+        let mutation = gate
+            .revoke_principal(0, &first_operator)
+            .expect("another operator keeps policy control available");
+        assert_eq!(mutation.generation(), 1);
+        assert!(matches!(
+            gate.admit(&first_operator, Operation::Admin),
+            Err(AuthorizationError::UnknownPrincipal)
+        ));
+        assert!(gate.admit(&second_operator, Operation::Admin).is_ok());
+        assert!(matches!(
+            gate.revoke_principal(1, &second_operator),
+            Err(AuthorizationError::PolicyRequiresOperator)
+        ));
+        assert_eq!(gate.generation(), Ok(1));
+    }
+
+    #[test]
+    fn durable_policy_replacement_and_revocation_survive_reconstruction() {
+        let directory = tempfile::tempdir().expect("temporary policy directory");
+        let path = directory.path().join("authorization-policy.json");
+        let operator = principal(1);
+        let reader = principal(2);
+        let writer = principal(3);
+        let configured_policy = AuthorizationPolicy::new([
+            PolicyEntry::new(operator, Role::Operator, limits(1, 10)),
+            PolicyEntry::new(reader, Role::Reader, limits(1, 10)),
+        ])
+        .expect("configured policy");
+        let gate = AuthorizationGate::open_durable(configured_policy.clone(), &path)
+            .expect("absent policy file selects configured policy");
+        let replacement = AuthorizationPolicy::new([
+            PolicyEntry::new(operator, Role::Operator, limits(1, 10)),
+            PolicyEntry::new(reader, Role::Reader, limits(1, 10)),
+            PolicyEntry::new(writer, Role::Writer, limits(2, 4)),
+        ])
+        .expect("replacement policy");
+        gate.replace_policy(0, replacement)
+            .expect("replacement is durably published");
+        drop(gate);
+
+        let reconstructed = AuthorizationGate::open_durable(configured_policy.clone(), &path)
+            .expect("published replacement loads");
+        assert_eq!(reconstructed.generation(), Ok(1));
+        assert!(reconstructed.admit(&writer, Operation::WriteQuery).is_ok());
+        reconstructed
+            .revoke_principal(1, &reader)
+            .expect("revocation is durably published");
+        drop(reconstructed);
+
+        let reconstructed = AuthorizationGate::open_durable(configured_policy, &path)
+            .expect("published revocation loads");
+        assert_eq!(reconstructed.generation(), Ok(2));
+        assert!(matches!(
+            reconstructed.admit(&reader, Operation::Probe),
+            Err(AuthorizationError::UnknownPrincipal)
+        ));
+        assert!(reconstructed.admit(&writer, Operation::WriteQuery).is_ok());
+    }
+
+    #[test]
+    fn initialized_policy_store_rejects_a_missing_policy() {
+        let directory = tempfile::tempdir().expect("temporary policy directory");
+        let path = directory.path().join("authorization-policy.json");
+        let operator = principal(1);
+        let reader = principal(2);
+        let configured = AuthorizationPolicy::new([
+            PolicyEntry::new(operator, Role::Operator, limits(1, 10)),
+            PolicyEntry::new(reader, Role::Reader, limits(1, 10)),
+        ])
+        .expect("configured policy");
+        let gate = AuthorizationGate::open_durable(configured.clone(), &path)
+            .expect("uninitialized store uses configured policy");
+        gate.revoke_principal(0, &reader)
+            .expect("revocation initializes durable policy state");
+        drop(gate);
+
+        let marker = policy_marker_path(&path).expect("marker path");
+        assert!(marker.is_file());
+        std::fs::remove_file(&path).expect("simulate policy loss");
+        assert!(matches!(
+            AuthorizationGate::open_durable(configured, &path),
+            Err(AuthorizationError::InvalidPersistedPolicy)
+        ));
+    }
+
+    #[test]
+    fn initialized_policy_store_rejects_missing_or_corrupt_marker() {
+        for corrupt in [false, true] {
+            let directory = tempfile::tempdir().expect("temporary policy directory");
+            let path = directory.path().join("authorization-policy.json");
+            let operator = principal(1);
+            let reader = principal(2);
+            let configured = AuthorizationPolicy::new([
+                PolicyEntry::new(operator, Role::Operator, limits(1, 10)),
+                PolicyEntry::new(reader, Role::Reader, limits(1, 10)),
+            ])
+            .expect("configured policy");
+            let gate = AuthorizationGate::open_durable(configured.clone(), &path)
+                .expect("uninitialized store uses configured policy");
+            gate.revoke_principal(0, &reader)
+                .expect("revocation initializes durable policy state");
+            drop(gate);
+
+            let marker = policy_marker_path(&path).expect("marker path");
+            if corrupt {
+                std::fs::write(&marker, b"invalid-marker").expect("corrupt marker");
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&marker, fs::Permissions::from_mode(0o600))
+                        .expect("restore private marker permissions");
+                }
+            } else {
+                std::fs::remove_file(&marker).expect("remove marker");
+            }
+            assert!(matches!(
+                AuthorizationGate::open_durable(configured, &path),
+                Err(AuthorizationError::InvalidPersistedPolicy)
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn durable_publication_sets_exact_permissions_under_restrictive_umask() {
+        const CHILD_DIRECTORY: &str = "MOIRAI_POLICY_UMASK_TEST_DIRECTORY";
+
+        let directory = tempfile::tempdir().expect("temporary policy directory");
+        let output = Command::new(std::env::current_exe().expect("current test executable"))
+            .arg("--exact")
+            .arg("security::tests::restrictive_umask_publication_child")
+            .arg("--nocapture")
+            .env(CHILD_DIRECTORY, directory.path())
+            .output()
+            .expect("run isolated umask test");
+        assert!(
+            output.status.success(),
+            "isolated umask test failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restrictive_umask_publication_child() {
+        use std::os::unix::fs::PermissionsExt;
+
+        const CHILD_DIRECTORY: &str = "MOIRAI_POLICY_UMASK_TEST_DIRECTORY";
+        let Some(directory) = std::env::var_os(CHILD_DIRECTORY) else {
+            return;
+        };
+        let _previous = rustix::process::umask(Mode::from_bits_retain(0o777));
+        let path = PathBuf::from(directory).join("authorization-policy.json");
+        let operator = principal(1);
+        let reader = principal(2);
+        let configured = AuthorizationPolicy::new([
+            PolicyEntry::new(operator, Role::Operator, limits(1, 10)),
+            PolicyEntry::new(reader, Role::Reader, limits(1, 10)),
+        ])
+        .expect("configured policy");
+        let gate =
+            AuthorizationGate::open_durable(configured.clone(), &path).expect("open policy store");
+        gate.revoke_principal(0, &reader)
+            .expect("publish under restrictive umask");
+        drop(gate);
+
+        let marker = policy_marker_path(&path).expect("marker path");
+        for published in [&marker, &path] {
+            let metadata = std::fs::metadata(published).expect("published metadata");
+            assert!(metadata.file_type().is_file());
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        }
+        let reopened =
+            AuthorizationGate::open_durable(configured, &path).expect("published policy reopens");
+        assert_eq!(reopened.generation(), Ok(1));
+        assert!(matches!(
+            reopened.admit(&reader, Operation::Probe),
+            Err(AuthorizationError::UnknownPrincipal)
+        ));
+    }
+
+    #[test]
+    fn durable_policy_startup_rejects_noncanonical_and_unsafe_files() {
+        let directory = tempfile::tempdir().expect("temporary policy directory");
+        let path = directory.path().join("authorization-policy.json");
+        let operator = principal(1);
+        let reader = principal(2);
+        let configured =
+            AuthorizationPolicy::new([PolicyEntry::new(operator, Role::Operator, limits(1, 10))])
+                .expect("configured policy");
+        let gate = AuthorizationGate::open_durable(
+            AuthorizationPolicy::new([
+                PolicyEntry::new(operator, Role::Operator, limits(1, 10)),
+                PolicyEntry::new(reader, Role::Reader, limits(1, 10)),
+            ])
+            .expect("seed policy"),
+            &path,
+        )
+        .expect("open policy store");
+        gate.revoke_principal(0, &reader)
+            .expect("publish canonical policy");
+        drop(gate);
+        let canonical = std::fs::read(&path).expect("read canonical policy");
+        let mut noncanonical = canonical.clone();
+        noncanonical.push(b'\n');
+        std::fs::write(&path, noncanonical).expect("write noncanonical policy");
+        assert!(matches!(
+            AuthorizationGate::open_durable(configured.clone(), &path),
+            Err(AuthorizationError::InvalidPersistedPolicy)
+        ));
+
+        std::fs::remove_file(&path).expect("remove invalid policy");
+        std::fs::write(&path, &canonical).expect("write policy with unsafe permissions");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+
+            let mut permissions = std::fs::metadata(&path)
+                .expect("policy metadata")
+                .permissions();
+            permissions.set_mode(0o644);
+            std::fs::set_permissions(&path, permissions).expect("set unsafe permissions");
+            assert!(matches!(
+                AuthorizationGate::open_durable(configured.clone(), &path),
+                Err(AuthorizationError::InvalidPersistedPolicy)
+            ));
+            std::fs::remove_file(&path).expect("remove unsafe policy");
+            let target = directory.path().join("policy-target.json");
+            std::fs::write(&target, &canonical).expect("write symlink target");
+            symlink(&target, &path).expect("create policy symlink");
+            assert!(matches!(
+                AuthorizationGate::open_durable(configured.clone(), &path),
+                Err(AuthorizationError::InvalidPersistedPolicy)
+            ));
+            std::fs::remove_file(&path).expect("remove policy symlink");
+        }
+        #[cfg(not(unix))]
+        std::fs::remove_file(&path).expect("remove policy fixture");
+        std::fs::create_dir(&path).expect("create unsafe policy path");
+        assert!(matches!(
+            AuthorizationGate::open_durable(configured, &path),
+            Err(AuthorizationError::InvalidPersistedPolicy)
+        ));
+    }
+
+    #[test]
+    fn safe_prepublication_failure_keeps_the_prior_policy_usable() {
+        let directory = tempfile::tempdir().expect("temporary policy directory");
+        let path = directory
+            .path()
+            .join("missing-parent")
+            .join("authorization-policy.json");
+        let operator = principal(1);
+        let reader = principal(2);
+        let configured = AuthorizationPolicy::new([
+            PolicyEntry::new(operator, Role::Operator, limits(1, 10)),
+            PolicyEntry::new(reader, Role::Reader, limits(1, 10)),
+        ])
+        .expect("configured policy");
+        let gate = AuthorizationGate::open_durable(configured, &path)
+            .expect("missing file selects configured policy");
+        assert!(matches!(
+            gate.revoke_principal(0, &reader),
+            Err(AuthorizationError::PolicyPersistenceUnavailable)
+        ));
+        assert_eq!(gate.generation(), Ok(0));
+        assert!(gate.admit(&operator, Operation::Admin).is_ok());
+        assert!(gate.admit(&reader, Operation::Probe).is_ok());
+
+        std::fs::create_dir(path.parent().expect("policy parent"))
+            .expect("make publication destination available");
+        let configured = AuthorizationPolicy::new([
+            PolicyEntry::new(operator, Role::Operator, limits(1, 10)),
+            PolicyEntry::new(reader, Role::Reader, limits(1, 10)),
+        ])
+        .expect("configured policy");
+        let restarted = AuthorizationGate::open_durable(configured, &path)
+            .expect("restart recovers the last certain policy");
+        assert_eq!(restarted.generation(), Ok(0));
+        assert!(restarted.admit(&reader, Operation::Probe).is_ok());
+    }
+
+    #[test]
+    fn established_policy_prepublication_faults_preserve_the_prior_generation() {
+        let safe_points = [
+            PolicyFaultPoint::Permission,
+            PolicyFaultPoint::Write,
+            PolicyFaultPoint::Flush,
+            PolicyFaultPoint::FileSync,
+            PolicyFaultPoint::Rename,
+        ];
+        for point in safe_points {
+            let directory = tempfile::tempdir().expect("temporary policy directory");
+            let path = directory.path().join("authorization-policy.json");
+            let operator = principal(1);
+            let reader = principal(2);
+            let configured = AuthorizationPolicy::new([
+                PolicyEntry::new(operator, Role::Operator, limits(1, 10)),
+                PolicyEntry::new(reader, Role::Reader, limits(1, 10)),
+            ])
+            .expect("configured policy");
+            let gate = AuthorizationGate::open_durable(configured.clone(), &path)
+                .expect("open policy store");
+            gate.replace_policy(0, configured.clone())
+                .expect("establish generation one");
+            drop(gate);
+
+            let gate = AuthorizationGate::open_durable_with_fault_plan(
+                configured.clone(),
+                path.clone(),
+                PolicyFaultPlan::once(PolicyArtifact::Policy, point),
+            )
+            .expect("open faulted policy store");
+            let error = gate
+                .revoke_principal(1, &reader)
+                .expect_err("prepublication fault rejects mutation");
+            assert_eq!(
+                error.to_string(),
+                "authorization policy persistence is unavailable"
+            );
+            assert_eq!(gate.generation(), Ok(1), "fault point {point:?}");
+            assert!(gate.admit(&reader, Operation::Probe).is_ok());
+            drop(gate);
+
+            let restarted = AuthorizationGate::open_durable(configured.clone(), &path)
+                .expect("prior generation reopens");
+            assert_eq!(restarted.generation(), Ok(1), "fault point {point:?}");
+            assert!(restarted.admit(&reader, Operation::Probe).is_ok());
+        }
+    }
+
+    #[test]
+    fn policy_directory_sync_fault_poisoning_recovers_the_published_generation() {
+        let directory = tempfile::tempdir().expect("temporary policy directory");
+        let path = directory.path().join("authorization-policy.json");
+        let operator = principal(1);
+        let reader = principal(2);
+        let configured = AuthorizationPolicy::new([
+            PolicyEntry::new(operator, Role::Operator, limits(1, 10)),
+            PolicyEntry::new(reader, Role::Reader, limits(1, 10)),
+        ])
+        .expect("configured policy");
+        let gate =
+            AuthorizationGate::open_durable(configured.clone(), &path).expect("open policy store");
+        gate.replace_policy(0, configured.clone())
+            .expect("establish generation one");
+        drop(gate);
+
+        let gate = AuthorizationGate::open_durable_with_fault_plan(
+            configured.clone(),
+            path.clone(),
+            PolicyFaultPlan::once(PolicyArtifact::Policy, PolicyFaultPoint::DirectorySync),
+        )
+        .expect("open faulted policy store");
+        assert!(matches!(
+            gate.revoke_principal(1, &reader),
+            Err(AuthorizationError::PolicyPersistenceUnavailable)
+        ));
+        assert!(matches!(
+            gate.generation(),
+            Err(AuthorizationError::PolicyPersistenceUnavailable)
+        ));
+        assert!(matches!(
+            gate.admit(&operator, Operation::Admin),
+            Err(AuthorizationError::PolicyPersistenceUnavailable)
+        ));
+        drop(gate);
+
+        let restarted = AuthorizationGate::open_durable(configured, &path)
+            .expect("complete renamed policy reopens");
+        assert_eq!(restarted.generation(), Ok(2));
+        assert!(matches!(
+            restarted.admit(&reader, Operation::Probe),
+            Err(AuthorizationError::UnknownPrincipal)
+        ));
+    }
+
+    #[test]
+    fn replacement_faults_preserve_or_publish_one_complete_generation() {
+        for (point, expected_generation) in [
+            (PolicyFaultPoint::Write, 1),
+            (PolicyFaultPoint::DirectorySync, 2),
+        ] {
+            let directory = tempfile::tempdir().expect("temporary policy directory");
+            let path = directory.path().join("authorization-policy.json");
+            let operator = principal(1);
+            let reader = principal(2);
+            let writer = principal(3);
+            let configured = AuthorizationPolicy::new([
+                PolicyEntry::new(operator, Role::Operator, limits(1, 10)),
+                PolicyEntry::new(reader, Role::Reader, limits(1, 10)),
+            ])
+            .expect("configured policy");
+            let gate = AuthorizationGate::open_durable(configured.clone(), &path)
+                .expect("open policy store");
+            gate.replace_policy(0, configured.clone())
+                .expect("establish generation one");
+            drop(gate);
+
+            let replacement = AuthorizationPolicy::new([
+                PolicyEntry::new(operator, Role::Operator, limits(1, 10)),
+                PolicyEntry::new(writer, Role::Writer, limits(1, 10)),
+            ])
+            .expect("replacement policy");
+            let gate = AuthorizationGate::open_durable_with_fault_plan(
+                configured.clone(),
+                path.clone(),
+                PolicyFaultPlan::once(PolicyArtifact::Policy, point),
+            )
+            .expect("open faulted policy store");
+            assert!(matches!(
+                gate.replace_policy(1, replacement),
+                Err(AuthorizationError::PolicyPersistenceUnavailable)
+            ));
+            if point == PolicyFaultPoint::Write {
+                assert_eq!(gate.generation(), Ok(1));
+                assert!(gate.admit(&reader, Operation::Probe).is_ok());
+            } else {
+                assert!(matches!(
+                    gate.generation(),
+                    Err(AuthorizationError::PolicyPersistenceUnavailable)
+                ));
+            }
+            drop(gate);
+
+            let restarted = AuthorizationGate::open_durable(configured.clone(), &path)
+                .expect("one complete generation reopens");
+            assert_eq!(restarted.generation(), Ok(expected_generation));
+            if expected_generation == 1 {
+                assert!(restarted.admit(&reader, Operation::Probe).is_ok());
+                assert!(matches!(
+                    restarted.admit(&writer, Operation::WriteQuery),
+                    Err(AuthorizationError::UnknownPrincipal)
+                ));
+            } else {
+                assert!(matches!(
+                    restarted.admit(&reader, Operation::Probe),
+                    Err(AuthorizationError::UnknownPrincipal)
+                ));
+                assert!(restarted.admit(&writer, Operation::WriteQuery).is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn initialization_faults_never_partially_activate_a_policy() {
+        let safe_points = [
+            PolicyFaultPoint::Permission,
+            PolicyFaultPoint::Write,
+            PolicyFaultPoint::Flush,
+            PolicyFaultPoint::FileSync,
+            PolicyFaultPoint::Rename,
+        ];
+        for point in safe_points {
+            let directory = tempfile::tempdir().expect("temporary policy directory");
+            let path = directory.path().join("authorization-policy.json");
+            let operator = principal(1);
+            let reader = principal(2);
+            let configured = AuthorizationPolicy::new([
+                PolicyEntry::new(operator, Role::Operator, limits(1, 10)),
+                PolicyEntry::new(reader, Role::Reader, limits(1, 10)),
+            ])
+            .expect("configured policy");
+            let gate = AuthorizationGate::open_durable_with_fault_plan(
+                configured.clone(),
+                path.clone(),
+                PolicyFaultPlan::once(PolicyArtifact::Marker, point),
+            )
+            .expect("open uninitialized policy store");
+            assert!(matches!(
+                gate.revoke_principal(0, &reader),
+                Err(AuthorizationError::PolicyPersistenceUnavailable)
+            ));
+            assert_eq!(gate.generation(), Ok(0), "fault point {point:?}");
+            assert!(gate.admit(&reader, Operation::Probe).is_ok());
+            drop(gate);
+
+            let restarted = AuthorizationGate::open_durable(configured.clone(), &path)
+                .expect("configured generation remains authoritative");
+            assert_eq!(restarted.generation(), Ok(0), "fault point {point:?}");
+            assert!(restarted.admit(&reader, Operation::Probe).is_ok());
+        }
+    }
+
+    #[test]
+    fn initialization_uncertainty_fails_closed_until_restart_resolution() {
+        for (artifact, point, restart_generation) in [
+            (
+                PolicyArtifact::Marker,
+                PolicyFaultPoint::DirectorySync,
+                None,
+            ),
+            (PolicyArtifact::Policy, PolicyFaultPoint::Write, None),
+            (
+                PolicyArtifact::Policy,
+                PolicyFaultPoint::DirectorySync,
+                Some(1),
+            ),
+        ] {
+            let directory = tempfile::tempdir().expect("temporary policy directory");
+            let path = directory.path().join("authorization-policy.json");
+            let operator = principal(1);
+            let reader = principal(2);
+            let configured = AuthorizationPolicy::new([
+                PolicyEntry::new(operator, Role::Operator, limits(1, 10)),
+                PolicyEntry::new(reader, Role::Reader, limits(1, 10)),
+            ])
+            .expect("configured policy");
+            let gate = AuthorizationGate::open_durable_with_fault_plan(
+                configured.clone(),
+                path.clone(),
+                PolicyFaultPlan::once(artifact, point),
+            )
+            .expect("open faulted policy store");
+            assert!(matches!(
+                gate.revoke_principal(0, &reader),
+                Err(AuthorizationError::PolicyPersistenceUnavailable)
+            ));
+            assert!(matches!(
+                gate.admit(&operator, Operation::Admin),
+                Err(AuthorizationError::PolicyPersistenceUnavailable)
+            ));
+            drop(gate);
+
+            match restart_generation {
+                Some(generation) => {
+                    let restarted = AuthorizationGate::open_durable(configured, &path)
+                        .expect("complete published policy reopens");
+                    assert_eq!(restarted.generation(), Ok(generation));
+                    assert!(matches!(
+                        restarted.admit(&reader, Operation::Probe),
+                        Err(AuthorizationError::UnknownPrincipal)
+                    ));
+                }
+                None => assert!(matches!(
+                    AuthorizationGate::open_durable(configured, &path),
+                    Err(AuthorizationError::InvalidPersistedPolicy)
+                )),
+            }
+        }
+    }
+
+    #[test]
+    fn policy_mutations_reject_lockout_and_invalid_targets_without_change() {
+        let operator = principal(1);
+        let reader = principal(2);
+        let (gate, _) = gate([
+            PolicyEntry::new(operator, Role::Operator, limits(1, 10)),
+            PolicyEntry::new(reader, Role::Reader, limits(1, 10)),
+        ]);
+        let without_operator =
+            AuthorizationPolicy::new([PolicyEntry::new(reader, Role::Writer, limits(1, 10))])
+                .expect("structurally valid replacement");
+        assert!(matches!(
+            gate.replace_policy(0, without_operator),
+            Err(AuthorizationError::PolicyRequiresOperator)
+        ));
+        assert!(matches!(
+            gate.revoke_principal(0, &operator),
+            Err(AuthorizationError::PolicyRequiresOperator)
+        ));
+        assert!(matches!(
+            gate.revoke_principal(0, &principal(9)),
+            Err(AuthorizationError::UnknownPrincipal)
+        ));
+        assert_eq!(gate.generation(), Ok(0));
+        assert!(gate.admit(&operator, Operation::Admin).is_ok());
+        assert!(gate.admit(&reader, Operation::ReadQuery).is_ok());
+    }
+
+    #[test]
+    fn policy_mutation_requires_a_durable_publication_target() {
+        let operator = principal(1);
+        let reader = principal(2);
+        let gate = AuthorizationGate::new(
+            AuthorizationPolicy::new([
+                PolicyEntry::new(operator, Role::Operator, limits(1, 10)),
+                PolicyEntry::new(reader, Role::Reader, limits(1, 10)),
+            ])
+            .expect("configured policy"),
+        );
+        assert!(matches!(
+            gate.revoke_principal(0, &reader),
+            Err(AuthorizationError::PolicyPersistenceUnavailable)
+        ));
+        assert_eq!(gate.generation(), Ok(0));
+        assert!(gate.admit(&reader, Operation::Probe).is_ok());
+    }
+
+    #[test]
+    fn durable_seed_without_operator_remains_compatible_but_cannot_be_persisted() {
+        let directory = tempfile::tempdir().expect("temporary policy directory");
+        let path = directory.path().join("authorization-policy.json");
+        let reader = principal(2);
+        let configured =
+            AuthorizationPolicy::new([PolicyEntry::new(reader, Role::Reader, limits(1, 10))])
+                .expect("configured seed policy");
+        let gate = AuthorizationGate::open_durable(configured.clone(), &path)
+            .expect("operator-free configured seed remains supported");
+        assert!(gate.admit(&reader, Operation::Probe).is_ok());
+        assert!(matches!(
+            gate.replace_policy(0, configured),
+            Err(AuthorizationError::PolicyRequiresOperator)
+        ));
+        assert!(!path.exists());
+        assert!(!policy_marker_path(&path).expect("marker path").exists());
+    }
+
+    #[test]
+    fn runtime_policy_size_and_empty_bounds_are_enforced_before_mutation() {
+        let operator = principal(1);
+        let (gate, _) = gate([PolicyEntry::new(operator, Role::Operator, limits(1, 10))]);
+        let empty = AuthorizationPolicy::new([]).expect("empty structural policy");
+        assert!(matches!(
+            gate.replace_policy(0, empty),
+            Err(AuthorizationError::EmptyPolicy)
+        ));
+
+        let entries = (0..=MAX_POLICY_PRINCIPALS).map(|value| {
+            let mut digest = [0_u8; 32];
+            digest[..8].copy_from_slice(
+                &u64::try_from(value)
+                    .expect("test index fits u64")
+                    .to_be_bytes(),
+            );
+            PolicyEntry::new(CertificatePrincipal(digest), Role::Operator, limits(1, 10))
+        });
+        let oversized = AuthorizationPolicy::new(entries).expect("unique oversized policy");
+        assert!(matches!(
+            gate.replace_policy(0, oversized),
+            Err(AuthorizationError::TooManyPrincipals)
+        ));
+        assert_eq!(gate.generation(), Ok(0));
+        assert_eq!(gate.state_entries(), 1);
     }
 
     #[test]

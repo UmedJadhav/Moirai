@@ -5,11 +5,24 @@
 
 pub mod security;
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Maximum encoded bytes in a complete query response, including frame headers.
 pub const MAX_RESPONSE_STREAM_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum number of entries accepted in one runtime policy replacement.
+pub const MAX_POLICY_UPDATE_PRINCIPALS: usize = security::MAX_POLICY_PRINCIPALS;
+/// Maximum concurrent-query allowance accepted in a runtime policy entry.
+pub const MAX_POLICY_CONCURRENT_REQUESTS: usize = 64;
+/// Maximum query-rate allowance accepted in a runtime policy entry.
+pub const MAX_POLICY_REQUESTS_PER_WINDOW: usize = 1_000_000;
+/// Maximum query-rate window accepted in a runtime policy entry.
+pub const MAX_POLICY_REQUEST_WINDOW: Duration = Duration::from_secs(60 * 60);
+/// Maximum result allowance accepted in a runtime policy entry.
+pub const MAX_POLICY_RESULTS_PER_REQUEST: usize = 1_000;
 
 /// Stable identity derived from a validated client certificate.
 ///

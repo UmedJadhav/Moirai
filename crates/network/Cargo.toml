@@ -9,10 +9,12 @@ description = "Bounded authenticated request and streaming protocol for Moirai"
 
 [dependencies]
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
+rustix = { workspace = true, features = ["fs", "process"] }
 
 [dev-dependencies]
-serde_json.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true
