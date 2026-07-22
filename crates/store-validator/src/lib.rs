@@ -4,6 +4,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     num::NonZeroUsize,
     path::Path,
+    time::Instant,
 };
 
 use moirai_core_types::TensorData;
@@ -12,6 +13,10 @@ use moirai_durable_store::{
 };
 use moirai_graph_engine::{
     GraphEngine, GraphError, GraphInvariantCode, InvariantReport as GraphInvariantReport,
+};
+use moirai_observability::{
+    EventName, Labels, Layer, Measurement, MetricName, Observation, Observer, Operation, Outcome,
+    SpanName, SpanOutcome, SpanSpec, Subject, current_correlation, duration_micros,
 };
 use moirai_performance_index::{
     ColumnarSnapshot, CsrGraph, DerivedIndexInvariantCode, DerivedIndexInvariantReport, HnswIndex,
@@ -619,7 +624,38 @@ pub fn validate_store<S: KeyValueStore>(
     store: &S,
     policy: &ValidationPolicy,
 ) -> Result<ValidationReport, ValidationError> {
-    finish_report(validate_authoritative_store(store, policy))
+    finish_report(validate_authoritative_store(store, policy, None))
+}
+
+/// Validates every selected engine and emits bounded terminal observations.
+///
+/// Observation delivery is best effort and never changes the validation
+/// result. One engine observation is emitted for every selected authoritative
+/// namespace, followed by one whole-store observation.
+///
+/// # Errors
+///
+/// Returns [`ValidationError`] under the same conditions as [`validate_store`].
+pub fn validate_store_with_observer<S: KeyValueStore>(
+    store: &S,
+    policy: &ValidationPolicy,
+    observer: &Observer,
+) -> Result<ValidationReport, ValidationError> {
+    let mut span = observer.start_span(
+        SpanSpec::new(
+            SpanName::StoreValidation,
+            Layer::Validator,
+            Operation::Validate,
+        ),
+        current_correlation(),
+    );
+    let started = Instant::now();
+    let result = finish_report(validate_authoritative_store(store, policy, Some(observer)));
+    record_store_validation(observer, policy, 0, started, &result);
+    if result.is_ok() {
+        span.finish(SpanOutcome::Success);
+    }
+    result
 }
 
 /// Validates authoritative engine state and each supplied live derived index
@@ -638,28 +674,65 @@ pub fn validate_store_with_indexes<S: KeyValueStore>(
     policy: &ValidationPolicy,
     indexes: &[LiveIndexAudit<'_>],
 ) -> Result<ValidationReport, ValidationError> {
-    let mut report = validate_authoritative_store(store, policy);
+    let mut report = validate_authoritative_store(store, policy, None);
     validate_live_indexes(store, policy, indexes, &mut report);
     finish_report(report)
+}
+
+/// Validates authoritative state and live indexes with bounded observations.
+///
+/// Observation delivery is best effort and never changes the validation
+/// result. Identifiers and record contents are not included in observations.
+///
+/// # Errors
+///
+/// Returns [`ValidationError`] under the same conditions as
+/// [`validate_store_with_indexes`].
+pub fn validate_store_with_indexes_and_observer<S: KeyValueStore>(
+    store: &S,
+    policy: &ValidationPolicy,
+    indexes: &[LiveIndexAudit<'_>],
+    observer: &Observer,
+) -> Result<ValidationReport, ValidationError> {
+    let mut span = observer.start_span(
+        SpanSpec::new(
+            SpanName::StoreValidation,
+            Layer::Validator,
+            Operation::Validate,
+        ),
+        current_correlation(),
+    );
+    let started = Instant::now();
+    let mut report = validate_authoritative_store(store, policy, Some(observer));
+    validate_live_indexes(store, policy, indexes, &mut report);
+    let result = finish_report(report);
+    record_store_validation(observer, policy, indexes.len(), started, &result);
+    if result.is_ok() {
+        span.finish(SpanOutcome::Success);
+    }
+    result
 }
 
 #[allow(clippy::too_many_lines)]
 fn validate_authoritative_store<S: KeyValueStore>(
     store: &S,
     policy: &ValidationPolicy,
+    observer: Option<&Observer>,
 ) -> ValidationReport {
     let mut report = ValidationReport::default();
 
     if policy.includes(ValidationEngine::Storage) {
-        validate_reserved_namespaces(store, &mut report, policy.issue_limit);
+        let started = Instant::now();
+        let issues = validate_reserved_namespaces(store, &mut report, policy.issue_limit);
+        record_engine_validation(observer, Subject::Storage, started, issues);
     }
     for namespace in AuthoritativeNamespace::ALL {
         let engine = namespace.validation_engine();
         if !policy.includes(engine) {
             continue;
         }
-        // Lesson 1 discards the per-engine issue count; observability uses it.
-        let _issues = match namespace {
+        let started = Instant::now();
+        let issues = match namespace {
             AuthoritativeNamespace::Relational => {
                 match RelationalEngine::new(store.clone()).audit_invariants() {
                     Ok(engine_report) => {
@@ -757,9 +830,106 @@ fn validate_authoritative_store<S: KeyValueStore>(
                 }
             }
         };
+        record_engine_validation(observer, authoritative_subject(namespace), started, issues);
     }
 
     report
+}
+
+const fn authoritative_subject(namespace: AuthoritativeNamespace) -> Subject {
+    match namespace {
+        AuthoritativeNamespace::Relational => Subject::Relational,
+        AuthoritativeNamespace::Graph => Subject::Graph,
+        AuthoritativeNamespace::Vector => Subject::Vector,
+        AuthoritativeNamespace::Unified => Subject::Unified,
+    }
+}
+
+fn record_engine_validation(
+    observer: Option<&Observer>,
+    subject: Subject,
+    started: Instant,
+    issues: usize,
+) {
+    let Some(observer) = observer else {
+        return;
+    };
+    let outcome = if issues == 0 {
+        Outcome::Success
+    } else {
+        Outcome::Error
+    };
+    record_validation_observation(
+        observer,
+        EventName::EngineValidation,
+        Labels::new(Layer::Engine, Operation::Validate, outcome).with_subject(subject),
+        [
+            Measurement::new(MetricName::EngineValidations, 1),
+            Measurement::new(
+                MetricName::EngineValidationDuration,
+                duration_micros(started.elapsed()),
+            ),
+            Measurement::new(
+                MetricName::ValidationIssues,
+                u64::try_from(issues).unwrap_or(u64::MAX),
+            ),
+        ],
+    );
+}
+
+fn record_store_validation(
+    observer: &Observer,
+    policy: &ValidationPolicy,
+    live_indexes: usize,
+    started: Instant,
+    result: &Result<ValidationReport, ValidationError>,
+) {
+    let report = match result {
+        Ok(report) => report,
+        Err(error) => error.report(),
+    };
+    let outcome = if result.is_ok() {
+        Outcome::Success
+    } else {
+        Outcome::Error
+    };
+    record_validation_observation(
+        observer,
+        EventName::StoreValidation,
+        Labels::new(Layer::Validator, Operation::Validate, outcome),
+        [
+            Measurement::new(MetricName::StoreValidations, 1),
+            Measurement::new(
+                MetricName::StoreValidationDuration,
+                duration_micros(started.elapsed()),
+            ),
+            Measurement::new(
+                MetricName::ValidationIssues,
+                u64::try_from(report.issues.len()).unwrap_or(u64::MAX),
+            ),
+            Measurement::new(
+                MetricName::ValidationEngines,
+                u64::try_from(policy.engines.len()).unwrap_or(u64::MAX),
+            ),
+            Measurement::new(
+                MetricName::ValidationLiveIndexes,
+                u64::try_from(live_indexes).unwrap_or(u64::MAX),
+            ),
+        ],
+    );
+}
+
+fn record_validation_observation<const N: usize>(
+    observer: &Observer,
+    event: EventName,
+    labels: Labels,
+    measurements: [Measurement; N],
+) {
+    if let Ok(observation) =
+        Observation::with_measurements(event, labels, current_correlation(), measurements)
+    {
+        let _delivery = observer.record(observation);
+    }
 }
 
 fn finish_report(report: ValidationReport) -> Result<ValidationReport, ValidationError> {

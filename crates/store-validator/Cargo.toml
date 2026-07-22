@@ -11,6 +11,7 @@ description = "Whole-store invariant validation across Moirai engines"
 moirai-core-types.workspace = true
 moirai-durable-store.workspace = true
 moirai-graph-engine.workspace = true
+moirai-observability.workspace = true
 moirai-performance-index.workspace = true
 moirai-relational-engine.workspace = true
 moirai-spatial-index.workspace = true
