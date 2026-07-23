@@ -14,7 +14,7 @@ use std::{
     net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
     num::NonZeroUsize,
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, RwLock,
         atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
@@ -31,6 +31,7 @@ use moirai_query_router::{QueryResult, QueryRouter, RouterError};
 use moirai_security_audit::{ArtifactId, OperationId};
 use moirai_tensor_store::KeyValueStore;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 const FRAME_HEADER_BYTES: usize = 4;
@@ -507,6 +508,232 @@ impl std::fmt::Display for CertificatePrincipal {
         }
         Ok(())
     }
+}
+
+/// Derives an application principal from an already validated peer certificate.
+///
+/// Implementations may apply additional authorization policy. Rustls validates
+/// the certificate chain and validity period before this method is called.
+pub trait PeerAuthenticator: Send + Sync + 'static {
+    /// Authenticates one DER-encoded leaf certificate.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the certificate does not map to an allowed
+    /// principal.
+    fn authenticate(
+        &self,
+        leaf_certificate_der: &[u8],
+    ) -> Result<CertificatePrincipal, NetworkError>;
+}
+
+/// Derives principals from SHA-256 leaf-certificate fingerprints.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CertificateFingerprintAuthenticator;
+
+impl PeerAuthenticator for CertificateFingerprintAuthenticator {
+    fn authenticate(
+        &self,
+        leaf_certificate_der: &[u8],
+    ) -> Result<CertificatePrincipal, NetworkError> {
+        if leaf_certificate_der.is_empty() {
+            return Err(NetworkError::PeerAuthenticationFailed);
+        }
+        Ok(CertificatePrincipal(
+            Sha256::digest(leaf_certificate_der).into(),
+        ))
+    }
+}
+
+/// Validated TLS 1.3 server configuration requiring client certificates.
+#[derive(Clone)]
+pub struct ServerTlsConfig {
+    config: Arc<rustls::ServerConfig>,
+    authenticator: Arc<dyn PeerAuthenticator>,
+}
+
+impl std::fmt::Debug for ServerTlsConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ServerTlsConfig")
+            .field("credentials", &"[redacted]")
+            .finish_non_exhaustive()
+    }
+}
+
+impl ServerTlsConfig {
+    /// Builds a TLS 1.3 server configuration from DER credentials.
+    ///
+    /// Every client must present a currently valid certificate chaining to one
+    /// of `trusted_client_roots`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when any credential is absent, malformed, incompatible,
+    /// or cannot be used for TLS 1.3.
+    pub fn new(
+        trusted_client_roots: Vec<Vec<u8>>,
+        certificate_chain: Vec<Vec<u8>>,
+        private_key_der: Vec<u8>,
+    ) -> Result<Self, NetworkError> {
+        if trusted_client_roots.is_empty() || certificate_chain.is_empty() {
+            return Err(NetworkError::InvalidTlsConfiguration);
+        }
+        let roots = root_store(trusted_client_roots)?;
+        let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+            .build()
+            .map_err(|_| NetworkError::InvalidTlsConfiguration)?;
+        let key = rustls::pki_types::PrivateKeyDer::try_from(private_key_der)
+            .map_err(|_| NetworkError::InvalidTlsConfiguration)?;
+        let chain = certificate_chain
+            .into_iter()
+            .map(rustls::pki_types::CertificateDer::from)
+            .collect();
+        let config =
+            rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+                .with_client_cert_verifier(verifier)
+                .with_single_cert(chain, key)
+                .map_err(|_| NetworkError::InvalidTlsConfiguration)?;
+        Ok(Self {
+            config: Arc::new(config),
+            authenticator: Arc::new(CertificateFingerprintAuthenticator),
+        })
+    }
+
+    /// Replaces principal derivation and authorization policy.
+    #[must_use]
+    pub fn with_authenticator(mut self, authenticator: Arc<dyn PeerAuthenticator>) -> Self {
+        self.authenticator = authenticator;
+        self
+    }
+}
+
+/// Linearizable TLS configuration used by the listener for new handshakes.
+///
+/// Each accepted connection retains the configuration snapshot acquired before
+/// its handshake. Reloading therefore does not interrupt established requests.
+#[derive(Clone)]
+pub struct ReloadableServerTlsConfig {
+    current: Arc<RwLock<ServerTlsConfig>>,
+    generation: Arc<AtomicU64>,
+}
+
+impl std::fmt::Debug for ReloadableServerTlsConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ReloadableServerTlsConfig")
+            .field("generation", &self.generation())
+            .field("credentials", &"[redacted]")
+            .finish()
+    }
+}
+
+impl ReloadableServerTlsConfig {
+    /// Creates a reloadable holder at generation zero.
+    #[must_use]
+    pub fn new(config: ServerTlsConfig) -> Self {
+        Self {
+            current: Arc::new(RwLock::new(config)),
+            generation: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Atomically replaces the configuration used by future accepted
+    /// connections and returns its generation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the configuration lock was poisoned.
+    pub fn reload(&self, config: ServerTlsConfig) -> Result<u64, NetworkError> {
+        *self
+            .current
+            .write()
+            .map_err(|_| NetworkError::LockPoisoned)? = config;
+        let previous = self
+            .generation
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |generation| {
+                Some(generation.saturating_add(1))
+            })
+            .map_err(|_| NetworkError::LockPoisoned)?;
+        Ok(previous.saturating_add(1))
+    }
+
+    /// Returns the most recently published generation.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    fn snapshot(&self) -> Result<ServerTlsConfig, NetworkError> {
+        self.current
+            .read()
+            .map(|config| config.clone())
+            .map_err(|_| NetworkError::LockPoisoned)
+    }
+}
+
+/// Validated TLS 1.3 client configuration with a client certificate.
+#[derive(Clone)]
+pub struct ClientTlsConfig {
+    config: Arc<rustls::ClientConfig>,
+    server_name: rustls::pki_types::ServerName<'static>,
+}
+
+impl std::fmt::Debug for ClientTlsConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ClientTlsConfig")
+            .field("config", &"[redacted]")
+            .field("server_name", &self.server_name)
+            .finish()
+    }
+}
+
+impl ClientTlsConfig {
+    /// Builds a TLS 1.3 client configuration from DER credentials.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a credential or DNS server name is absent,
+    /// malformed, incompatible, or cannot be used for TLS 1.3.
+    pub fn new(
+        trusted_server_roots: Vec<Vec<u8>>,
+        certificate_chain: Vec<Vec<u8>>,
+        private_key_der: Vec<u8>,
+        server_name: impl Into<String>,
+    ) -> Result<Self, NetworkError> {
+        if trusted_server_roots.is_empty() || certificate_chain.is_empty() {
+            return Err(NetworkError::InvalidTlsConfiguration);
+        }
+        let roots = root_store(trusted_server_roots)?;
+        let key = rustls::pki_types::PrivateKeyDer::try_from(private_key_der)
+            .map_err(|_| NetworkError::InvalidTlsConfiguration)?;
+        let chain = certificate_chain
+            .into_iter()
+            .map(rustls::pki_types::CertificateDer::from)
+            .collect();
+        let config =
+            rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+                .with_root_certificates(roots)
+                .with_client_auth_cert(chain, key)
+                .map_err(|_| NetworkError::InvalidTlsConfiguration)?;
+        let server_name = rustls::pki_types::ServerName::try_from(server_name.into())
+            .map_err(|_| NetworkError::InvalidTlsConfiguration)?;
+        Ok(Self {
+            config: Arc::new(config),
+            server_name,
+        })
+    }
+}
+
+fn root_store(certificates: Vec<Vec<u8>>) -> Result<rustls::RootCertStore, NetworkError> {
+    let mut roots = rustls::RootCertStore::empty();
+    for certificate in certificates {
+        roots
+            .add(rustls::pki_types::CertificateDer::from(certificate))
+            .map_err(|_| NetworkError::InvalidTlsConfiguration)?;
+    }
+    Ok(roots)
 }
 
 /// One authenticated, versioned protocol request.
@@ -1317,27 +1544,96 @@ pub fn start_server_with_state_and_observer<S: KeyValueStore>(
     )
 }
 
+/// Starts a TLS 1.3 service requiring a trusted client certificate.
+///
+/// The legacy token field remains present in the frozen request envelope but
+/// must be empty. Identity is derived exclusively from the validated client
+/// certificate.
+///
+/// # Errors
+///
+/// Returns an error for invalid limits, address resolution, or listener setup.
+pub fn start_tls_server<S: KeyValueStore>(
+    router: QueryRouter<S>,
+    address: impl ToSocketAddrs,
+    config: ServerConfig,
+    tls: ReloadableServerTlsConfig,
+) -> Result<ServerHandle, NetworkError> {
+    start_tls_server_with_state(
+        router,
+        address,
+        config,
+        ServiceState::new(ServiceLifecycle::Ready),
+        tls,
+    )
+}
+
+/// Starts a TLS 1.3 service with injected lifecycle state.
+///
+/// # Errors
+///
+/// Returns an error for invalid limits, address resolution, or listener setup.
+pub fn start_tls_server_with_state<S: KeyValueStore>(
+    router: QueryRouter<S>,
+    address: impl ToSocketAddrs,
+    config: ServerConfig,
+    state: ServiceState,
+    tls: ReloadableServerTlsConfig,
+) -> Result<ServerHandle, NetworkError> {
+    start_tls_server_with_state_and_observer(
+        router,
+        address,
+        config,
+        state,
+        tls,
+        Observer::default(),
+    )
+}
+
+/// Starts a TLS service with injected lifecycle state and observer.
+///
+/// # Errors
+///
+/// Returns an error for invalid limits, address resolution, or listener setup.
+pub fn start_tls_server_with_state_and_observer<S: KeyValueStore>(
+    router: QueryRouter<S>,
+    address: impl ToSocketAddrs,
+    config: ServerConfig,
+    state: ServiceState,
+    tls: ReloadableServerTlsConfig,
+    observer: Observer,
+) -> Result<ServerHandle, NetworkError> {
+    start_listener(
+        router,
+        address,
+        config,
+        state,
+        ListenerTransport::Tls(tls),
+        observer,
+    )
+}
+
 #[derive(Clone)]
 enum ListenerTransport {
     Plaintext,
+    Tls(ReloadableServerTlsConfig),
 }
 
 enum ConnectionTransport {
     Plaintext,
+    Tls(ReloadableServerTlsConfig),
 }
 
 impl ListenerTransport {
-    const fn connection_transport(&self) -> ConnectionTransport {
+    fn connection_transport(&self) -> ConnectionTransport {
         match self {
             Self::Plaintext => ConnectionTransport::Plaintext,
+            Self::Tls(config) => ConnectionTransport::Tls(config.clone()),
         }
     }
 
-    // Course: every listener is plaintext until the mutual TLS lesson.
     const fn is_tls(&self) -> bool {
-        match self {
-            Self::Plaintext => false,
-        }
+        matches!(self, Self::Tls(_))
     }
 }
 
@@ -1710,10 +2006,6 @@ impl Write for DeadlineIo<'_> {
     }
 }
 
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "course: the mutual TLS lesson consumes the transport's owned configuration"
-)]
 fn handle_connection<S: KeyValueStore>(
     mut stream: TcpStream,
     router: &QueryRouter<S>,
@@ -1727,8 +2019,56 @@ fn handle_connection<S: KeyValueStore>(
     stream.set_read_timeout(Some(config.read_timeout))?;
     stream.set_write_timeout(Some(config.write_timeout))?;
     match transport {
-        ConnectionTransport::Plaintext => {
-            handle_protocol_connection(&mut stream, router, config, cancelled, state, observer)
+        ConnectionTransport::Plaintext => handle_protocol_connection(
+            &mut stream,
+            router,
+            config,
+            cancelled,
+            state,
+            false,
+            observer,
+        ),
+        ConnectionTransport::Tls(reloadable) => {
+            let tls = reloadable.snapshot()?;
+            let mut connection = rustls::ServerConnection::new(tls.config)
+                .map_err(|_| NetworkError::InvalidTlsConfiguration)?;
+            let handshake_budget = config.read_timeout.min(config.write_timeout);
+            let deadline = Instant::now()
+                .checked_add(handshake_budget)
+                .ok_or(NetworkError::InvalidConfiguration)?;
+            {
+                let mut handshake_io = DeadlineIo {
+                    stream: &mut stream,
+                    deadline,
+                };
+                while connection.is_handshaking() {
+                    connection
+                        .complete_io(&mut handshake_io)
+                        .map_err(|_| NetworkError::TlsHandshakeFailed)?;
+                }
+            }
+            stream.set_read_timeout(Some(config.read_timeout))?;
+            stream.set_write_timeout(Some(config.write_timeout))?;
+            let leaf = connection
+                .peer_certificates()
+                .and_then(|certificates| certificates.first())
+                .ok_or(NetworkError::PeerAuthenticationFailed)?;
+            // Course: the principal is authenticated here; authorization and
+            // audit controls consume it in the next lesson.
+            let _principal = tls.authenticator.authenticate(leaf.as_ref())?;
+            let mut secured = rustls::StreamOwned::new(connection, stream);
+            let result = handle_protocol_connection(
+                &mut secured,
+                router,
+                config,
+                cancelled,
+                state,
+                true,
+                observer,
+            );
+            secured.conn.send_close_notify();
+            let _ = secured.conn.complete_io(&mut secured.sock);
+            result
         }
     }
 }
@@ -1744,6 +2084,7 @@ fn handle_protocol_connection<S: KeyValueStore>(
     config: &ServerConfig,
     cancelled: &CancellationRegistry,
     state: &ServiceState,
+    tls: bool,
     observer: &Observer,
 ) -> Result<(), NetworkError> {
     let Some(request) = read_request(stream, config)? else {
@@ -1785,10 +2126,16 @@ fn handle_protocol_connection<S: KeyValueStore>(
             config.max_message_bytes,
         );
     }
-    let authenticated = constant_time_equal(
-        request.authentication_token.as_bytes(),
-        config.authentication_token.as_bytes(),
-    );
+    // Course: TLS peers are identified by certificate, so the legacy token
+    // must be empty; the next lesson threads the principal through here.
+    let authenticated = if tls {
+        request.authentication_token.is_empty()
+    } else {
+        constant_time_equal(
+            request.authentication_token.as_bytes(),
+            config.authentication_token.as_bytes(),
+        )
+    };
     if !authenticated {
         observation.complete(RequestTerminalOutcome::Rejected);
         return write_response_frame(
@@ -2598,6 +2945,7 @@ pub struct Client {
 #[derive(Clone)]
 enum ClientTransport {
     Plaintext,
+    Tls(ClientTlsConfig),
 }
 
 impl std::fmt::Debug for Client {
@@ -2610,7 +2958,14 @@ impl std::fmt::Debug for Client {
             .field("max_message_bytes", &self.max_message_bytes)
             .field("max_results", &self.max_results)
             .field("protocol_version", &self.protocol_version)
-            .field("transport", &"plaintext")
+            .field(
+                "transport",
+                &if matches!(self.transport, ClientTransport::Tls(_)) {
+                    "tls"
+                } else {
+                    "plaintext"
+                },
+            )
             .finish()
     }
 }
@@ -2634,6 +2989,30 @@ impl Client {
             max_results,
             protocol_version: CURRENT_PROTOCOL_VERSION,
             transport: ClientTransport::Plaintext,
+        }
+    }
+
+    /// Creates a mutually authenticated TLS 1.3 client with explicit bounds.
+    ///
+    /// The legacy token field is sent empty; the server derives identity from
+    /// the client certificate.
+    /// The timeout covers connection, TLS handshake, and the complete response.
+    #[must_use]
+    pub const fn new_tls(
+        address: SocketAddr,
+        tls: ClientTlsConfig,
+        timeout: Duration,
+        max_message_bytes: usize,
+        max_results: usize,
+    ) -> Self {
+        Self {
+            address,
+            authentication_token: String::new(),
+            timeout,
+            max_message_bytes,
+            max_results,
+            protocol_version: CURRENT_PROTOCOL_VERSION,
+            transport: ClientTransport::Tls(tls),
         }
     }
 
@@ -2848,6 +3227,18 @@ impl Client {
         bounded.remaining()?;
         match &self.transport {
             ClientTransport::Plaintext => self.request_over(&mut bounded, request, deadline),
+            ClientTransport::Tls(tls) => {
+                let mut connection =
+                    rustls::ClientConnection::new(tls.config.clone(), tls.server_name.clone())
+                        .map_err(|_| NetworkError::InvalidTlsConfiguration)?;
+                while connection.is_handshaking() {
+                    connection
+                        .complete_io(&mut bounded)
+                        .map_err(|_| NetworkError::TlsHandshakeFailed)?;
+                }
+                let mut secured = rustls::Stream::new(&mut connection, &mut bounded);
+                self.request_over(&mut secured, request, deadline)
+            }
         }
     }
 
@@ -2863,7 +3254,11 @@ impl Client {
             stream,
             &RequestEnvelope {
                 protocol_version: self.protocol_version,
-                authentication_token: self.authentication_token.clone(),
+                authentication_token: if matches!(self.transport, ClientTransport::Tls(_)) {
+                    String::new()
+                } else {
+                    self.authentication_token.clone()
+                },
                 request,
             },
             self.max_message_bytes,
