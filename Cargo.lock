@@ -410,7 +410,10 @@ version = "0.1.0"
 dependencies = [
  "moirai-core-types",
  "moirai-observability",
+ "moirai-query-router",
  "moirai-security-audit",
+ "moirai-tensor-store",
+ "moirai-vector-engine",
  "rustix",
  "serde",
  "serde_json",

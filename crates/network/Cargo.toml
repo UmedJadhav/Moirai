@@ -8,13 +8,16 @@ publish.workspace = true
 description = "Bounded authenticated request and streaming protocol for Moirai"
 
 [dependencies]
+moirai-query-router.workspace = true
 moirai-observability.workspace = true
 moirai-security-audit.workspace = true
 moirai-core-types.workspace = true
+moirai-tensor-store.workspace = true
+moirai-vector-engine.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-rustix = { workspace = true, features = ["fs", "process"] }
+rustix = { workspace = true, features = ["fs", "net", "process"] }
 
 [dev-dependencies]
 sha2.workspace = true

@@ -9,28 +9,35 @@
 pub mod security;
 
 use std::{
-    collections::BTreeMap,
-    io,
+    collections::{BTreeMap, btree_map::Entry},
+    io::{self, Read, Write},
+    net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
     num::NonZeroUsize,
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicU8, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
     },
-    time::Duration,
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
 use moirai_core_types::ScalarValue;
 use moirai_observability::{
-    EventName, Labels, Layer, Measurement, MetricName, Observation, Observer,
-    Operation as ObservationOperation, Outcome as ObservationOutcome, Subject, current_correlation,
+    Correlation, CorrelationScope, EventName, Labels, Layer, Measurement, MetricName, Observation,
+    Observer, Operation as ObservationOperation, Outcome as ObservationOutcome, SpanGuard,
+    SpanName, SpanOutcome, SpanSpec, Subject, current_correlation, duration_micros,
 };
+use moirai_query_router::{QueryResult, QueryRouter, RouterError};
 use moirai_security_audit::{ArtifactId, OperationId};
-use serde::{Deserialize, Serialize};
+use moirai_tensor_store::KeyValueStore;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
 
 const FRAME_HEADER_BYTES: usize = 4;
+const MIN_MESSAGE_BYTES: usize = 512;
 /// Maximum encoded bytes in a complete query response, including frame headers.
 pub const MAX_RESPONSE_STREAM_BYTES: usize = 16 * 1024 * 1024;
+type CancellationRegistry = Mutex<BTreeMap<String, CancellationEntry>>;
 const LISTENER_RUNNING: u8 = 0;
 const LISTENER_STOPPED: u8 = 1;
 const LISTENER_FAILED: u8 = 2;
@@ -65,10 +72,6 @@ pub enum ListenerStatus {
 }
 
 impl ListenerStatus {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "course: the server lesson calls this")
-    )]
     fn from_raw(value: u8) -> Self {
         match value {
             LISTENER_RUNNING => Self::Running,
@@ -227,10 +230,6 @@ impl ServiceState {
         Ok(())
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "course: the server lesson calls this")
-    )]
     fn admit_request(&self, observer: &Observer) -> Result<RequestGuard, NetworkError> {
         let lifecycle = self.lock_for_admission()?;
         Ok(self.complete_admission(lifecycle, observer, || {}))
@@ -246,10 +245,6 @@ impl ServiceState {
         Ok(self.complete_admission(lifecycle, observer, before_count_increment))
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "course: the server lesson calls this")
-    )]
     fn lock_for_admission(&self) -> Result<MutexGuard<'_, ServiceLifecycle>, NetworkError> {
         let lifecycle = self
             .inner
@@ -262,10 +257,6 @@ impl ServiceState {
         Ok(lifecycle)
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "course: the server lesson calls this")
-    )]
     fn complete_admission(
         &self,
         lifecycle: MutexGuard<'_, ServiceLifecycle>,
@@ -286,10 +277,6 @@ impl ServiceState {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "course: the server lesson calls this")
-    )]
     fn increment_active_requests(
         &self,
         _lifecycle: &MutexGuard<'_, ServiceLifecycle>,
@@ -309,10 +296,6 @@ impl Default for ServiceState {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "course: the server lesson calls this")
-)]
 struct RequestGuard {
     state: ServiceState,
     observer: Observer,
@@ -387,6 +370,54 @@ pub const SUPPORTED_PROTOCOL_VERSIONS: &[ProtocolVersion] = &[
     ProtocolVersion::V3,
     ProtocolVersion::V4,
 ];
+
+/// Server resource, authentication, and timeout limits.
+#[derive(Clone)]
+pub struct ServerConfig {
+    /// Shared transport token required on every request.
+    pub authentication_token: String,
+    /// Maximum serialized request or response frame.
+    pub max_message_bytes: usize,
+    /// Maximum items emitted by one query.
+    pub max_results: usize,
+    /// Items carried by one streaming frame.
+    pub stream_chunk_size: usize,
+    /// Maximum concurrent accepted connections.
+    pub max_connections: usize,
+    /// Socket read timeout.
+    pub read_timeout: Duration,
+    /// Socket write timeout, which bounds slow-client backpressure.
+    pub write_timeout: Duration,
+}
+
+impl std::fmt::Debug for ServerConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ServerConfig")
+            .field("authentication_token", &"[redacted]")
+            .field("max_message_bytes", &self.max_message_bytes)
+            .field("max_results", &self.max_results)
+            .field("stream_chunk_size", &self.stream_chunk_size)
+            .field("max_connections", &self.max_connections)
+            .field("read_timeout", &self.read_timeout)
+            .field("write_timeout", &self.write_timeout)
+            .finish()
+    }
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            authentication_token: "local-development".to_owned(),
+            max_message_bytes: 1024 * 1024,
+            max_results: 1_000,
+            stream_chunk_size: 64,
+            max_connections: 64,
+            read_timeout: Duration::from_secs(5),
+            write_timeout: Duration::from_secs(5),
+        }
+    }
+}
 
 /// Stable identity derived from a validated client certificate.
 ///
@@ -818,6 +849,27 @@ pub enum AdministrationResponse {
     },
 }
 
+impl AdministrationResponse {
+    fn is_supported_by(&self, version: ProtocolVersion) -> bool {
+        if version < ProtocolVersion::V3 {
+            return false;
+        }
+        match self {
+            Self::Backup {
+                operation_id,
+                artifact_id,
+                ..
+            } if version >= ProtocolVersion::V4 => operation_id.is_some() && artifact_id.is_some(),
+            Self::Backup {
+                operation_id,
+                artifact_id,
+                ..
+            } => operation_id.is_none() && artifact_id.is_none(),
+            _ => true,
+        }
+    }
+}
+
 /// Stable failures returned by the injected administration boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[non_exhaustive]
@@ -860,6 +912,51 @@ pub struct ResponseEnvelope {
     pub protocol_version: ProtocolVersion,
     /// Response payload.
     pub response: ResponseFrame,
+}
+
+#[derive(Serialize)]
+struct ResponseEnvelopeRef<'a> {
+    protocol_version: ProtocolVersion,
+    response: &'a ResponseFrame,
+}
+
+#[derive(Deserialize)]
+struct ProtocolHeader {
+    protocol_version: ProtocolVersion,
+}
+
+impl Request {
+    fn request_id(&self) -> &str {
+        match self {
+            Self::Health { request_id }
+            | Self::Liveness { request_id }
+            | Self::Readiness { request_id }
+            | Self::Execute { request_id, .. }
+            | Self::Cancel { request_id }
+            | Self::Administration { request_id, .. } => request_id,
+        }
+    }
+
+    fn is_supported_by(&self, version: ProtocolVersion) -> bool {
+        match self {
+            Self::Liveness { .. } | Self::Readiness { .. } => version >= ProtocolVersion::V2,
+            Self::Administration { .. } => version >= ProtocolVersion::V3,
+            Self::Health { .. } | Self::Execute { .. } | Self::Cancel { .. } => true,
+        }
+    }
+}
+
+impl ResponseFrame {
+    fn is_supported_by(&self, version: ProtocolVersion) -> bool {
+        match self {
+            Self::Liveness { .. } | Self::Readiness { .. } => version >= ProtocolVersion::V2,
+            Self::Administration { result, .. } => result.is_supported_by(version),
+            Self::Health { .. }
+            | Self::Chunk { .. }
+            | Self::Error { .. }
+            | Self::Cancelled { .. } => true,
+        }
+    }
 }
 
 /// Stable transport error categories.
@@ -979,6 +1076,1416 @@ pub enum ResponseFrame {
     },
 }
 
+/// A running TCP service.
+#[derive(Debug)]
+pub struct ServerHandle {
+    address: SocketAddr,
+    stopping: Arc<AtomicBool>,
+    join: Option<JoinHandle<()>>,
+    workers: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    connections: Arc<AtomicUsize>,
+    state: ServiceState,
+    listener_status: Arc<AtomicU8>,
+}
+
+/// Current bounded-work counters for a running server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServerActivity {
+    /// Accepted connections whose handlers have not returned.
+    pub active_connections: usize,
+    /// Execution requests admitted before draining began.
+    pub active_requests: usize,
+}
+
+/// Evidence returned after the listener and every tracked worker have stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShutdownReport {
+    /// Work counters observed after all joins completed.
+    pub final_activity: ServerActivity,
+}
+
+/// Result of an authenticated liveness probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LivenessStatus {
+    /// Whether the service process is serving probes.
+    pub live: bool,
+    /// Lifecycle observed while answering the probe.
+    pub lifecycle: ServiceLifecycle,
+}
+
+/// Result of an authenticated readiness probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadinessStatus {
+    /// Whether the service admits new execution.
+    pub ready: bool,
+    /// Lifecycle observed while answering the probe.
+    pub lifecycle: ServiceLifecycle,
+}
+
+impl ServerHandle {
+    /// Returns the bound local address.
+    #[must_use]
+    pub const fn local_addr(&self) -> SocketAddr {
+        self.address
+    }
+
+    /// Returns a clone of the shared lifecycle controller.
+    #[must_use]
+    pub fn service_state(&self) -> ServiceState {
+        self.state.clone()
+    }
+
+    /// Returns the current accept-loop status.
+    #[must_use]
+    pub fn listener_status(&self) -> ListenerStatus {
+        ListenerStatus::from_raw(self.listener_status.load(Ordering::Acquire))
+    }
+
+    /// Returns current connection and execution counts.
+    #[must_use]
+    pub fn activity(&self) -> ServerActivity {
+        ServerActivity {
+            active_connections: self.connections.load(Ordering::Acquire),
+            active_requests: self.state.active_requests(),
+        }
+    }
+
+    /// Stops admitting execution while keeping probes and accepted work alive.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid or poisoned lifecycle transition.
+    pub fn begin_drain(&self) -> Result<(), NetworkError> {
+        self.state.begin_drain()
+    }
+
+    /// Stops accepting connections and waits only until `deadline`.
+    ///
+    /// A deadline error leaves this handle usable for observation or a later
+    /// retry. Dropping it after a timeout never waits for an uncooperative
+    /// worker; unfinished thread handles are detached after stop is signalled.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed deadline error with the remaining work counts, or an
+    /// error if lifecycle synchronization or a completed server thread failed.
+    pub fn shutdown_until(&mut self, deadline: Instant) -> Result<ShutdownReport, NetworkError> {
+        let wake_timeout = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(5));
+        self.initiate_shutdown(wake_timeout)?;
+        loop {
+            self.reap_listener_if_finished()?;
+            reap_workers(&self.workers)?;
+            if self.join.is_none() && workers_are_empty(&self.workers)? {
+                return Ok(ShutdownReport {
+                    final_activity: self.activity(),
+                });
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                let activity = self.activity();
+                return Err(NetworkError::ShutdownDeadlineExceeded {
+                    active_connections: activity.active_connections,
+                    active_requests: activity.active_requests,
+                });
+            }
+            thread::sleep(
+                deadline
+                    .saturating_duration_since(now)
+                    .min(Duration::from_millis(2)),
+            );
+        }
+    }
+
+    fn initiate_shutdown(&self, wake_timeout: Duration) -> Result<(), NetworkError> {
+        self.state.begin_stopping()?;
+        self.stopping.store(true, Ordering::Release);
+        if !wake_timeout.is_zero() {
+            let _ = TcpStream::connect_timeout(&self.address, wake_timeout);
+        }
+        Ok(())
+    }
+
+    fn reap_listener_if_finished(&mut self) -> Result<(), NetworkError> {
+        if self.join.as_ref().is_some_and(JoinHandle::is_finished) {
+            if let Some(join) = self.join.take() {
+                join.join()
+                    .map_err(|_| NetworkError::ServerThreadPanicked)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Requests graceful shutdown and waits for the accept loop.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the wake-up connection or server thread fails.
+    pub fn shutdown(mut self) -> Result<(), NetworkError> {
+        self.initiate_shutdown(Duration::from_millis(100))?;
+        if let Some(join) = self.join.take() {
+            join.join()
+                .map_err(|_| NetworkError::ServerThreadPanicked)?;
+        }
+        join_workers(&self.workers)?;
+        Ok(())
+    }
+}
+
+impl Drop for ServerHandle {
+    fn drop(&mut self) {
+        let _ = self.state.begin_stopping();
+        self.stopping.store(true, Ordering::Release);
+        let _ = TcpStream::connect_timeout(&self.address, Duration::from_millis(1));
+        if self.join.as_ref().is_some_and(JoinHandle::is_finished) {
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+        } else {
+            let _ = self.join.take();
+        }
+        if let Ok(mut workers) = self.workers.lock() {
+            let mut index = 0;
+            while index < workers.len() {
+                if workers[index].is_finished() {
+                    let worker = workers.swap_remove(index);
+                    let _ = worker.join();
+                } else {
+                    index += 1;
+                }
+            }
+            workers.clear();
+        }
+    }
+}
+
+/// Starts a thread-per-connection service on `address`.
+///
+/// # Errors
+///
+/// Returns an error for invalid limits, address resolution, or listener setup.
+pub fn start_server<S: KeyValueStore>(
+    router: QueryRouter<S>,
+    address: impl ToSocketAddrs,
+    config: ServerConfig,
+) -> Result<ServerHandle, NetworkError> {
+    start_server_with_state(
+        router,
+        address,
+        config,
+        ServiceState::new(ServiceLifecycle::Ready),
+    )
+}
+
+/// Starts a thread-per-connection service with injected lifecycle state.
+///
+/// The caller controls when the service becomes ready. Starting the listener
+/// does not change `state` or imply that recovery and validation succeeded.
+///
+/// # Errors
+///
+/// Returns an error for invalid limits, address resolution, or listener setup.
+pub fn start_server_with_state<S: KeyValueStore>(
+    router: QueryRouter<S>,
+    address: impl ToSocketAddrs,
+    config: ServerConfig,
+    state: ServiceState,
+) -> Result<ServerHandle, NetworkError> {
+    start_server_with_state_and_observer(router, address, config, state, Observer::default())
+}
+
+/// Starts a plaintext service with injected lifecycle state and observer.
+///
+/// # Errors
+///
+/// Returns an error for invalid limits, address resolution, or listener setup.
+pub fn start_server_with_state_and_observer<S: KeyValueStore>(
+    router: QueryRouter<S>,
+    address: impl ToSocketAddrs,
+    config: ServerConfig,
+    state: ServiceState,
+    observer: Observer,
+) -> Result<ServerHandle, NetworkError> {
+    start_listener(
+        router,
+        address,
+        config,
+        state,
+        ListenerTransport::Plaintext,
+        observer,
+    )
+}
+
+#[derive(Clone)]
+enum ListenerTransport {
+    Plaintext,
+}
+
+enum ConnectionTransport {
+    Plaintext,
+}
+
+impl ListenerTransport {
+    const fn connection_transport(&self) -> ConnectionTransport {
+        match self {
+            Self::Plaintext => ConnectionTransport::Plaintext,
+        }
+    }
+
+    // Course: every listener is plaintext until the mutual TLS lesson.
+    const fn is_tls(&self) -> bool {
+        match self {
+            Self::Plaintext => false,
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn start_listener<S: KeyValueStore>(
+    router: QueryRouter<S>,
+    address: impl ToSocketAddrs,
+    config: ServerConfig,
+    state: ServiceState,
+    transport: ListenerTransport,
+    observer: Observer,
+) -> Result<ServerHandle, NetworkError> {
+    validate_config(&config, transport.is_tls())?;
+    let listener = TcpListener::bind(address)?;
+    let address = listener.local_addr()?;
+    listener.set_nonblocking(true)?;
+    let stopping = Arc::new(AtomicBool::new(false));
+    let connections = Arc::new(AtomicUsize::new(0));
+    let cancelled = Arc::new(Mutex::new(BTreeMap::new()));
+    let workers = Arc::new(Mutex::new(Vec::new()));
+    let listener_workers = workers.clone();
+    let thread_stopping = stopping.clone();
+    let listener_state = state.clone();
+    let listener_connections = connections.clone();
+    let listener_status = Arc::new(AtomicU8::new(LISTENER_RUNNING));
+    let thread_listener_status = listener_status.clone();
+    let join = thread::Builder::new()
+        .name("moirai-network-listener".to_owned())
+        .spawn(move || {
+            loop {
+                if thread_stopping.load(Ordering::Acquire) {
+                    thread_listener_status.store(LISTENER_STOPPED, Ordering::Release);
+                    break;
+                }
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = reap_workers(&listener_workers);
+                        let tracked_workers_at_capacity = listener_workers
+                            .lock()
+                            .map_or(true, |workers| workers.len() >= config.max_connections);
+                        if tracked_workers_at_capacity
+                            || listener_connections.fetch_add(1, Ordering::AcqRel)
+                                >= config.max_connections
+                        {
+                            if !tracked_workers_at_capacity {
+                                listener_connections.fetch_sub(1, Ordering::AcqRel);
+                            }
+                            if transport.is_tls() {
+                                drop(stream);
+                            } else {
+                                let _ = reject_connection(stream, &config);
+                            }
+                            continue;
+                        }
+                        let connection_transport = transport.connection_transport();
+                        let router = router.clone();
+                        let config = config.clone();
+                        let cancelled = cancelled.clone();
+                        let worker_state = listener_state.clone();
+                        let worker_observer = observer.clone();
+                        let connection_guard = ConnectionGuard::new(
+                            listener_connections.clone(),
+                            worker_observer.clone(),
+                        );
+                        let spawned = thread::Builder::new()
+                            .name("moirai-network-connection".to_owned())
+                            .spawn(move || {
+                                let _guard = connection_guard;
+                                let _ = handle_connection(
+                                    stream,
+                                    &router,
+                                    &config,
+                                    &cancelled,
+                                    &worker_state,
+                                    connection_transport,
+                                    &worker_observer,
+                                );
+                            });
+                        if let Ok(worker) = spawned {
+                            if let Ok(mut handles) = listener_workers.lock() {
+                                handles.push(worker);
+                            }
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) if thread_stopping.load(Ordering::Acquire) => {
+                        thread_listener_status.store(LISTENER_STOPPED, Ordering::Release);
+                        break;
+                    }
+                    Err(_) => {
+                        record_listener_failure(&listener_state, &thread_listener_status);
+                        break;
+                    }
+                }
+            }
+        })?;
+    Ok(ServerHandle {
+        address,
+        stopping,
+        join: Some(join),
+        workers,
+        connections,
+        state,
+        listener_status,
+    })
+}
+
+fn record_listener_failure(state: &ServiceState, listener_status: &AtomicU8) {
+    let _ = state.mark_poisoned();
+    listener_status.store(LISTENER_FAILED, Ordering::Release);
+}
+
+fn reap_workers(workers: &Mutex<Vec<JoinHandle<()>>>) -> Result<(), NetworkError> {
+    let mut workers = workers.lock().map_err(|_| NetworkError::LockPoisoned)?;
+    let mut index = 0;
+    while index < workers.len() {
+        if workers[index].is_finished() {
+            let worker = workers.swap_remove(index);
+            worker
+                .join()
+                .map_err(|_| NetworkError::ServerThreadPanicked)?;
+        } else {
+            index += 1;
+        }
+    }
+    Ok(())
+}
+
+fn join_workers(workers: &Mutex<Vec<JoinHandle<()>>>) -> Result<(), NetworkError> {
+    let workers = {
+        let mut handles = workers.lock().map_err(|_| NetworkError::LockPoisoned)?;
+        std::mem::take(&mut *handles)
+    };
+    for worker in workers {
+        worker
+            .join()
+            .map_err(|_| NetworkError::ServerThreadPanicked)?;
+    }
+    Ok(())
+}
+
+fn workers_are_empty(workers: &Mutex<Vec<JoinHandle<()>>>) -> Result<bool, NetworkError> {
+    workers
+        .lock()
+        .map(|workers| workers.is_empty())
+        .map_err(|_| NetworkError::LockPoisoned)
+}
+
+struct ConnectionGuard {
+    active: Arc<AtomicUsize>,
+    observer: Observer,
+}
+
+impl ConnectionGuard {
+    fn new(active: Arc<AtomicUsize>, observer: Observer) -> Self {
+        record_activity(
+            &observer,
+            Subject::NetworkWorker,
+            MetricName::ActiveWorkers,
+            active.load(Ordering::Acquire),
+        );
+        Self { active, observer }
+    }
+}
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        let active = self.active.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
+        record_activity(
+            &self.observer,
+            Subject::NetworkWorker,
+            MetricName::ActiveWorkers,
+            active,
+        );
+    }
+}
+
+fn record_activity(observer: &Observer, subject: Subject, metric: MetricName, active: usize) {
+    let observation = Observation::with_measurements(
+        EventName::WorkActivity,
+        Labels::new(
+            Layer::Network,
+            ObservationOperation::ObserveActivity,
+            ObservationOutcome::Success,
+        )
+        .with_subject(subject),
+        current_correlation(),
+        [Measurement::new(
+            metric,
+            u64::try_from(active).unwrap_or(u64::MAX),
+        )],
+    );
+    if let Ok(observation) = observation {
+        let _delivery = observer.record(observation);
+    }
+}
+
+struct RequestContext<'a, S> {
+    router: &'a QueryRouter<S>,
+    config: &'a ServerConfig,
+    cancelled: &'a CancellationRegistry,
+    state: &'a ServiceState,
+    observer: &'a Observer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestTerminalOutcome {
+    Success,
+    Error,
+    Rejected,
+    Cancelled,
+}
+
+impl RequestTerminalOutcome {
+    const fn observation(self) -> ObservationOutcome {
+        match self {
+            Self::Success => ObservationOutcome::Success,
+            Self::Error => ObservationOutcome::Error,
+            Self::Rejected => ObservationOutcome::Rejected,
+            Self::Cancelled => ObservationOutcome::Cancelled,
+        }
+    }
+}
+
+struct RequestObservation {
+    observer: Observer,
+    span: SpanGuard,
+    operation: ObservationOperation,
+    correlation: Correlation,
+    started: Instant,
+    response_bytes: Arc<AtomicU64>,
+    outcome: ObservationOutcome,
+}
+
+impl RequestObservation {
+    fn new(
+        observer: Observer,
+        operation: ObservationOperation,
+        correlation: Correlation,
+        response_bytes: Arc<AtomicU64>,
+    ) -> Self {
+        let span = observer.start_span(
+            SpanSpec::new(SpanName::NetworkRequest, Layer::Network, operation)
+                .with_subject(Subject::NetworkRequest),
+            correlation,
+        );
+        Self {
+            observer,
+            span,
+            operation,
+            correlation,
+            started: Instant::now(),
+            response_bytes,
+            outcome: ObservationOutcome::Error,
+        }
+    }
+
+    fn complete(&mut self, outcome: RequestTerminalOutcome) {
+        self.outcome = outcome.observation();
+        self.span.finish(match outcome {
+            RequestTerminalOutcome::Success => SpanOutcome::Success,
+            RequestTerminalOutcome::Error => SpanOutcome::Error,
+            RequestTerminalOutcome::Rejected => SpanOutcome::Rejected,
+            RequestTerminalOutcome::Cancelled => SpanOutcome::Cancelled,
+        });
+    }
+}
+
+impl Drop for RequestObservation {
+    fn drop(&mut self) {
+        let observation = Observation::with_measurements(
+            EventName::NetworkRequest,
+            Labels::new(Layer::Network, self.operation, self.outcome),
+            self.correlation,
+            [
+                Measurement::new(MetricName::NetworkRequests, 1),
+                Measurement::new(
+                    MetricName::NetworkRequestDuration,
+                    duration_micros(self.started.elapsed()),
+                ),
+                Measurement::new(
+                    MetricName::NetworkResponseBytes,
+                    self.response_bytes.load(Ordering::Relaxed),
+                ),
+                Measurement::new(
+                    MetricName::NetworkCancellations,
+                    u64::from(self.outcome == ObservationOutcome::Cancelled),
+                ),
+            ],
+        )
+        .expect("network observations have a fixed bounded schema");
+        let _delivery = self.observer.record(observation);
+    }
+}
+
+struct CountingTransport<'a> {
+    inner: &'a mut dyn TransportIo,
+    written: Arc<AtomicU64>,
+}
+
+impl Read for CountingTransport<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.inner.read(buffer)
+    }
+}
+
+impl Write for CountingTransport<'_> {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        let written = self.inner.write(buffer)?;
+        let increment = u64::try_from(written).unwrap_or(u64::MAX);
+        let _ = self
+            .written
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                Some(value.saturating_add(increment))
+            });
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+#[derive(Clone)]
+struct CancellationEntry {
+    token: Arc<AtomicBool>,
+}
+
+trait TransportIo: Read + Write {}
+
+impl<T: Read + Write> TransportIo for T {}
+
+struct DeadlineIo<'a> {
+    stream: &'a mut TcpStream,
+    deadline: Instant,
+}
+
+impl DeadlineIo<'_> {
+    fn remaining(&self) -> io::Result<Duration> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "transport deadline exceeded",
+            ))
+        } else {
+            Ok(remaining)
+        }
+    }
+}
+
+impl Read for DeadlineIo<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.stream.set_read_timeout(Some(self.remaining()?))?;
+        self.stream.read(buffer)
+    }
+}
+
+impl Write for DeadlineIo<'_> {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.stream.set_write_timeout(Some(self.remaining()?))?;
+        self.stream.write(buffer)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.set_write_timeout(Some(self.remaining()?))?;
+        self.stream.flush()
+    }
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "course: the mutual TLS lesson consumes the transport's owned configuration"
+)]
+fn handle_connection<S: KeyValueStore>(
+    mut stream: TcpStream,
+    router: &QueryRouter<S>,
+    config: &ServerConfig,
+    cancelled: &CancellationRegistry,
+    state: &ServiceState,
+    transport: ConnectionTransport,
+    observer: &Observer,
+) -> Result<(), NetworkError> {
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(config.read_timeout))?;
+    stream.set_write_timeout(Some(config.write_timeout))?;
+    match transport {
+        ConnectionTransport::Plaintext => {
+            handle_protocol_connection(&mut stream, router, config, cancelled, state, observer)
+        }
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "the protocol boundary receives explicit transport, policy, lifecycle, identity, and observation dependencies"
+)]
+fn handle_protocol_connection<S: KeyValueStore>(
+    stream: &mut dyn TransportIo,
+    router: &QueryRouter<S>,
+    config: &ServerConfig,
+    cancelled: &CancellationRegistry,
+    state: &ServiceState,
+    observer: &Observer,
+) -> Result<(), NetworkError> {
+    let Some(request) = read_request(stream, config)? else {
+        return Ok(());
+    };
+    let protocol_version = request.protocol_version;
+    let request_id = request.request.request_id().to_owned();
+    let operation = match &request.request {
+        Request::Health { .. } | Request::Liveness { .. } | Request::Readiness { .. } => {
+            ObservationOperation::Probe
+        }
+        Request::Cancel { .. } => ObservationOperation::Cancel,
+        Request::Execute { .. } | Request::Administration { .. } => ObservationOperation::Execute,
+    };
+    let correlation = Correlation::request(observer.next_request_correlation());
+    let response_bytes = Arc::new(AtomicU64::new(0));
+    let mut observation = RequestObservation::new(
+        observer.clone(),
+        operation,
+        correlation,
+        response_bytes.clone(),
+    );
+    let _correlation_scope = CorrelationScope::enter(correlation);
+    let mut counted = CountingTransport {
+        inner: stream,
+        written: response_bytes,
+    };
+    let stream: &mut dyn TransportIo = &mut counted;
+    if request_id.is_empty() || request_id.len() > 128 {
+        observation.complete(RequestTerminalOutcome::Rejected);
+        return write_response_frame(
+            stream,
+            protocol_version,
+            &ResponseFrame::Error {
+                request_id: Some(request_id),
+                code: StatusCode::InvalidArgument,
+                message: "request identifier must contain 1 to 128 bytes".to_owned(),
+            },
+            config.max_message_bytes,
+        );
+    }
+    let authenticated = constant_time_equal(
+        request.authentication_token.as_bytes(),
+        config.authentication_token.as_bytes(),
+    );
+    if !authenticated {
+        observation.complete(RequestTerminalOutcome::Rejected);
+        return write_response_frame(
+            stream,
+            protocol_version,
+            &ResponseFrame::Error {
+                request_id: Some(request_id),
+                code: StatusCode::Unauthenticated,
+                message: "authentication failed".to_owned(),
+            },
+            config.max_message_bytes,
+        );
+    }
+    if !request.request.is_supported_by(protocol_version) {
+        observation.complete(RequestTerminalOutcome::Rejected);
+        return write_response_frame(
+            stream,
+            protocol_version,
+            &ResponseFrame::Error {
+                request_id: Some(request_id),
+                code: StatusCode::InvalidArgument,
+                message: "request is not supported by the selected protocol version".to_owned(),
+            },
+            config.max_message_bytes,
+        );
+    }
+    let dispatched = dispatch_request(
+        stream,
+        protocol_version,
+        request.request,
+        &RequestContext {
+            router,
+            config,
+            cancelled,
+            state,
+            observer,
+        },
+    );
+    let result = match dispatched {
+        Err(NetworkError::Authorization(error)) => {
+            let (code, message) = match error {
+                security::AuthorizationError::ConcurrentRequestLimitExceeded => {
+                    (StatusCode::ResourceExhausted, ADMISSION_CONCURRENCY_MESSAGE)
+                }
+                security::AuthorizationError::RequestRateLimitExceeded => {
+                    (StatusCode::ResourceExhausted, ADMISSION_RATE_MESSAGE)
+                }
+                security::AuthorizationError::ResultLimitExceeded
+                | security::AuthorizationError::ResponseByteLimitExceeded => (
+                    StatusCode::ResourceExhausted,
+                    "principal resource limit exceeded",
+                ),
+                security::AuthorizationError::DuplicatePrincipal
+                | security::AuthorizationError::EmptyPolicy
+                | security::AuthorizationError::TooManyPrincipals
+                | security::AuthorizationError::PolicyRequiresOperator
+                | security::AuthorizationError::PolicyLimitOutOfRange
+                | security::AuthorizationError::PolicyGenerationMismatch
+                | security::AuthorizationError::PolicyGenerationExhausted
+                | security::AuthorizationError::InvalidPersistedPolicy
+                | security::AuthorizationError::PolicyPersistenceUnavailable
+                | security::AuthorizationError::InvalidRequestWindow
+                | security::AuthorizationError::ResponseByteLimitTooSmall
+                | security::AuthorizationError::UnknownPrincipal
+                | security::AuthorizationError::OperationDenied
+                | security::AuthorizationError::ClockMovedBackwards
+                | security::AuthorizationError::SynchronizationUnavailable => {
+                    (StatusCode::PermissionDenied, "request is not authorized")
+                }
+            };
+            let result = write_response_frame(
+                stream,
+                protocol_version,
+                &ResponseFrame::Error {
+                    request_id: Some(request_id),
+                    code,
+                    message: message.to_owned(),
+                },
+                config.max_message_bytes,
+            );
+            (RequestTerminalOutcome::Rejected, result)
+        }
+        Err(NetworkError::AuditUnavailable) => (
+            RequestTerminalOutcome::Error,
+            write_response_frame(
+                stream,
+                protocol_version,
+                &ResponseFrame::Error {
+                    request_id: Some(request_id),
+                    code: StatusCode::PermissionDenied,
+                    message: "request could not be securely admitted".to_owned(),
+                },
+                config.max_message_bytes,
+            ),
+        ),
+        Err(NetworkError::AuditCompletionUnavailable) => (
+            RequestTerminalOutcome::Error,
+            write_response_frame(
+                stream,
+                protocol_version,
+                &ResponseFrame::Error {
+                    request_id: Some(request_id),
+                    code: StatusCode::Internal,
+                    message: "request outcome could not be recorded; execution may have completed"
+                        .to_owned(),
+                },
+                config.max_message_bytes,
+            ),
+        ),
+        Ok(outcome) => (outcome, Ok(())),
+        Err(error) => (RequestTerminalOutcome::Error, Err(error)),
+    };
+    if result.1.is_ok() {
+        observation.complete(result.0);
+    }
+    result.1
+}
+
+fn dispatch_request<S: KeyValueStore>(
+    stream: &mut dyn TransportIo,
+    protocol_version: ProtocolVersion,
+    request: Request,
+    context: &RequestContext<'_, S>,
+) -> Result<RequestTerminalOutcome, NetworkError> {
+    match request {
+        Request::Health { request_id } => {
+            let healthy = context.state.is_live()?;
+            write_response_frame(
+                stream,
+                protocol_version,
+                &ResponseFrame::Health {
+                    request_id,
+                    healthy,
+                },
+                context.config.max_message_bytes,
+            )?;
+            Ok(RequestTerminalOutcome::Success)
+        }
+        Request::Liveness { request_id } => {
+            let lifecycle = context.state.lifecycle()?;
+            write_response_frame(
+                stream,
+                protocol_version,
+                &ResponseFrame::Liveness {
+                    request_id,
+                    live: lifecycle != ServiceLifecycle::Stopping,
+                    lifecycle,
+                },
+                context.config.max_message_bytes,
+            )?;
+            Ok(RequestTerminalOutcome::Success)
+        }
+        Request::Readiness { request_id } => {
+            let lifecycle = context.state.lifecycle()?;
+            write_response_frame(
+                stream,
+                protocol_version,
+                &ResponseFrame::Readiness {
+                    request_id,
+                    ready: lifecycle == ServiceLifecycle::Ready,
+                    lifecycle,
+                },
+                context.config.max_message_bytes,
+            )?;
+            Ok(RequestTerminalOutcome::Success)
+        }
+        Request::Cancel { request_id } => {
+            if let Some(entry) = context
+                .cancelled
+                .lock()
+                .map_err(|_| NetworkError::LockPoisoned)?
+                .get(&request_id)
+            {
+                entry.token.store(true, Ordering::Release);
+            }
+            write_response_frame(
+                stream,
+                protocol_version,
+                &ResponseFrame::Cancelled { request_id },
+                context.config.max_message_bytes,
+            )?;
+            Ok(RequestTerminalOutcome::Success)
+        }
+        Request::Execute { request_id, query } => {
+            handle_execute(stream, context, protocol_version, request_id, &query)
+        }
+        // Course: administration requires mutual TLS and audit controls, which
+        // land in later lessons; plaintext peers are refused as in the source.
+        Request::Administration { request_id, .. } => {
+            write_permission_denied(
+                stream,
+                protocol_version,
+                &request_id,
+                context.config.max_message_bytes,
+            )?;
+            Ok(RequestTerminalOutcome::Rejected)
+        }
+    }
+}
+
+fn write_permission_denied(
+    stream: &mut dyn TransportIo,
+    protocol_version: ProtocolVersion,
+    request_id: &str,
+    maximum: usize,
+) -> Result<(), NetworkError> {
+    write_response_frame(
+        stream,
+        protocol_version,
+        &ResponseFrame::Error {
+            request_id: Some(request_id.to_owned()),
+            code: StatusCode::PermissionDenied,
+            message: "request is not authorized".to_owned(),
+        },
+        maximum,
+    )
+}
+
+fn read_request(
+    stream: &mut dyn TransportIo,
+    config: &ServerConfig,
+) -> Result<Option<RequestEnvelope>, NetworkError> {
+    let payload = match read_frame_payload(stream, config.max_message_bytes) {
+        Ok(payload) => payload,
+        Err(NetworkError::FrameTooLarge { .. }) => {
+            write_response_frame(
+                stream,
+                CURRENT_PROTOCOL_VERSION,
+                &ResponseFrame::Error {
+                    request_id: None,
+                    code: StatusCode::ResourceExhausted,
+                    message: "request frame exceeds the configured limit".to_owned(),
+                },
+                config.max_message_bytes,
+            )?;
+            return Ok(None);
+        }
+        Err(error) => {
+            let _ = write_response_frame(
+                stream,
+                CURRENT_PROTOCOL_VERSION,
+                &ResponseFrame::Error {
+                    request_id: None,
+                    code: StatusCode::InvalidArgument,
+                    message: "invalid request frame".to_owned(),
+                },
+                config.max_message_bytes,
+            );
+            return Err(error);
+        }
+    };
+    let protocol_header = match decode_frame::<ProtocolHeader>(&payload) {
+        Ok(header) => header,
+        Err(error) => {
+            let _ = write_response_frame(
+                stream,
+                CURRENT_PROTOCOL_VERSION,
+                &ResponseFrame::Error {
+                    request_id: None,
+                    code: StatusCode::InvalidArgument,
+                    message: "invalid request frame".to_owned(),
+                },
+                config.max_message_bytes,
+            );
+            return Err(error);
+        }
+    };
+    if !protocol_header.protocol_version.is_supported() {
+        write_response_frame(
+            stream,
+            CURRENT_PROTOCOL_VERSION,
+            &ResponseFrame::Error {
+                request_id: None,
+                code: StatusCode::UnsupportedProtocolVersion,
+                message: "unsupported protocol version".to_owned(),
+            },
+            config.max_message_bytes,
+        )?;
+        return Ok(None);
+    }
+    let protocol_version = protocol_header.protocol_version;
+    let request = match decode_frame::<RequestEnvelope>(&payload) {
+        Ok(request) => request,
+        Err(error) => {
+            let _ = write_response_frame(
+                stream,
+                protocol_version,
+                &ResponseFrame::Error {
+                    request_id: None,
+                    code: StatusCode::InvalidArgument,
+                    message: "invalid request frame".to_owned(),
+                },
+                config.max_message_bytes,
+            );
+            return Err(error);
+        }
+    };
+    Ok(Some(request))
+}
+
+fn handle_execute<S: KeyValueStore>(
+    stream: &mut dyn TransportIo,
+    context: &RequestContext<'_, S>,
+    protocol_version: ProtocolVersion,
+    request_id: String,
+    query: &str,
+) -> Result<RequestTerminalOutcome, NetworkError> {
+    let _request_guard = match context.state.admit_request(context.observer) {
+        Ok(guard) => guard,
+        Err(NetworkError::ServiceUnavailable) => {
+            write_response_frame(
+                stream,
+                protocol_version,
+                &ResponseFrame::Error {
+                    request_id: Some(request_id),
+                    code: StatusCode::Unavailable,
+                    message: "service is not ready".to_owned(),
+                },
+                context.config.max_message_bytes,
+            )?;
+            return Ok(RequestTerminalOutcome::Rejected);
+        }
+        Err(error) => return Err(error),
+    };
+    let token = Arc::new(AtomicBool::new(false));
+    {
+        let mut registry = context
+            .cancelled
+            .lock()
+            .map_err(|_| NetworkError::LockPoisoned)?;
+        match registry.entry(request_id.clone()) {
+            Entry::Vacant(entry) => {
+                entry.insert(CancellationEntry {
+                    token: token.clone(),
+                });
+            }
+            Entry::Occupied(_) => {
+                write_response_frame(
+                    stream,
+                    protocol_version,
+                    &ResponseFrame::Error {
+                        request_id: Some(request_id),
+                        code: StatusCode::InvalidArgument,
+                        message: "request identifier is already active".to_owned(),
+                    },
+                    context.config.max_message_bytes,
+                )?;
+                return Ok(RequestTerminalOutcome::Rejected);
+            }
+        }
+    }
+    let result = handle_registered_execute(
+        stream,
+        context.router,
+        context.config,
+        &token,
+        protocol_version,
+        &request_id,
+        query,
+    );
+    context
+        .cancelled
+        .lock()
+        .map_err(|_| NetworkError::LockPoisoned)?
+        .remove(&request_id);
+    result
+}
+
+fn write_resource_exhausted(
+    stream: &mut dyn TransportIo,
+    protocol_version: ProtocolVersion,
+    request_id: &str,
+    maximum: usize,
+) -> Result<(), NetworkError> {
+    write_response_frame(
+        stream,
+        protocol_version,
+        &ResponseFrame::Error {
+            request_id: Some(request_id.to_owned()),
+            code: StatusCode::ResourceExhausted,
+            message: "query result exceeds the configured limit".to_owned(),
+        },
+        maximum,
+    )
+}
+
+fn handle_registered_execute<S: KeyValueStore>(
+    stream: &mut dyn TransportIo,
+    router: &QueryRouter<S>,
+    config: &ServerConfig,
+    cancelled: &AtomicBool,
+    protocol_version: ProtocolVersion,
+    request_id: &str,
+    query: &str,
+) -> Result<RequestTerminalOutcome, NetworkError> {
+    if cancelled.load(Ordering::Acquire) {
+        write_response_frame(
+            stream,
+            protocol_version,
+            &ResponseFrame::Cancelled {
+                request_id: request_id.to_owned(),
+            },
+            config.max_message_bytes,
+        )?;
+        return Ok(RequestTerminalOutcome::Cancelled);
+    }
+    let result = match router.execute_text(query) {
+        Ok(result) => result,
+        Err(error) => {
+            let (code, message) = map_router_error(&error);
+            write_response_frame(
+                stream,
+                protocol_version,
+                &ResponseFrame::Error {
+                    request_id: Some(request_id.to_owned()),
+                    code,
+                    message,
+                },
+                config.max_message_bytes,
+            )?;
+            return Ok(router_error_outcome(code));
+        }
+    };
+    if cancelled.load(Ordering::Acquire) {
+        write_response_frame(
+            stream,
+            protocol_version,
+            &ResponseFrame::Cancelled {
+                request_id: request_id.to_owned(),
+            },
+            config.max_message_bytes,
+        )?;
+        return Ok(RequestTerminalOutcome::Cancelled);
+    }
+    let items = wire_items(result);
+    if items.len() > config.max_results {
+        write_response_frame(
+            stream,
+            protocol_version,
+            &ResponseFrame::Error {
+                request_id: Some(request_id.to_owned()),
+                code: StatusCode::ResourceExhausted,
+                message: "query result exceeds the configured limit".to_owned(),
+            },
+            config.max_message_bytes,
+        )?;
+        return Ok(RequestTerminalOutcome::Rejected);
+    }
+    let (encoded, _) = match encode_result_stream(
+        protocol_version,
+        request_id,
+        items,
+        config,
+        MAX_RESPONSE_STREAM_BYTES,
+    ) {
+        Ok(encoded) => encoded,
+        Err(NetworkError::FrameTooLarge { .. } | NetworkError::ResponseStreamTooLarge { .. }) => {
+            write_resource_exhausted(
+                stream,
+                protocol_version,
+                request_id,
+                config.max_message_bytes,
+            )?;
+            return Ok(RequestTerminalOutcome::Rejected);
+        }
+        Err(error) => return Err(error),
+    };
+    for payload in encoded {
+        if cancelled.load(Ordering::Acquire) {
+            write_response_frame(
+                stream,
+                protocol_version,
+                &ResponseFrame::Cancelled {
+                    request_id: request_id.to_owned(),
+                },
+                config.max_message_bytes,
+            )?;
+            return Ok(RequestTerminalOutcome::Cancelled);
+        }
+        write_encoded_frame(stream, &payload)?;
+    }
+    Ok(RequestTerminalOutcome::Success)
+}
+
+fn encode_result_stream(
+    protocol_version: ProtocolVersion,
+    request_id: &str,
+    items: Vec<WireItem>,
+    config: &ServerConfig,
+    maximum_stream_bytes: usize,
+) -> Result<(Vec<Vec<u8>>, usize), NetworkError> {
+    let chunk_count = items.len().max(1).div_ceil(config.stream_chunk_size);
+    let mut encoded = Vec::with_capacity(chunk_count);
+    let mut total_bytes = 0_usize;
+    let mut items = items.into_iter();
+    for sequence in 0..chunk_count {
+        let frame = ResponseFrame::Chunk {
+            request_id: request_id.to_owned(),
+            sequence,
+            items: items.by_ref().take(config.stream_chunk_size).collect(),
+            done: sequence + 1 == chunk_count,
+        };
+        let payload = encode_response_frame(protocol_version, &frame, config.max_message_bytes)?;
+        let measured_total = total_bytes
+            .checked_add(FRAME_HEADER_BYTES)
+            .and_then(|total| total.checked_add(payload.len()))
+            .ok_or(NetworkError::ResponseStreamTooLarge {
+                length: usize::MAX,
+                maximum: maximum_stream_bytes,
+            })?;
+        if measured_total > maximum_stream_bytes {
+            return Err(NetworkError::ResponseStreamTooLarge {
+                length: measured_total,
+                maximum: maximum_stream_bytes,
+            });
+        }
+        total_bytes = measured_total;
+        encoded.push(payload);
+    }
+    Ok((encoded, total_bytes))
+}
+
+const fn router_error_outcome(code: StatusCode) -> RequestTerminalOutcome {
+    match code {
+        StatusCode::InvalidArgument
+        | StatusCode::Unauthenticated
+        | StatusCode::PermissionDenied
+        | StatusCode::ResourceExhausted
+        | StatusCode::Unavailable
+        | StatusCode::UnsupportedProtocolVersion => RequestTerminalOutcome::Rejected,
+        StatusCode::Cancelled => RequestTerminalOutcome::Cancelled,
+        StatusCode::DeadlineExceeded | StatusCode::Internal => RequestTerminalOutcome::Error,
+    }
+}
+
+fn reject_connection(mut stream: TcpStream, config: &ServerConfig) -> Result<(), NetworkError> {
+    stream.set_write_timeout(Some(config.write_timeout))?;
+    write_response_frame(
+        &mut stream,
+        CURRENT_PROTOCOL_VERSION,
+        &ResponseFrame::Error {
+            request_id: None,
+            code: StatusCode::Unavailable,
+            message: "connection limit reached".to_owned(),
+        },
+        config.max_message_bytes,
+    )
+}
+
+fn wire_items(result: QueryResult) -> Vec<WireItem> {
+    match result {
+        QueryResult::Rows(rows) => rows
+            .into_iter()
+            .map(|row| WireItem {
+                kind: "row".to_owned(),
+                key: Some(row.id().get().to_string()),
+                fields: row
+                    .row()
+                    .iter()
+                    .map(|(name, value)| (name.to_owned(), value.clone()))
+                    .collect(),
+                score: None,
+                text: None,
+            })
+            .collect(),
+        QueryResult::Nodes(nodes) => nodes
+            .into_iter()
+            .map(|node| WireItem {
+                kind: "node".to_owned(),
+                key: Some(node.key().as_str().to_owned()),
+                fields: node.properties().clone(),
+                score: None,
+                text: Some(node.label().to_owned()),
+            })
+            .collect(),
+        QueryResult::Paths(paths) => paths
+            .into_iter()
+            .map(|path| WireItem {
+                kind: "path".to_owned(),
+                key: None,
+                fields: BTreeMap::new(),
+                score: None,
+                text: Some(
+                    path.into_iter()
+                        .map(|key| key.as_str().to_owned())
+                        .collect::<Vec<_>>()
+                        .join(" -> "),
+                ),
+            })
+            .collect(),
+        QueryResult::SimilarItems(results) | QueryResult::Unified(results) => results
+            .into_iter()
+            .map(|result| WireItem {
+                kind: "entity".to_owned(),
+                key: Some(result.entity().key().as_str().to_owned()),
+                fields: result.entity().properties().clone(),
+                score: result.score().map(moirai_vector_engine::RankedScore::value),
+                text: Some(format!("{:?}", result.provenance())),
+            })
+            .collect(),
+        QueryResult::Count(count) => vec![WireItem {
+            kind: "count".to_owned(),
+            key: None,
+            fields: BTreeMap::new(),
+            score: None,
+            text: Some(count.to_string()),
+        }],
+        QueryResult::EmptyWrite => Vec::new(),
+        QueryResult::Plan(plan) => vec![WireItem {
+            kind: "plan".to_owned(),
+            key: None,
+            fields: BTreeMap::new(),
+            score: None,
+            text: Some(plan.to_string()),
+        }],
+    }
+}
+
+fn map_router_error(error: &RouterError) -> (StatusCode, String) {
+    let code = match error {
+        RouterError::SpatialQueriesDisabled => StatusCode::PermissionDenied,
+        RouterError::Parse(_)
+        | RouterError::ArityMismatch { .. }
+        | RouterError::UnknownColumn(_)
+        | RouterError::InvalidExpression(_)
+        | RouterError::InvalidSpatialQuery(_)
+        | RouterError::NotPlannable => StatusCode::InvalidArgument,
+        RouterError::ResultLimitExceeded { .. } => StatusCode::ResourceExhausted,
+        RouterError::TimeLimitExceeded { .. } => StatusCode::DeadlineExceeded,
+        RouterError::Relational(_)
+        | RouterError::Unified(_)
+        | RouterError::Spatial(_)
+        | RouterError::SpatialSourceChanged(_)
+        | RouterError::Tensor(_)
+        | RouterError::Vector(_) => StatusCode::Internal,
+    };
+    let message = if code == StatusCode::Internal {
+        "query execution failed".to_owned()
+    } else {
+        error.to_string()
+    };
+    (code, message)
+}
+
+fn validate_config(config: &ServerConfig, tls: bool) -> Result<(), NetworkError> {
+    if config.authentication_token.is_empty() != tls
+        || config.max_message_bytes < MIN_MESSAGE_BYTES
+        || config.max_message_bytes > usize::try_from(u32::MAX).unwrap_or(usize::MAX)
+        || config.max_results == 0
+        || config.stream_chunk_size == 0
+        || config.max_connections == 0
+        || config.read_timeout.is_zero()
+        || config.write_timeout.is_zero()
+    {
+        Err(NetworkError::InvalidConfiguration)
+    } else {
+        Ok(())
+    }
+}
+
+fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
+    let mut difference = left.len() ^ right.len();
+    let maximum = left.len().max(right.len());
+    for index in 0..maximum {
+        let left = left.get(index).copied().unwrap_or(0);
+        let right = right.get(index).copied().unwrap_or(0);
+        difference |= usize::from(left ^ right);
+    }
+    difference == 0
+}
+
+fn read_frame_with_size<T: DeserializeOwned>(
+    stream: &mut dyn TransportIo,
+    maximum: usize,
+) -> Result<(T, usize), NetworkError> {
+    let payload = read_frame_payload(stream, maximum)?;
+    let frame_bytes = FRAME_HEADER_BYTES.checked_add(payload.len()).ok_or(
+        NetworkError::ResponseStreamTooLarge {
+            length: usize::MAX,
+            maximum: MAX_RESPONSE_STREAM_BYTES,
+        },
+    )?;
+    Ok((decode_frame(&payload)?, frame_bytes))
+}
+
+fn read_frame_payload(
+    stream: &mut dyn TransportIo,
+    maximum: usize,
+) -> Result<Vec<u8>, NetworkError> {
+    let mut header = [0_u8; FRAME_HEADER_BYTES];
+    stream.read_exact(&mut header)?;
+    let length = decode_frame_length(header, maximum)?;
+    let mut payload = vec![0; length];
+    stream.read_exact(&mut payload)?;
+    Ok(payload)
+}
+
 /// Decodes and validates a network frame length before payload allocation.
 ///
 /// This is the complete allocation-admission boundary for the four-byte,
@@ -1004,36 +2511,456 @@ pub fn decode_frame_length(
     Ok(length)
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "course: the server lesson calls this")
-)]
-fn record_listener_failure(state: &ServiceState, listener_status: &AtomicU8) {
-    let _ = state.mark_poisoned();
-    listener_status.store(LISTENER_FAILED, Ordering::Release);
+fn decode_frame<T: DeserializeOwned>(payload: &[u8]) -> Result<T, NetworkError> {
+    Ok(serde_json::from_slice(payload)?)
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "course: the server lesson calls this")
-)]
-fn record_activity(observer: &Observer, subject: Subject, metric: MetricName, active: usize) {
-    let observation = Observation::with_measurements(
-        EventName::WorkActivity,
-        Labels::new(
-            Layer::Network,
-            ObservationOperation::ObserveActivity,
-            ObservationOutcome::Success,
-        )
-        .with_subject(subject),
-        current_correlation(),
-        [Measurement::new(
-            metric,
-            u64::try_from(active).unwrap_or(u64::MAX),
-        )],
-    );
-    if let Ok(observation) = observation {
-        let _delivery = observer.record(observation);
+fn write_frame<T: Serialize>(
+    stream: &mut dyn TransportIo,
+    value: &T,
+    maximum: usize,
+) -> Result<(), NetworkError> {
+    let payload = serde_json::to_vec(value)?;
+    if payload.len() > maximum {
+        return Err(NetworkError::FrameTooLarge {
+            length: payload.len(),
+            maximum,
+        });
+    }
+    let length = u32::try_from(payload.len()).map_err(|_| NetworkError::FrameTooLarge {
+        length: payload.len(),
+        maximum,
+    })?;
+    stream.write_all(&length.to_be_bytes())?;
+    stream.write_all(&payload)?;
+    stream.flush()?;
+    Ok(())
+}
+
+fn write_response_frame(
+    stream: &mut dyn TransportIo,
+    protocol_version: ProtocolVersion,
+    response: &ResponseFrame,
+    maximum: usize,
+) -> Result<(), NetworkError> {
+    debug_assert!(protocol_version.is_supported());
+    write_frame(
+        stream,
+        &ResponseEnvelopeRef {
+            protocol_version,
+            response,
+        },
+        maximum,
+    )
+}
+
+fn encode_response_frame(
+    protocol_version: ProtocolVersion,
+    response: &ResponseFrame,
+    maximum: usize,
+) -> Result<Vec<u8>, NetworkError> {
+    debug_assert!(protocol_version.is_supported());
+    let payload = serde_json::to_vec(&ResponseEnvelopeRef {
+        protocol_version,
+        response,
+    })?;
+    if payload.len() > maximum {
+        return Err(NetworkError::Authorization(
+            security::AuthorizationError::ResponseByteLimitExceeded,
+        ));
+    }
+    Ok(payload)
+}
+
+fn write_encoded_frame(stream: &mut dyn TransportIo, payload: &[u8]) -> Result<(), NetworkError> {
+    let length = u32::try_from(payload.len()).map_err(|_| NetworkError::FrameTooLarge {
+        length: payload.len(),
+        maximum: usize::try_from(u32::MAX).unwrap_or(usize::MAX),
+    })?;
+    stream.write_all(&length.to_be_bytes())?;
+    stream.write_all(payload)?;
+    stream.flush()?;
+    Ok(())
+}
+
+/// Blocking client for the bounded request protocol.
+#[derive(Clone)]
+pub struct Client {
+    address: SocketAddr,
+    authentication_token: String,
+    timeout: Duration,
+    max_message_bytes: usize,
+    max_results: usize,
+    protocol_version: ProtocolVersion,
+    transport: ClientTransport,
+}
+
+#[derive(Clone)]
+enum ClientTransport {
+    Plaintext,
+}
+
+impl std::fmt::Debug for Client {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Client")
+            .field("address", &self.address)
+            .field("authentication_token", &"[redacted]")
+            .field("timeout", &self.timeout)
+            .field("max_message_bytes", &self.max_message_bytes)
+            .field("max_results", &self.max_results)
+            .field("protocol_version", &self.protocol_version)
+            .field("transport", &"plaintext")
+            .finish()
+    }
+}
+
+impl Client {
+    /// Creates a client with explicit transport bounds.
+    /// The timeout covers one complete request, including connection and all frames.
+    #[must_use]
+    pub const fn new(
+        address: SocketAddr,
+        authentication_token: String,
+        timeout: Duration,
+        max_message_bytes: usize,
+        max_results: usize,
+    ) -> Self {
+        Self {
+            address,
+            authentication_token,
+            timeout,
+            max_message_bytes,
+            max_results,
+            protocol_version: CURRENT_PROTOCOL_VERSION,
+            transport: ClientTransport::Plaintext,
+        }
+    }
+
+    /// Returns the wire-format version used for requests and expected in
+    /// responses.
+    #[must_use]
+    pub const fn protocol_version(&self) -> ProtocolVersion {
+        self.protocol_version
+    }
+
+    /// Selects a supported wire-format version for subsequent requests.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `protocol_version` is not present in
+    /// [`SUPPORTED_PROTOCOL_VERSIONS`].
+    pub fn with_protocol_version(
+        mut self,
+        protocol_version: ProtocolVersion,
+    ) -> Result<Self, NetworkError> {
+        if !protocol_version.is_supported() {
+            return Err(NetworkError::UnsupportedProtocolVersion {
+                version: protocol_version.value(),
+            });
+        }
+        self.protocol_version = protocol_version;
+        Ok(self)
+    }
+
+    /// Checks service liveness.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for transport, protocol, authentication, or status
+    /// failures.
+    pub fn health(&self, request_id: impl Into<String>) -> Result<bool, NetworkError> {
+        let frames = self.request(Request::Health {
+            request_id: request_id.into(),
+        })?;
+        match frames.as_slice() {
+            [ResponseFrame::Health { healthy, .. }] => Ok(*healthy),
+            [ResponseFrame::Error { code, message, .. }] => Err(NetworkError::Remote {
+                code: *code,
+                message: message.clone(),
+            }),
+            _ => Err(NetworkError::UnexpectedResponse),
+        }
+    }
+
+    /// Checks authenticated service liveness and returns its lifecycle.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for transport, protocol, authentication, or status
+    /// failures.
+    pub fn liveness(&self, request_id: impl Into<String>) -> Result<LivenessStatus, NetworkError> {
+        let frames = self.request(Request::Liveness {
+            request_id: request_id.into(),
+        })?;
+        match frames.as_slice() {
+            [
+                ResponseFrame::Liveness {
+                    live, lifecycle, ..
+                },
+            ] => Ok(LivenessStatus {
+                live: *live,
+                lifecycle: *lifecycle,
+            }),
+            [ResponseFrame::Error { code, message, .. }] => Err(NetworkError::Remote {
+                code: *code,
+                message: message.clone(),
+            }),
+            _ => Err(NetworkError::UnexpectedResponse),
+        }
+    }
+
+    /// Checks authenticated execution readiness and returns its lifecycle.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for transport, protocol, authentication, or status
+    /// failures.
+    pub fn readiness(
+        &self,
+        request_id: impl Into<String>,
+    ) -> Result<ReadinessStatus, NetworkError> {
+        let frames = self.request(Request::Readiness {
+            request_id: request_id.into(),
+        })?;
+        match frames.as_slice() {
+            [
+                ResponseFrame::Readiness {
+                    ready, lifecycle, ..
+                },
+            ] => Ok(ReadinessStatus {
+                ready: *ready,
+                lifecycle: *lifecycle,
+            }),
+            [ResponseFrame::Error { code, message, .. }] => Err(NetworkError::Remote {
+                code: *code,
+                message: message.clone(),
+            }),
+            _ => Err(NetworkError::UnexpectedResponse),
+        }
+    }
+
+    /// Executes a query and collects bounded streaming chunks.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for transport, protocol, server status, or client result
+    /// limits.
+    pub fn execute(
+        &self,
+        request_id: impl Into<String>,
+        query: impl Into<String>,
+    ) -> Result<Vec<WireItem>, NetworkError> {
+        let frames = self.request(Request::Execute {
+            request_id: request_id.into(),
+            query: query.into(),
+        })?;
+        let mut items = Vec::new();
+        for frame in frames {
+            match frame {
+                ResponseFrame::Chunk { items: chunk, .. } => {
+                    if items.len().saturating_add(chunk.len()) > self.max_results {
+                        return Err(NetworkError::ResultLimitExceeded);
+                    }
+                    items.extend(chunk);
+                }
+                ResponseFrame::Error { code, message, .. } => {
+                    return Err(NetworkError::Remote { code, message });
+                }
+                ResponseFrame::Cancelled { .. } => return Err(NetworkError::Cancelled),
+                ResponseFrame::Health { .. }
+                | ResponseFrame::Liveness { .. }
+                | ResponseFrame::Readiness { .. }
+                | ResponseFrame::Administration { .. } => {
+                    return Err(NetworkError::UnexpectedResponse);
+                }
+            }
+        }
+        Ok(items)
+    }
+
+    /// Sends cancellation for a request identifier.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for transport, protocol, or server status failures.
+    pub fn cancel(&self, request_id: impl Into<String>) -> Result<(), NetworkError> {
+        let request_id = request_id.into();
+        let frames = self.request(Request::Cancel {
+            request_id: request_id.clone(),
+        })?;
+        match frames.as_slice() {
+            [ResponseFrame::Cancelled { request_id: actual }] if actual == &request_id => Ok(()),
+            [ResponseFrame::Error { code, message, .. }] => Err(NetworkError::Remote {
+                code: *code,
+                message: message.clone(),
+            }),
+            _ => Err(NetworkError::UnexpectedResponse),
+        }
+    }
+
+    /// Executes an operator-only protocol-v3 administrative request.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an older selected protocol, transport failure,
+    /// authorization rejection, or administrative failure.
+    pub fn administer(
+        &self,
+        request_id: impl Into<String>,
+        operation: AdministrationRequest,
+    ) -> Result<AdministrationResponse, NetworkError> {
+        let request_id = request_id.into();
+        let frames = self.request(Request::Administration {
+            request_id: request_id.clone(),
+            operation,
+        })?;
+        match frames.as_slice() {
+            [
+                ResponseFrame::Administration {
+                    request_id: actual,
+                    result,
+                },
+            ] if actual == &request_id => Ok(result.clone()),
+            [ResponseFrame::Error { code, message, .. }] => Err(NetworkError::Remote {
+                code: *code,
+                message: message.clone(),
+            }),
+            _ => Err(NetworkError::UnexpectedResponse),
+        }
+    }
+
+    fn request(&self, request: Request) -> Result<Vec<ResponseFrame>, NetworkError> {
+        if self.timeout.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "zero client timeout").into());
+        }
+        let deadline = Instant::now().checked_add(self.timeout).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unrepresentable client timeout",
+            )
+        })?;
+        let mut stream = TcpStream::connect_timeout(&self.address, self.timeout)?;
+        let mut bounded = DeadlineIo {
+            stream: &mut stream,
+            deadline,
+        };
+        bounded.remaining()?;
+        match &self.transport {
+            ClientTransport::Plaintext => self.request_over(&mut bounded, request, deadline),
+        }
+    }
+
+    fn request_over(
+        &self,
+        stream: &mut dyn TransportIo,
+        request: Request,
+        deadline: Instant,
+    ) -> Result<Vec<ResponseFrame>, NetworkError> {
+        check_client_deadline(deadline)?;
+        let expected_request_id = request.request_id().to_owned();
+        write_frame(
+            stream,
+            &RequestEnvelope {
+                protocol_version: self.protocol_version,
+                authentication_token: self.authentication_token.clone(),
+                request,
+            },
+            self.max_message_bytes,
+        )?;
+        let mut frames = Vec::new();
+        let mut expected_sequence = 0;
+        let mut received_items = 0_usize;
+        let mut received_response_bytes = 0_usize;
+        loop {
+            check_client_deadline(deadline)?;
+            let (envelope, frame_bytes) =
+                read_frame_with_size::<ResponseEnvelope>(stream, self.max_message_bytes)?;
+            check_client_deadline(deadline)?;
+            received_response_bytes = received_response_bytes.checked_add(frame_bytes).ok_or(
+                NetworkError::ResponseStreamTooLarge {
+                    length: usize::MAX,
+                    maximum: MAX_RESPONSE_STREAM_BYTES,
+                },
+            )?;
+            if received_response_bytes > MAX_RESPONSE_STREAM_BYTES {
+                return Err(NetworkError::ResponseStreamTooLarge {
+                    length: received_response_bytes,
+                    maximum: MAX_RESPONSE_STREAM_BYTES,
+                });
+            }
+            if envelope.protocol_version != self.protocol_version
+                || !envelope.protocol_version.is_supported()
+            {
+                return Err(NetworkError::UnexpectedResponse);
+            }
+            let frame = envelope.response;
+            if !frame.is_supported_by(self.protocol_version) {
+                return Err(NetworkError::UnexpectedResponse);
+            }
+            if response_request_id(&frame)
+                .is_some_and(|actual| actual != expected_request_id.as_str())
+            {
+                return Err(NetworkError::UnexpectedResponse);
+            }
+            if let ResponseFrame::Chunk {
+                sequence,
+                items,
+                done,
+                ..
+            } = &frame
+            {
+                if *sequence != expected_sequence {
+                    return Err(NetworkError::UnexpectedResponse);
+                }
+                if items.is_empty() && !done {
+                    return Err(NetworkError::UnexpectedResponse);
+                }
+                received_items = received_items.saturating_add(items.len());
+                if received_items > self.max_results {
+                    return Err(NetworkError::ResultLimitExceeded);
+                }
+                expected_sequence += 1;
+            }
+            let done = matches!(
+                frame,
+                ResponseFrame::Health { .. }
+                    | ResponseFrame::Liveness { .. }
+                    | ResponseFrame::Readiness { .. }
+                    | ResponseFrame::Error { .. }
+                    | ResponseFrame::Cancelled { .. }
+                    | ResponseFrame::Administration { .. }
+                    | ResponseFrame::Chunk { done: true, .. }
+            );
+            frames.push(frame);
+            if done {
+                check_client_deadline(deadline)?;
+                return Ok(frames);
+            }
+        }
+    }
+}
+
+fn check_client_deadline(deadline: Instant) -> io::Result<()> {
+    if Instant::now() >= deadline {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "client request deadline exceeded",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn response_request_id(frame: &ResponseFrame) -> Option<&str> {
+    match frame {
+        ResponseFrame::Health { request_id, .. }
+        | ResponseFrame::Liveness { request_id, .. }
+        | ResponseFrame::Readiness { request_id, .. }
+        | ResponseFrame::Chunk { request_id, .. }
+        | ResponseFrame::Cancelled { request_id }
+        | ResponseFrame::Administration { request_id, .. } => Some(request_id),
+        ResponseFrame::Error { request_id, .. } => request_id.as_deref(),
     }
 }
 
@@ -1357,5 +3284,83 @@ mod tests {
                 Err(PrincipalParseError)
             );
         }
+    }
+
+    #[test]
+    fn response_stream_limit_rejects_before_returning_encoded_frames() {
+        let config = ServerConfig {
+            max_message_bytes: 4_096,
+            stream_chunk_size: 1,
+            ..ServerConfig::default()
+        };
+        let items = vec![
+            WireItem {
+                kind: "row".to_owned(),
+                key: None,
+                fields: BTreeMap::new(),
+                score: None,
+                text: Some("first".repeat(32)),
+            },
+            WireItem {
+                kind: "row".to_owned(),
+                key: None,
+                fields: BTreeMap::new(),
+                score: None,
+                text: Some("second".repeat(32)),
+            },
+        ];
+
+        let error = encode_result_stream(CURRENT_PROTOCOL_VERSION, "bounded", items, &config, 128)
+            .expect_err("complete response must exceed the test bound");
+
+        assert!(matches!(
+            error,
+            NetworkError::ResponseStreamTooLarge {
+                maximum: 128,
+                length
+            } if length > 128
+        ));
+    }
+
+    #[test]
+    fn response_stream_measurement_includes_every_frame_header() {
+        let config = ServerConfig {
+            max_message_bytes: 4_096,
+            stream_chunk_size: 1,
+            ..ServerConfig::default()
+        };
+        let items = vec![
+            WireItem {
+                kind: "count".to_owned(),
+                key: None,
+                fields: BTreeMap::new(),
+                score: None,
+                text: Some("1".to_owned()),
+            },
+            WireItem {
+                kind: "count".to_owned(),
+                key: None,
+                fields: BTreeMap::new(),
+                score: None,
+                text: Some("2".to_owned()),
+            },
+        ];
+
+        let (frames, measured) = encode_result_stream(
+            CURRENT_PROTOCOL_VERSION,
+            "measured",
+            items,
+            &config,
+            MAX_RESPONSE_STREAM_BYTES,
+        )
+        .expect("response fits");
+        let expected = frames.iter().try_fold(0_usize, |total, frame| {
+            total
+                .checked_add(FRAME_HEADER_BYTES)?
+                .checked_add(frame.len())
+        });
+
+        assert_eq!(Some(measured), expected);
+        assert_eq!(frames.len(), 2);
     }
 }
