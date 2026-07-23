@@ -8,6 +8,7 @@ publish.workspace = true
 description = "Bounded authenticated request and streaming protocol for Moirai"
 
 [dependencies]
+moirai-observability.workspace = true
 moirai-security-audit.workspace = true
 moirai-core-types.workspace = true
 serde.workspace = true

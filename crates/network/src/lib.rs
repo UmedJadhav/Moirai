@@ -8,9 +8,22 @@
 
 pub mod security;
 
-use std::{collections::BTreeMap, io, num::NonZeroUsize, time::Duration};
+use std::{
+    collections::BTreeMap,
+    io,
+    num::NonZeroUsize,
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU8, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use moirai_core_types::ScalarValue;
+use moirai_observability::{
+    EventName, Labels, Layer, Measurement, MetricName, Observation, Observer,
+    Operation as ObservationOperation, Outcome as ObservationOutcome, Subject, current_correlation,
+};
 use moirai_security_audit::{ArtifactId, OperationId};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -18,6 +31,9 @@ use thiserror::Error;
 const FRAME_HEADER_BYTES: usize = 4;
 /// Maximum encoded bytes in a complete query response, including frame headers.
 pub const MAX_RESPONSE_STREAM_BYTES: usize = 16 * 1024 * 1024;
+const LISTENER_RUNNING: u8 = 0;
+const LISTENER_STOPPED: u8 = 1;
+const LISTENER_FAILED: u8 = 2;
 
 /// Observable lifecycle of the service boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,6 +51,288 @@ pub enum ServiceLifecycle {
     Poisoned,
     /// The listener and workers are being stopped.
     Stopping,
+}
+
+/// Observable state of the TCP accept loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListenerStatus {
+    /// The listener is accepting or polling for connections.
+    Running,
+    /// A requested shutdown stopped the listener cleanly.
+    Stopped,
+    /// The listener exited after an unexpected accept failure.
+    Failed,
+}
+
+impl ListenerStatus {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "course: the server lesson calls this")
+    )]
+    fn from_raw(value: u8) -> Self {
+        match value {
+            LISTENER_RUNNING => Self::Running,
+            LISTENER_STOPPED => Self::Stopped,
+            _ => Self::Failed,
+        }
+    }
+}
+
+/// Shared lifecycle state used by the runtime and network boundary.
+#[derive(Debug, Clone)]
+pub struct ServiceState {
+    inner: Arc<ServiceStateInner>,
+}
+
+#[derive(Debug)]
+struct ServiceStateInner {
+    lifecycle: Mutex<ServiceLifecycle>,
+    active_requests: AtomicUsize,
+}
+
+impl ServiceState {
+    /// Creates shared state with an explicit initial lifecycle.
+    #[must_use]
+    pub fn new(initial: ServiceLifecycle) -> Self {
+        Self {
+            inner: Arc::new(ServiceStateInner {
+                lifecycle: Mutex::new(initial),
+                active_requests: AtomicUsize::new(0),
+            }),
+        }
+    }
+
+    /// Returns the current lifecycle.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when lifecycle synchronization was poisoned.
+    pub fn lifecycle(&self) -> Result<ServiceLifecycle, NetworkError> {
+        self.inner
+            .lifecycle
+            .lock()
+            .map(|state| *state)
+            .map_err(|_| NetworkError::LockPoisoned)
+    }
+
+    /// Reports whether the process can answer authenticated probes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when lifecycle synchronization was poisoned.
+    pub fn is_live(&self) -> Result<bool, NetworkError> {
+        Ok(self.lifecycle()? != ServiceLifecycle::Stopping)
+    }
+
+    /// Reports whether new execution requests can be admitted.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when lifecycle synchronization was poisoned.
+    pub fn is_ready(&self) -> Result<bool, NetworkError> {
+        Ok(self.lifecycle()? == ServiceLifecycle::Ready)
+    }
+
+    /// Returns the number of admitted execution requests still in progress.
+    #[must_use]
+    pub fn active_requests(&self) -> usize {
+        self.inner.active_requests.load(Ordering::Acquire)
+    }
+
+    /// Moves a starting service into recovery.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid or poisoned transition.
+    pub fn begin_recovery(&self) -> Result<(), NetworkError> {
+        self.transition(ServiceLifecycle::Recovering)
+    }
+
+    /// Marks recovery and validation complete and enables execution.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid or poisoned transition.
+    pub fn mark_ready(&self) -> Result<(), NetworkError> {
+        self.transition(ServiceLifecycle::Ready)
+    }
+
+    /// Rejects future execution admissions while existing requests finish.
+    ///
+    /// The transition and request admission share one lock. Once this method
+    /// returns, an execution request that was not already counted cannot start.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid or poisoned transition.
+    pub fn begin_drain(&self) -> Result<(), NetworkError> {
+        self.transition(ServiceLifecycle::Draining)
+    }
+
+    /// Marks the service unable to execute safely.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid or poisoned transition.
+    pub fn mark_poisoned(&self) -> Result<(), NetworkError> {
+        self.transition(ServiceLifecycle::Poisoned)
+    }
+
+    /// Marks the service as stopping.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when lifecycle synchronization was poisoned.
+    pub fn begin_stopping(&self) -> Result<(), NetworkError> {
+        self.transition(ServiceLifecycle::Stopping)
+    }
+
+    fn transition(&self, next: ServiceLifecycle) -> Result<(), NetworkError> {
+        let mut current = self
+            .inner
+            .lifecycle
+            .lock()
+            .map_err(|_| NetworkError::LockPoisoned)?;
+        if *current == next {
+            return Ok(());
+        }
+        let valid = matches!(
+            (*current, next),
+            (
+                ServiceLifecycle::Starting,
+                ServiceLifecycle::Recovering
+                    | ServiceLifecycle::Ready
+                    | ServiceLifecycle::Poisoned
+                    | ServiceLifecycle::Stopping
+            ) | (
+                ServiceLifecycle::Recovering,
+                ServiceLifecycle::Ready | ServiceLifecycle::Poisoned | ServiceLifecycle::Stopping
+            ) | (
+                ServiceLifecycle::Ready,
+                ServiceLifecycle::Draining
+                    | ServiceLifecycle::Poisoned
+                    | ServiceLifecycle::Stopping
+            ) | (
+                ServiceLifecycle::Draining,
+                ServiceLifecycle::Poisoned | ServiceLifecycle::Stopping
+            ) | (ServiceLifecycle::Poisoned, ServiceLifecycle::Stopping)
+        );
+        if !valid {
+            return Err(NetworkError::InvalidServiceTransition {
+                from: *current,
+                to: next,
+            });
+        }
+        *current = next;
+        Ok(())
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "course: the server lesson calls this")
+    )]
+    fn admit_request(&self, observer: &Observer) -> Result<RequestGuard, NetworkError> {
+        let lifecycle = self.lock_for_admission()?;
+        Ok(self.complete_admission(lifecycle, observer, || {}))
+    }
+
+    #[cfg(test)]
+    fn admit_request_with_count_hook(
+        &self,
+        observer: &Observer,
+        before_count_increment: impl FnOnce(),
+    ) -> Result<RequestGuard, NetworkError> {
+        let lifecycle = self.lock_for_admission()?;
+        Ok(self.complete_admission(lifecycle, observer, before_count_increment))
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "course: the server lesson calls this")
+    )]
+    fn lock_for_admission(&self) -> Result<MutexGuard<'_, ServiceLifecycle>, NetworkError> {
+        let lifecycle = self
+            .inner
+            .lifecycle
+            .lock()
+            .map_err(|_| NetworkError::LockPoisoned)?;
+        if *lifecycle != ServiceLifecycle::Ready {
+            return Err(NetworkError::ServiceUnavailable);
+        }
+        Ok(lifecycle)
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "course: the server lesson calls this")
+    )]
+    fn complete_admission(
+        &self,
+        lifecycle: MutexGuard<'_, ServiceLifecycle>,
+        observer: &Observer,
+        before_count_increment: impl FnOnce(),
+    ) -> RequestGuard {
+        let active = self.increment_active_requests(&lifecycle, before_count_increment);
+        drop(lifecycle);
+        record_activity(
+            observer,
+            Subject::NetworkRequest,
+            MetricName::ActiveWork,
+            active,
+        );
+        RequestGuard {
+            state: self.clone(),
+            observer: observer.clone(),
+        }
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "course: the server lesson calls this")
+    )]
+    fn increment_active_requests(
+        &self,
+        _lifecycle: &MutexGuard<'_, ServiceLifecycle>,
+        before_increment: impl FnOnce(),
+    ) -> usize {
+        before_increment();
+        self.inner
+            .active_requests
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1)
+    }
+}
+
+impl Default for ServiceState {
+    fn default() -> Self {
+        Self::new(ServiceLifecycle::Starting)
+    }
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "course: the server lesson calls this")
+)]
+struct RequestGuard {
+    state: ServiceState,
+    observer: Observer,
+}
+
+impl Drop for RequestGuard {
+    fn drop(&mut self) {
+        let active = self
+            .state
+            .inner
+            .active_requests
+            .fetch_sub(1, Ordering::AcqRel)
+            .saturating_sub(1);
+        record_activity(
+            &self.observer,
+            Subject::NetworkRequest,
+            MetricName::ActiveWork,
+            active,
+        );
+    }
 }
 
 /// A wire-format compatibility identifier.
@@ -706,6 +1004,39 @@ pub fn decode_frame_length(
     Ok(length)
 }
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "course: the server lesson calls this")
+)]
+fn record_listener_failure(state: &ServiceState, listener_status: &AtomicU8) {
+    let _ = state.mark_poisoned();
+    listener_status.store(LISTENER_FAILED, Ordering::Release);
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "course: the server lesson calls this")
+)]
+fn record_activity(observer: &Observer, subject: Subject, metric: MetricName, active: usize) {
+    let observation = Observation::with_measurements(
+        EventName::WorkActivity,
+        Labels::new(
+            Layer::Network,
+            ObservationOperation::ObserveActivity,
+            ObservationOutcome::Success,
+        )
+        .with_subject(subject),
+        current_correlation(),
+        [Measurement::new(
+            metric,
+            u64::try_from(active).unwrap_or(u64::MAX),
+        )],
+    );
+    if let Ok(observation) = observation {
+        let _delivery = observer.record(observation);
+    }
+}
+
 /// Errors raised by framing, service execution, or the blocking client.
 #[derive(Debug, Error)]
 pub enum NetworkError {
@@ -831,6 +1162,8 @@ impl NetworkError {
 
 #[cfg(test)]
 mod tests {
+    use std::{sync::mpsc, thread};
+
     use super::*;
 
     #[test]
@@ -896,6 +1229,108 @@ mod tests {
             decode_frame_length(u32::MAX.to_be_bytes(), maximum).expect("platform bound"),
             maximum
         );
+    }
+
+    #[test]
+    fn fatal_listener_exit_withdraws_readiness_before_publishing_failure() {
+        let state = ServiceState::new(ServiceLifecycle::Ready);
+        let listener_status = AtomicU8::new(LISTENER_RUNNING);
+
+        record_listener_failure(&state, &listener_status);
+
+        assert_eq!(
+            ListenerStatus::from_raw(listener_status.load(Ordering::Acquire)),
+            ListenerStatus::Failed
+        );
+        assert_eq!(
+            state.lifecycle().expect("lifecycle"),
+            ServiceLifecycle::Poisoned
+        );
+        assert!(!state.is_ready().expect("readiness"));
+    }
+
+    #[test]
+    fn admission_count_is_published_while_the_lifecycle_lock_is_held() {
+        const COORDINATION_TIMEOUT: Duration = Duration::from_secs(5);
+
+        let state = ServiceState::new(ServiceLifecycle::Ready);
+        let contender_state = state.clone();
+        let request = state
+            .admit_request_with_count_hook(&Observer::default(), move || {
+                let (sender, receiver) = mpsc::sync_channel(1);
+                let contender = thread::spawn(move || {
+                    let blocked = matches!(
+                        contender_state.inner.lifecycle.try_lock(),
+                        Err(std::sync::TryLockError::WouldBlock)
+                    );
+                    sender.send(blocked).expect("report lock contention");
+                });
+                assert!(
+                    receiver
+                        .recv_timeout(COORDINATION_TIMEOUT)
+                        .expect("receive lock contention result"),
+                    "lifecycle lock must remain held when admission is counted"
+                );
+                contender.join().expect("join lock contender");
+            })
+            .expect("admit request");
+
+        assert_eq!(state.active_requests(), 1);
+        drop(request);
+        assert_eq!(state.active_requests(), 0);
+    }
+
+    #[test]
+    fn admitted_request_remains_counted_across_sequential_drain_and_stop() {
+        let state = ServiceState::new(ServiceLifecycle::Ready);
+        let request = state
+            .admit_request(&Observer::default())
+            .expect("admit request");
+
+        state.begin_drain().expect("begin drain");
+        assert_eq!(
+            state.lifecycle().expect("draining lifecycle"),
+            ServiceLifecycle::Draining
+        );
+        assert_eq!(state.active_requests(), 1);
+        assert!(matches!(
+            state.admit_request(&Observer::default()),
+            Err(NetworkError::ServiceUnavailable)
+        ));
+
+        state
+            .begin_stopping()
+            .expect("begin stop with admitted work");
+        assert_eq!(state.active_requests(), 1);
+        drop(request);
+        assert_eq!(state.active_requests(), 0);
+        assert_eq!(
+            state.lifecycle().expect("stopping lifecycle"),
+            ServiceLifecycle::Stopping
+        );
+    }
+
+    #[test]
+    fn stage_lifecycle_rejects_backward_transitions() {
+        let state = ServiceState::default();
+        assert_eq!(
+            state.lifecycle().expect("lifecycle"),
+            ServiceLifecycle::Starting
+        );
+        assert!(state.is_live().expect("live"));
+        assert!(!state.is_ready().expect("ready"));
+        state.begin_recovery().expect("recover");
+        state.mark_ready().expect("ready");
+        state.begin_drain().expect("drain");
+        assert!(matches!(
+            state.mark_ready(),
+            Err(NetworkError::InvalidServiceTransition {
+                from: ServiceLifecycle::Draining,
+                to: ServiceLifecycle::Ready,
+            })
+        ));
+        state.begin_stopping().expect("stop");
+        assert!(!state.is_live().expect("live"));
     }
 
     #[test]

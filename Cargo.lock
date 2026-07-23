@@ -409,6 +409,7 @@ name = "moirai-network"
 version = "0.1.0"
 dependencies = [
  "moirai-core-types",
+ "moirai-observability",
  "moirai-security-audit",
  "rustix",
  "serde",
