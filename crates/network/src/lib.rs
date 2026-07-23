@@ -18,7 +18,7 @@ use std::{
         atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use moirai_core_types::ScalarValue;
@@ -28,7 +28,11 @@ use moirai_observability::{
     SpanName, SpanOutcome, SpanSpec, Subject, current_correlation, duration_micros,
 };
 use moirai_query_router::{QueryResult, QueryRouter, RouterError};
-use moirai_security_audit::{ArtifactId, OperationId};
+use moirai_security_audit::{
+    Action as AuditAction, Actor as AuditActor, ArtifactId, AuditEvent, AuditSink,
+    CertificateFingerprint, EventTimestamp, OperationId, Outcome as AuditOutcome,
+    RequestId as AuditRequestId, Target, TargetId, TargetKind,
+};
 use moirai_tensor_store::KeyValueStore;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
@@ -492,6 +496,104 @@ impl<'de> Deserialize<'de> for CertificatePrincipal {
     {
         let value = String::deserialize(deserializer)?;
         Self::from_lower_hex(&value).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Supplies wall-clock timestamps for security audit events.
+pub trait WallClock: Send + Sync + 'static {
+    /// Returns the current Unix timestamp.
+    fn now(&self) -> EventTimestamp;
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct SystemWallClock;
+
+impl WallClock for SystemWallClock {
+    fn now(&self) -> EventTimestamp {
+        let milliseconds = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| {
+                u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+            });
+        EventTimestamp::from_unix_millis(milliseconds)
+    }
+}
+
+/// Authorization, quota, and audit controls for a mutually authenticated listener.
+#[derive(Clone)]
+pub struct SecureRequestControls {
+    authorization: security::AuthorizationGate,
+    audit: Arc<dyn AuditSink>,
+    clock: Arc<dyn WallClock>,
+    service_target: Target,
+    policy_target: Target,
+}
+
+impl SecureRequestControls {
+    /// Creates controls using the process wall clock.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the fixed audit target cannot be constructed.
+    pub fn new(
+        authorization: security::AuthorizationGate,
+        audit: Arc<dyn AuditSink>,
+    ) -> Result<Self, NetworkError> {
+        Self::with_clock(authorization, audit, Arc::new(SystemWallClock))
+    }
+
+    /// Creates controls with an injectable wall clock.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the fixed audit target cannot be constructed.
+    pub fn with_clock(
+        authorization: security::AuthorizationGate,
+        audit: Arc<dyn AuditSink>,
+        clock: Arc<dyn WallClock>,
+    ) -> Result<Self, NetworkError> {
+        let service_id =
+            TargetId::new("query-service").map_err(|_| NetworkError::InvalidConfiguration)?;
+        let policy_id = TargetId::new("runtime-authorization-policy")
+            .map_err(|_| NetworkError::InvalidConfiguration)?;
+        Ok(Self {
+            authorization,
+            audit,
+            clock,
+            service_target: Target::new(TargetKind::Service, service_id),
+            policy_target: Target::new(TargetKind::AuthorizationPolicy, policy_id),
+        })
+    }
+
+    fn audit_target(&self, action: AuditAction) -> Target {
+        match action {
+            AuditAction::AuthorizationPolicy | AuditAction::PrincipalRevocation => {
+                self.policy_target.clone()
+            }
+            AuditAction::Authentication
+            | AuditAction::ProtocolValidation
+            | AuditAction::Probe
+            | AuditAction::Monitor
+            | AuditAction::Read
+            | AuditAction::Write
+            | AuditAction::Cancel
+            | AuditAction::Drain
+            | AuditAction::Shutdown
+            | AuditAction::Backup
+            | AuditAction::Restore
+            | AuditAction::IdentityReload => self.service_target.clone(),
+        }
+    }
+}
+
+impl std::fmt::Debug for SecureRequestControls {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SecureRequestControls")
+            .field("authorization", &self.authorization)
+            .field("service_target", &self.service_target)
+            .field("policy_target", &self.policy_target)
+            .finish_non_exhaustive()
     }
 }
 
@@ -2336,6 +2438,86 @@ fn dispatch_request<S: KeyValueStore>(
     }
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "course: controlled listeners call this next lesson"
+    )
+)]
+fn record_audit_with_correlation(
+    controls: &SecureRequestControls,
+    principal: &CertificatePrincipal,
+    action: AuditAction,
+    outcome: AuditOutcome,
+    request_id: Option<AuditRequestId>,
+) -> Result<(), NetworkError> {
+    record_audit_with_ids(controls, principal, action, outcome, request_id, None, None)
+}
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "course: controlled listeners call this next lesson"
+    )
+)]
+fn record_audit_with_ids(
+    controls: &SecureRequestControls,
+    principal: &CertificatePrincipal,
+    action: AuditAction,
+    outcome: AuditOutcome,
+    request_id: Option<AuditRequestId>,
+    operation_id: Option<OperationId>,
+    artifact_id: Option<ArtifactId>,
+) -> Result<(), NetworkError> {
+    let mut event = AuditEvent::new(
+        controls.clock.now(),
+        AuditActor::Certificate(CertificateFingerprint::from_sha256(
+            *principal.fingerprint(),
+        )),
+        action,
+        controls.audit_target(action),
+        outcome,
+        request_id,
+    );
+    if let Some(operation_id) = operation_id {
+        event = event.with_correlations(operation_id, artifact_id);
+    }
+    controls
+        .audit
+        .record(event)
+        .map_err(|_| NetworkError::AuditUnavailable)
+}
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "course: controlled listeners call this next lesson"
+    )
+)]
+fn record_boundary_rejection(
+    principal: Option<&CertificatePrincipal>,
+    controls: Option<&SecureRequestControls>,
+    action: AuditAction,
+    request_id: Option<&str>,
+) -> Result<(), NetworkError> {
+    let (Some(principal), Some(controls)) = (principal, controls) else {
+        return Ok(());
+    };
+    let correlation = request_id.map(|request_id| {
+        AuditRequestId::from_sha256(Sha256::digest(request_id.as_bytes()).into())
+    });
+    record_audit_with_correlation(
+        controls,
+        principal,
+        action,
+        AuditOutcome::Denied,
+        correlation,
+    )
+}
+
 fn write_permission_denied(
     stream: &mut dyn TransportIo,
     protocol_version: ProtocolVersion,
@@ -3484,7 +3666,9 @@ impl NetworkError {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::mpsc, thread};
+    use std::sync::mpsc;
+
+    use moirai_security_audit::{AuditSinkError, ReconciliationRecord};
 
     use super::*;
 
@@ -3520,6 +3704,65 @@ mod tests {
         ] {
             assert_eq!(error.admission_rejection(), None);
         }
+    }
+
+    #[derive(Debug, Default)]
+    struct TrackingAuditSink {
+        events: Mutex<Vec<AuditEvent>>,
+        reconciliation: Mutex<Vec<ReconciliationRecord>>,
+    }
+
+    impl AuditSink for TrackingAuditSink {
+        fn record(&self, event: AuditEvent) -> Result<(), AuditSinkError> {
+            self.events
+                .lock()
+                .map_err(|_| AuditSinkError::Synchronization)?
+                .push(event);
+            Ok(())
+        }
+
+        fn record_reconciliation(
+            &self,
+            record: ReconciliationRecord,
+        ) -> Result<(), AuditSinkError> {
+            self.reconciliation
+                .lock()
+                .map_err(|_| AuditSinkError::Synchronization)?
+                .push(record);
+            Ok(())
+        }
+    }
+
+    fn test_limits() -> security::PrincipalLimits {
+        security::PrincipalLimits::new(
+            NonZeroUsize::new(4).expect("nonzero"),
+            NonZeroUsize::new(100).expect("nonzero"),
+            Duration::from_secs(10),
+            NonZeroUsize::new(100).expect("nonzero"),
+            NonZeroUsize::new(1024 * 1024).expect("nonzero"),
+        )
+        .expect("test limits")
+    }
+
+    fn test_controls(
+        role: security::Role,
+    ) -> (
+        CertificatePrincipal,
+        Arc<TrackingAuditSink>,
+        SecureRequestControls,
+    ) {
+        let principal = CertificatePrincipal::from_fingerprint([0x42; 32]);
+        let policy = security::AuthorizationPolicy::new([security::PolicyEntry::new(
+            principal,
+            role,
+            test_limits(),
+        )])
+        .expect("test policy");
+        let audit = Arc::new(TrackingAuditSink::default());
+        let controls =
+            SecureRequestControls::new(security::AuthorizationGate::new(policy), audit.clone())
+                .expect("test controls");
+        (principal, audit, controls)
     }
 
     #[test]
@@ -3633,55 +3876,6 @@ mod tests {
     }
 
     #[test]
-    fn stage_lifecycle_rejects_backward_transitions() {
-        let state = ServiceState::default();
-        assert_eq!(
-            state.lifecycle().expect("lifecycle"),
-            ServiceLifecycle::Starting
-        );
-        assert!(state.is_live().expect("live"));
-        assert!(!state.is_ready().expect("ready"));
-        state.begin_recovery().expect("recover");
-        state.mark_ready().expect("ready");
-        state.begin_drain().expect("drain");
-        assert!(matches!(
-            state.mark_ready(),
-            Err(NetworkError::InvalidServiceTransition {
-                from: ServiceLifecycle::Draining,
-                to: ServiceLifecycle::Ready,
-            })
-        ));
-        state.begin_stopping().expect("stop");
-        assert!(!state.is_live().expect("live"));
-    }
-
-    #[test]
-    fn stage_principal_hex_round_trips_and_debug_is_redacted() {
-        let principal = CertificatePrincipal::from_fingerprint([0xab; 32]);
-        let text = principal.to_string();
-        assert_eq!(text, "ab".repeat(32));
-        assert_eq!(CertificatePrincipal::from_lower_hex(&text), Ok(principal));
-        assert_eq!(format!("{principal:?}"), "CertificatePrincipal([redacted])");
-        let json = serde_json::to_string(&principal).expect("serialize principal");
-        assert_eq!(json, format!("\"{text}\""));
-    }
-
-    #[test]
-    fn stage_principal_parser_rejects_noncanonical_text() {
-        for value in [
-            "AB".repeat(32),
-            "ab".repeat(31),
-            "zz".repeat(32),
-            String::new(),
-        ] {
-            assert_eq!(
-                CertificatePrincipal::from_lower_hex(&value),
-                Err(PrincipalParseError)
-            );
-        }
-    }
-
-    #[test]
     fn response_stream_limit_rejects_before_returning_encoded_frames() {
         let config = ServerConfig {
             max_message_bytes: 4_096,
@@ -3757,5 +3951,121 @@ mod tests {
 
         assert_eq!(Some(measured), expected);
         assert_eq!(frames.len(), 2);
+    }
+
+    #[test]
+    fn stage_boundary_rejection_requires_identity_and_controls() {
+        let (principal, audit, controls) = test_controls(security::Role::Reader);
+        record_boundary_rejection(None, Some(&controls), AuditAction::Authentication, None)
+            .expect("anonymous rejection is not audited");
+        record_boundary_rejection(Some(&principal), None, AuditAction::Authentication, None)
+            .expect("uncontrolled rejection is not audited");
+        record_boundary_rejection(
+            Some(&principal),
+            Some(&controls),
+            AuditAction::ProtocolValidation,
+            Some("rejected-request"),
+        )
+        .expect("controlled rejection is audited");
+
+        let events = audit.events.lock().expect("events");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].action(), AuditAction::ProtocolValidation);
+        assert_eq!(events[0].outcome(), AuditOutcome::Denied);
+        assert!(!format!("{:?}", events[0]).contains("rejected-request"));
+    }
+
+    #[test]
+    fn stage_audit_events_use_the_injected_clock_and_fixed_targets() {
+        #[derive(Debug)]
+        struct FixedClock;
+        impl WallClock for FixedClock {
+            fn now(&self) -> EventTimestamp {
+                EventTimestamp::from_unix_millis(42)
+            }
+        }
+
+        let (principal, audit, controls) = test_controls(security::Role::Operator);
+        let controls = SecureRequestControls::with_clock(
+            controls.authorization.clone(),
+            audit.clone(),
+            Arc::new(FixedClock),
+        )
+        .expect("clocked controls");
+        record_audit_with_ids(
+            &controls,
+            &principal,
+            AuditAction::AuthorizationPolicy,
+            AuditOutcome::Succeeded,
+            None,
+            None,
+            None,
+        )
+        .expect("policy audit");
+        record_audit_with_ids(
+            &controls,
+            &principal,
+            AuditAction::Read,
+            AuditOutcome::Allowed,
+            None,
+            None,
+            None,
+        )
+        .expect("read audit");
+
+        let events = audit.events.lock().expect("events");
+        assert_eq!(events[0].timestamp().as_unix_millis(), 42);
+        assert_eq!(events[0].target().kind(), TargetKind::AuthorizationPolicy);
+        assert_eq!(events[1].target().kind(), TargetKind::Service);
+        assert!(!format!("{controls:?}").contains("audit:"));
+    }
+
+    #[test]
+    fn stage_lifecycle_rejects_backward_transitions() {
+        let state = ServiceState::default();
+        assert_eq!(
+            state.lifecycle().expect("lifecycle"),
+            ServiceLifecycle::Starting
+        );
+        assert!(state.is_live().expect("live"));
+        assert!(!state.is_ready().expect("ready"));
+        state.begin_recovery().expect("recover");
+        state.mark_ready().expect("ready");
+        state.begin_drain().expect("drain");
+        assert!(matches!(
+            state.mark_ready(),
+            Err(NetworkError::InvalidServiceTransition {
+                from: ServiceLifecycle::Draining,
+                to: ServiceLifecycle::Ready,
+            })
+        ));
+        state.begin_stopping().expect("stop");
+        assert!(!state.is_live().expect("live"));
+    }
+
+    #[test]
+    fn stage_principal_hex_round_trips_and_debug_is_redacted() {
+        let principal = CertificatePrincipal::from_fingerprint([0xab; 32]);
+        let text = principal.to_string();
+        assert_eq!(text, "ab".repeat(32));
+        assert_eq!(CertificatePrincipal::from_lower_hex(&text), Ok(principal));
+        assert_eq!(format!("{principal:?}"), "CertificatePrincipal([redacted])");
+        let json = serde_json::to_string(&principal).expect("serialize principal");
+        assert_eq!(json, format!("\"{text}\""));
+    }
+
+    #[test]
+    fn stage_principal_parser_rejects_noncanonical_text() {
+        for value in [
+            "AB".repeat(32),
+            "ab".repeat(31),
+            "zz".repeat(32),
+            String::new(),
+        ] {
+            assert_eq!(
+                CertificatePrincipal::from_lower_hex(&value),
+                Err(PrincipalParseError)
+            );
+        }
     }
 }
