@@ -1715,27 +1715,107 @@ pub fn start_tls_server_with_state_and_observer<S: KeyValueStore>(
     )
 }
 
+/// Starts a TLS 1.3 service with deny-by-default request controls.
+///
+/// Authorization, per-principal admission, response quotas, and security audit
+/// emission are applied before a request reaches the query router.
+///
+/// # Errors
+///
+/// Returns an error for invalid limits, address resolution, or listener setup.
+pub fn start_controlled_tls_server<S: KeyValueStore>(
+    router: QueryRouter<S>,
+    address: impl ToSocketAddrs,
+    config: ServerConfig,
+    tls: ReloadableServerTlsConfig,
+    controls: SecureRequestControls,
+) -> Result<ServerHandle, NetworkError> {
+    start_controlled_tls_server_with_state(
+        router,
+        address,
+        config,
+        ServiceState::new(ServiceLifecycle::Ready),
+        tls,
+        controls,
+    )
+}
+
+/// Starts a controlled TLS 1.3 service with injected lifecycle state.
+///
+/// # Errors
+///
+/// Returns an error for invalid limits, address resolution, or listener setup.
+pub fn start_controlled_tls_server_with_state<S: KeyValueStore>(
+    router: QueryRouter<S>,
+    address: impl ToSocketAddrs,
+    config: ServerConfig,
+    state: ServiceState,
+    tls: ReloadableServerTlsConfig,
+    controls: SecureRequestControls,
+) -> Result<ServerHandle, NetworkError> {
+    start_controlled_tls_server_with_state_and_observer(
+        router,
+        address,
+        config,
+        state,
+        tls,
+        controls,
+        Observer::default(),
+    )
+}
+
+/// Starts a controlled TLS service with injected lifecycle state and observer.
+///
+/// # Errors
+///
+/// Returns an error for invalid limits, address resolution, or listener setup.
+pub fn start_controlled_tls_server_with_state_and_observer<S: KeyValueStore>(
+    router: QueryRouter<S>,
+    address: impl ToSocketAddrs,
+    config: ServerConfig,
+    state: ServiceState,
+    tls: ReloadableServerTlsConfig,
+    controls: SecureRequestControls,
+    observer: Observer,
+) -> Result<ServerHandle, NetworkError> {
+    // Course: the administrative variant of this entry point arrives with
+    // the administration lesson; until then controlled listeners serve
+    // queries, probes, and cancellation only.
+    start_listener(
+        router,
+        address,
+        config,
+        state,
+        ListenerTransport::ControlledTls(tls, controls),
+        observer,
+    )
+}
+
 #[derive(Clone)]
 enum ListenerTransport {
     Plaintext,
     Tls(ReloadableServerTlsConfig),
+    ControlledTls(ReloadableServerTlsConfig, SecureRequestControls),
 }
 
 enum ConnectionTransport {
     Plaintext,
-    Tls(ReloadableServerTlsConfig),
+    Tls(ReloadableServerTlsConfig, Option<SecureRequestControls>),
 }
 
 impl ListenerTransport {
     fn connection_transport(&self) -> ConnectionTransport {
         match self {
             Self::Plaintext => ConnectionTransport::Plaintext,
-            Self::Tls(config) => ConnectionTransport::Tls(config.clone()),
+            Self::Tls(config) => ConnectionTransport::Tls(config.clone(), None),
+            Self::ControlledTls(config, controls) => {
+                ConnectionTransport::Tls(config.clone(), Some(controls.clone()))
+            }
         }
     }
 
     const fn is_tls(&self) -> bool {
-        matches!(self, Self::Tls(_))
+        matches!(self, Self::Tls(_) | Self::ControlledTls(_, _))
     }
 }
 
@@ -1940,6 +2020,8 @@ struct RequestContext<'a, S> {
     config: &'a ServerConfig,
     cancelled: &'a CancellationRegistry,
     state: &'a ServiceState,
+    principal: Option<CertificatePrincipal>,
+    controls: Option<&'a SecureRequestControls>,
     observer: &'a Observer,
 }
 
@@ -2127,10 +2209,11 @@ fn handle_connection<S: KeyValueStore>(
             config,
             cancelled,
             state,
-            false,
+            None,
+            None,
             observer,
         ),
-        ConnectionTransport::Tls(reloadable) => {
+        ConnectionTransport::Tls(reloadable, controls) => {
             let tls = reloadable.snapshot()?;
             let mut connection = rustls::ServerConnection::new(tls.config)
                 .map_err(|_| NetworkError::InvalidTlsConfiguration)?;
@@ -2155,9 +2238,7 @@ fn handle_connection<S: KeyValueStore>(
                 .peer_certificates()
                 .and_then(|certificates| certificates.first())
                 .ok_or(NetworkError::PeerAuthenticationFailed)?;
-            // Course: the principal is authenticated here; authorization and
-            // audit controls consume it in the next lesson.
-            let _principal = tls.authenticator.authenticate(leaf.as_ref())?;
+            let principal = tls.authenticator.authenticate(leaf.as_ref())?;
             let mut secured = rustls::StreamOwned::new(connection, stream);
             let result = handle_protocol_connection(
                 &mut secured,
@@ -2165,7 +2246,8 @@ fn handle_connection<S: KeyValueStore>(
                 config,
                 cancelled,
                 state,
-                true,
+                Some(principal),
+                controls.as_ref(),
                 observer,
             );
             secured.conn.send_close_notify();
@@ -2186,10 +2268,11 @@ fn handle_protocol_connection<S: KeyValueStore>(
     config: &ServerConfig,
     cancelled: &CancellationRegistry,
     state: &ServiceState,
-    tls: bool,
+    principal: Option<CertificatePrincipal>,
+    controls: Option<&SecureRequestControls>,
     observer: &Observer,
 ) -> Result<(), NetworkError> {
-    let Some(request) = read_request(stream, config)? else {
+    let Some(request) = read_request(stream, config, principal.as_ref(), controls)? else {
         return Ok(());
     };
     let protocol_version = request.protocol_version;
@@ -2216,6 +2299,12 @@ fn handle_protocol_connection<S: KeyValueStore>(
     };
     let stream: &mut dyn TransportIo = &mut counted;
     if request_id.is_empty() || request_id.len() > 128 {
+        record_boundary_rejection(
+            principal.as_ref(),
+            controls,
+            AuditAction::ProtocolValidation,
+            None,
+        )?;
         observation.complete(RequestTerminalOutcome::Rejected);
         return write_response_frame(
             stream,
@@ -2228,9 +2317,7 @@ fn handle_protocol_connection<S: KeyValueStore>(
             config.max_message_bytes,
         );
     }
-    // Course: TLS peers are identified by certificate, so the legacy token
-    // must be empty; the next lesson threads the principal through here.
-    let authenticated = if tls {
+    let authenticated = if principal.is_some() {
         request.authentication_token.is_empty()
     } else {
         constant_time_equal(
@@ -2239,6 +2326,12 @@ fn handle_protocol_connection<S: KeyValueStore>(
         )
     };
     if !authenticated {
+        record_boundary_rejection(
+            principal.as_ref(),
+            controls,
+            AuditAction::Authentication,
+            Some(&request_id),
+        )?;
         observation.complete(RequestTerminalOutcome::Rejected);
         return write_response_frame(
             stream,
@@ -2252,6 +2345,12 @@ fn handle_protocol_connection<S: KeyValueStore>(
         );
     }
     if !request.request.is_supported_by(protocol_version) {
+        record_boundary_rejection(
+            principal.as_ref(),
+            controls,
+            AuditAction::ProtocolValidation,
+            Some(&request_id),
+        )?;
         observation.complete(RequestTerminalOutcome::Rejected);
         return write_response_frame(
             stream,
@@ -2273,6 +2372,8 @@ fn handle_protocol_connection<S: KeyValueStore>(
             config,
             cancelled,
             state,
+            principal,
+            controls,
             observer,
         },
     );
@@ -2356,6 +2457,7 @@ fn handle_protocol_connection<S: KeyValueStore>(
     result.1
 }
 
+#[allow(clippy::too_many_lines)]
 fn dispatch_request<S: KeyValueStore>(
     stream: &mut dyn TransportIo,
     protocol_version: ProtocolVersion,
@@ -2364,6 +2466,13 @@ fn dispatch_request<S: KeyValueStore>(
 ) -> Result<RequestTerminalOutcome, NetworkError> {
     match request {
         Request::Health { request_id } => {
+            let _permit = authorize_controlled(
+                context,
+                security::Operation::Probe,
+                AuditAction::Probe,
+                &request_id,
+                None,
+            )?;
             let healthy = context.state.is_live()?;
             write_response_frame(
                 stream,
@@ -2377,6 +2486,13 @@ fn dispatch_request<S: KeyValueStore>(
             Ok(RequestTerminalOutcome::Success)
         }
         Request::Liveness { request_id } => {
+            let _permit = authorize_controlled(
+                context,
+                security::Operation::Probe,
+                AuditAction::Probe,
+                &request_id,
+                None,
+            )?;
             let lifecycle = context.state.lifecycle()?;
             write_response_frame(
                 stream,
@@ -2391,6 +2507,13 @@ fn dispatch_request<S: KeyValueStore>(
             Ok(RequestTerminalOutcome::Success)
         }
         Request::Readiness { request_id } => {
+            let _permit = authorize_controlled(
+                context,
+                security::Operation::Probe,
+                AuditAction::Probe,
+                &request_id,
+                None,
+            )?;
             let lifecycle = context.state.lifecycle()?;
             write_response_frame(
                 stream,
@@ -2405,12 +2528,21 @@ fn dispatch_request<S: KeyValueStore>(
             Ok(RequestTerminalOutcome::Success)
         }
         Request::Cancel { request_id } => {
+            let _permit = authorize_controlled(
+                context,
+                security::Operation::Cancel,
+                AuditAction::Cancel,
+                &request_id,
+                None,
+            )?;
             if let Some(entry) = context
                 .cancelled
                 .lock()
                 .map_err(|_| NetworkError::LockPoisoned)?
                 .get(&request_id)
             {
+                // Course: cancellation ownership and terminal audit arrive in
+                // the next lesson; this lesson audits only the admission.
                 entry.token.store(true, Ordering::Release);
             }
             write_response_frame(
@@ -2422,10 +2554,22 @@ fn dispatch_request<S: KeyValueStore>(
             Ok(RequestTerminalOutcome::Success)
         }
         Request::Execute { request_id, query } => {
-            handle_execute(stream, context, protocol_version, request_id, &query)
+            if context.controls.is_some() {
+                // Course: audited query execution arrives in the next lesson;
+                // until then controlled listeners fail closed for queries.
+                write_permission_denied(
+                    stream,
+                    protocol_version,
+                    &request_id,
+                    context.config.max_message_bytes,
+                )?;
+                Ok(RequestTerminalOutcome::Rejected)
+            } else {
+                handle_execute(stream, context, protocol_version, request_id, &query)
+            }
         }
-        // Course: administration requires mutual TLS and audit controls, which
-        // land in later lessons; plaintext peers are refused as in the source.
+        // Course: administrative dispatch lands with the administration
+        // lesson; until then every peer is refused as an unauthorized caller.
         Request::Administration { request_id, .. } => {
             write_permission_denied(
                 stream,
@@ -2438,13 +2582,72 @@ fn dispatch_request<S: KeyValueStore>(
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "course: controlled listeners call this next lesson"
-    )
-)]
+fn authorize_controlled<S: KeyValueStore>(
+    context: &RequestContext<'_, S>,
+    operation: security::Operation,
+    action: AuditAction,
+    request_id: &str,
+    operation_id: Option<OperationId>,
+) -> Result<Option<security::AdmissionPermit>, NetworkError> {
+    let Some(controls) = context.controls else {
+        return Ok(None);
+    };
+    let principal = context
+        .principal
+        .as_ref()
+        .ok_or(NetworkError::PeerAuthenticationFailed)?;
+    let correlation = AuditRequestId::from_sha256(Sha256::digest(request_id.as_bytes()).into());
+    match controls.authorization.admit(principal, operation) {
+        Ok(permit) => {
+            record_audit_with_ids(
+                controls,
+                principal,
+                action,
+                AuditOutcome::Allowed,
+                Some(correlation),
+                operation_id,
+                None,
+            )?;
+            Ok(Some(permit))
+        }
+        Err(error) => {
+            let outcome = match error {
+                security::AuthorizationError::ConcurrentRequestLimitExceeded
+                | security::AuthorizationError::RequestRateLimitExceeded
+                | security::AuthorizationError::ResultLimitExceeded
+                | security::AuthorizationError::ResponseByteLimitExceeded => {
+                    AuditOutcome::ResourceExhausted
+                }
+                security::AuthorizationError::DuplicatePrincipal
+                | security::AuthorizationError::EmptyPolicy
+                | security::AuthorizationError::TooManyPrincipals
+                | security::AuthorizationError::PolicyRequiresOperator
+                | security::AuthorizationError::PolicyLimitOutOfRange
+                | security::AuthorizationError::PolicyGenerationMismatch
+                | security::AuthorizationError::PolicyGenerationExhausted
+                | security::AuthorizationError::InvalidPersistedPolicy
+                | security::AuthorizationError::PolicyPersistenceUnavailable
+                | security::AuthorizationError::InvalidRequestWindow
+                | security::AuthorizationError::ResponseByteLimitTooSmall
+                | security::AuthorizationError::UnknownPrincipal
+                | security::AuthorizationError::OperationDenied
+                | security::AuthorizationError::ClockMovedBackwards
+                | security::AuthorizationError::SynchronizationUnavailable => AuditOutcome::Denied,
+            };
+            record_audit_with_ids(
+                controls,
+                principal,
+                action,
+                outcome,
+                Some(correlation),
+                operation_id,
+                None,
+            )?;
+            Err(NetworkError::Authorization(error))
+        }
+    }
+}
+
 fn record_audit_with_correlation(
     controls: &SecureRequestControls,
     principal: &CertificatePrincipal,
@@ -2455,13 +2658,6 @@ fn record_audit_with_correlation(
     record_audit_with_ids(controls, principal, action, outcome, request_id, None, None)
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "course: controlled listeners call this next lesson"
-    )
-)]
 fn record_audit_with_ids(
     controls: &SecureRequestControls,
     principal: &CertificatePrincipal,
@@ -2490,13 +2686,6 @@ fn record_audit_with_ids(
         .map_err(|_| NetworkError::AuditUnavailable)
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "course: controlled listeners call this next lesson"
-    )
-)]
 fn record_boundary_rejection(
     principal: Option<&CertificatePrincipal>,
     controls: Option<&SecureRequestControls>,
@@ -2539,10 +2728,13 @@ fn write_permission_denied(
 fn read_request(
     stream: &mut dyn TransportIo,
     config: &ServerConfig,
+    principal: Option<&CertificatePrincipal>,
+    controls: Option<&SecureRequestControls>,
 ) -> Result<Option<RequestEnvelope>, NetworkError> {
     let payload = match read_frame_payload(stream, config.max_message_bytes) {
         Ok(payload) => payload,
         Err(NetworkError::FrameTooLarge { .. }) => {
+            record_boundary_rejection(principal, controls, AuditAction::ProtocolValidation, None)?;
             write_response_frame(
                 stream,
                 CURRENT_PROTOCOL_VERSION,
@@ -2572,6 +2764,7 @@ fn read_request(
     let protocol_header = match decode_frame::<ProtocolHeader>(&payload) {
         Ok(header) => header,
         Err(error) => {
+            record_boundary_rejection(principal, controls, AuditAction::ProtocolValidation, None)?;
             let _ = write_response_frame(
                 stream,
                 CURRENT_PROTOCOL_VERSION,
@@ -2586,6 +2779,7 @@ fn read_request(
         }
     };
     if !protocol_header.protocol_version.is_supported() {
+        record_boundary_rejection(principal, controls, AuditAction::ProtocolValidation, None)?;
         write_response_frame(
             stream,
             CURRENT_PROTOCOL_VERSION,
@@ -2602,6 +2796,7 @@ fn read_request(
     let request = match decode_frame::<RequestEnvelope>(&payload) {
         Ok(request) => request,
         Err(error) => {
+            record_boundary_rejection(principal, controls, AuditAction::ProtocolValidation, None)?;
             let _ = write_response_frame(
                 stream,
                 protocol_version,
@@ -3669,6 +3864,7 @@ mod tests {
     use std::sync::mpsc;
 
     use moirai_security_audit::{AuditSinkError, ReconciliationRecord};
+    use moirai_tensor_store::MemoryStore;
 
     use super::*;
 
@@ -3951,6 +4147,68 @@ mod tests {
 
         assert_eq!(Some(measured), expected);
         assert_eq!(frames.len(), 2);
+    }
+
+    fn stage_context<'a>(
+        router: &'a QueryRouter<MemoryStore>,
+        config: &'a ServerConfig,
+        cancelled: &'a CancellationRegistry,
+        state: &'a ServiceState,
+        principal: CertificatePrincipal,
+        controls: &'a SecureRequestControls,
+        observer: &'a Observer,
+    ) -> RequestContext<'a, MemoryStore> {
+        RequestContext {
+            router,
+            config,
+            cancelled,
+            state,
+            principal: Some(principal),
+            controls: Some(controls),
+            observer,
+        }
+    }
+
+    #[test]
+    fn stage_controlled_admission_audits_allowed_and_denied_operations() {
+        let (principal, audit, controls) = test_controls(security::Role::Reader);
+        let router = QueryRouter::new(MemoryStore::new());
+        let config = ServerConfig::default();
+        let cancelled = CancellationRegistry::default();
+        let state = ServiceState::new(ServiceLifecycle::Ready);
+        let observer = Observer::default();
+        let context = stage_context(
+            &router, &config, &cancelled, &state, principal, &controls, &observer,
+        );
+
+        let permit = authorize_controlled(
+            &context,
+            security::Operation::Probe,
+            AuditAction::Probe,
+            "probe",
+            None,
+        )
+        .expect("probe admission");
+        assert!(permit.is_some());
+        assert!(matches!(
+            authorize_controlled(
+                &context,
+                security::Operation::WriteQuery,
+                AuditAction::Write,
+                "write",
+                None,
+            ),
+            Err(NetworkError::Authorization(
+                security::AuthorizationError::OperationDenied
+            ))
+        ));
+
+        let events = audit.events.lock().expect("events");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].action(), AuditAction::Probe);
+        assert_eq!(events[0].outcome(), AuditOutcome::Allowed);
+        assert_eq!(events[1].action(), AuditAction::Write);
+        assert_eq!(events[1].outcome(), AuditOutcome::Denied);
     }
 
     #[test]
