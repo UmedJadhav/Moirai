@@ -18,6 +18,7 @@ moirai-observability = { path = "crates/observability" }
 moirai-performance-index = { path = "crates/performance-index" }
 moirai-query-language = { path = "crates/query-language" }
 moirai-relational-engine = { path = "crates/relational-engine" }
+moirai-security-audit = { path = "crates/security-audit" }
 moirai-spatial-index = { path = "crates/spatial-index" }
 moirai-store-validator = { path = "crates/store-validator" }
 moirai-tensor-store = { path = "crates/tensor-store" }

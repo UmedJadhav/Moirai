@@ -1,0 +1,8 @@
+{"protocol_version":1,"response":{"kind":"error","request_id":"admission-v1-concurrency","code":"resource_exhausted","message":"request admission rejected: concurrency limit"}}
+{"protocol_version":1,"response":{"kind":"error","request_id":"admission-v1-rate","code":"resource_exhausted","message":"request admission rejected: rate limit"}}
+{"protocol_version":2,"response":{"kind":"error","request_id":"admission-v2-concurrency","code":"resource_exhausted","message":"request admission rejected: concurrency limit"}}
+{"protocol_version":2,"response":{"kind":"error","request_id":"admission-v2-rate","code":"resource_exhausted","message":"request admission rejected: rate limit"}}
+{"protocol_version":3,"response":{"kind":"error","request_id":"admission-v3-concurrency","code":"resource_exhausted","message":"request admission rejected: concurrency limit"}}
+{"protocol_version":3,"response":{"kind":"error","request_id":"admission-v3-rate","code":"resource_exhausted","message":"request admission rejected: rate limit"}}
+{"protocol_version":4,"response":{"kind":"error","request_id":"admission-v4-concurrency","code":"resource_exhausted","message":"request admission rejected: concurrency limit"}}
+{"protocol_version":4,"response":{"kind":"error","request_id":"admission-v4-rate","code":"resource_exhausted","message":"request admission rejected: rate limit"}}

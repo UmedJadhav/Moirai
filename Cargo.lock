@@ -408,9 +408,12 @@ dependencies = [
 name = "moirai-network"
 version = "0.1.0"
 dependencies = [
+ "moirai-core-types",
+ "moirai-security-audit",
  "rustix",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror",
 ]

@@ -1,0 +1,3 @@
+{"protocol_version":3,"response":{"kind":"chunk","request_id":"empty-v3","sequence":0,"items":[],"done":true}}
+{"protocol_version":3,"response":{"kind":"chunk","request_id":"stream-v3","sequence":0,"items":[{"kind":"record","key":"record-1","fields":{"bool":{"bool":true},"bytes":{"bytes":[0,255]},"float":{"float":1.5},"int":{"int":-7},"null":"null","string":{"string":"value"}},"score":0.75,"text":"display"}],"done":false}}
+{"protocol_version":3,"response":{"kind":"chunk","request_id":"stream-v3","sequence":1,"items":[{"kind":"record","key":null,"fields":{},"score":null,"text":null}],"done":true}}

@@ -1,0 +1,9 @@
+{"protocol_version":3,"response":{"kind":"error","request_id":null,"code":"unsupported_protocol_version","message":"unsupported protocol version"}}
+{"protocol_version":3,"response":{"kind":"error","request_id":"request-v3","code":"unauthenticated","message":"authentication failed"}}
+{"protocol_version":3,"response":{"kind":"error","request_id":"request-v3","code":"permission_denied","message":"operation is not permitted"}}
+{"protocol_version":3,"response":{"kind":"error","request_id":"request-v3","code":"invalid_argument","message":"invalid request"}}
+{"protocol_version":3,"response":{"kind":"error","request_id":"request-v3","code":"resource_exhausted","message":"resource limit exceeded"}}
+{"protocol_version":3,"response":{"kind":"error","request_id":"request-v3","code":"deadline_exceeded","message":"deadline exceeded"}}
+{"protocol_version":3,"response":{"kind":"error","request_id":"request-v3","code":"cancelled","message":"request cancelled"}}
+{"protocol_version":3,"response":{"kind":"error","request_id":"request-v3","code":"internal","message":"internal error"}}
+{"protocol_version":3,"response":{"kind":"error","request_id":"request-v3","code":"unavailable","message":"service unavailable"}}

@@ -1,0 +1,2 @@
+{"protocol_version":1,"response":{"kind":"health","request_id":"health-v1","healthy":true}}
+{"protocol_version":1,"response":{"kind":"cancelled","request_id":"execute-v1"}}

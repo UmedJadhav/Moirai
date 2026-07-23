@@ -8,12 +8,15 @@ publish.workspace = true
 description = "Bounded authenticated request and streaming protocol for Moirai"
 
 [dependencies]
+moirai-security-audit.workspace = true
+moirai-core-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 rustix = { workspace = true, features = ["fs", "process"] }
 
 [dev-dependencies]
+sha2.workspace = true
 tempfile.workspace = true
 
 [lints]

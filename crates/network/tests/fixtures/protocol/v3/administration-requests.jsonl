@@ -1,0 +1,8 @@
+{"protocol_version":3,"authentication_token":"","request":{"kind":"administration","request_id":"status-v3","operation":{"operation":"status"}}}
+{"protocol_version":3,"authentication_token":"","request":{"kind":"administration","request_id":"drain-v3","operation":{"operation":"drain"}}}
+{"protocol_version":3,"authentication_token":"","request":{"kind":"administration","request_id":"snapshot-v3","operation":{"operation":"snapshot"}}}
+{"protocol_version":3,"authentication_token":"","request":{"kind":"administration","request_id":"validate-v3","operation":{"operation":"validate"}}}
+{"protocol_version":3,"authentication_token":"","request":{"kind":"administration","request_id":"backup-v3","operation":{"operation":"backup","name":"backup-001"}}}
+{"protocol_version":3,"authentication_token":"","request":{"kind":"administration","request_id":"policy-status-v3","operation":{"operation":"authorization_policy_status"}}}
+{"protocol_version":3,"authentication_token":"","request":{"kind":"administration","request_id":"replace-policy-v3","operation":{"operation":"replace_authorization_policy","expected_generation":7,"principals":[{"principal":"0000000000000000000000000000000000000000000000000000000000000000","role":"operator","max_concurrent_requests":4,"max_requests_per_window":100,"request_window_millis":10000,"max_results_per_request":100,"max_response_bytes_per_request":1048576}]}}}
+{"protocol_version":3,"authentication_token":"","request":{"kind":"administration","request_id":"revoke-principal-v3","operation":{"operation":"revoke_principal","expected_generation":8,"principal":"1111111111111111111111111111111111111111111111111111111111111111"}}}

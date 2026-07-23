@@ -1,0 +1,4 @@
+{"protocol_version":3,"response":{"kind":"health","request_id":"health-v3","healthy":true}}
+{"protocol_version":3,"response":{"kind":"liveness","request_id":"liveness-v3","live":true,"lifecycle":"poisoned"}}
+{"protocol_version":3,"response":{"kind":"readiness","request_id":"readiness-v3","ready":true,"lifecycle":"ready"}}
+{"protocol_version":3,"response":{"kind":"cancelled","request_id":"execute-v3"}}
