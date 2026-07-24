@@ -6,6 +6,7 @@
 //! requests use the request version. Errors produced before a version can be
 //! accepted use [`CURRENT_PROTOCOL_VERSION`].
 
+mod openmetrics;
 pub mod security;
 
 use std::{
