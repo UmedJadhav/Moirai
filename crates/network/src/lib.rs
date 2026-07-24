@@ -1001,6 +1001,10 @@ impl PolicyUpdateEntry {
             entry: security::PolicyEntry::new(principal, role, limits),
         })
     }
+
+    fn into_entry(self) -> security::PolicyEntry {
+        self.entry
+    }
 }
 
 #[derive(Serialize)]
@@ -2718,35 +2722,16 @@ fn handle_administration<S: KeyValueStore>(
             | AdministrationRequest::ReplaceAuthorizationPolicy { .. }
             | AdministrationRequest::RevokePrincipal { .. }
     ) {
-        // Course: live policy administration arrives in the next lesson;
-        // until then the admitted request reports the operation unavailable.
-        record_terminal_audit(
+        return handle_policy_administration(
+            stream,
+            context,
+            protocol_version,
+            request_id,
+            operation,
+            action,
             controls,
             principal,
-            action,
-            AuditOutcome::Failed,
-            request_id,
-        )?;
-        let delivery = write_response_frame(
-            stream,
-            protocol_version,
-            &ResponseFrame::Error {
-                request_id: Some(request_id.to_owned()),
-                code: StatusCode::Unavailable,
-                message: "administrative operation is unavailable".to_owned(),
-            },
-            context.config.max_message_bytes,
         );
-        reconcile_response_delivery(
-            delivery,
-            controls,
-            action,
-            AuditOutcome::Failed,
-            request_id,
-            None,
-            None,
-        )?;
-        return Ok(RequestTerminalOutcome::Rejected);
     }
     let Some(administration) = context.administration else {
         record_terminal_audit_with_correlations(
@@ -2907,6 +2892,155 @@ fn handle_administration<S: KeyValueStore>(
                 audit_outcome,
                 request_id,
                 operation_id,
+                None,
+            )?;
+            Ok(RequestTerminalOutcome::Rejected)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn handle_policy_administration<S: KeyValueStore>(
+    stream: &mut dyn TransportIo,
+    context: &RequestContext<'_, S>,
+    protocol_version: ProtocolVersion,
+    request_id: &str,
+    operation: AdministrationRequest,
+    action: AuditAction,
+    controls: &SecureRequestControls,
+    principal: &CertificatePrincipal,
+) -> Result<RequestTerminalOutcome, NetworkError> {
+    let result = match operation {
+        AdministrationRequest::AuthorizationPolicyStatus {} => {
+            controls.authorization.generation().map(|generation| {
+                AdministrationResponse::AuthorizationPolicyStatus {
+                    generation,
+                    principals: controls.authorization.state_entries(),
+                }
+            })
+        }
+        AdministrationRequest::ReplaceAuthorizationPolicy {
+            expected_generation,
+            principals,
+        } => {
+            if principals.len() > MAX_POLICY_UPDATE_PRINCIPALS {
+                Err(security::AuthorizationError::TooManyPrincipals)
+            } else {
+                security::AuthorizationPolicy::new(
+                    principals.into_iter().map(PolicyUpdateEntry::into_entry),
+                )
+                .and_then(|policy| {
+                    controls
+                        .authorization
+                        .replace_policy(expected_generation, policy)
+                })
+                .map(|mutation| {
+                    AdministrationResponse::ReplaceAuthorizationPolicy {
+                        generation: mutation.generation(),
+                        principals: mutation.configured_principals(),
+                    }
+                })
+            }
+        }
+        AdministrationRequest::RevokePrincipal {
+            expected_generation,
+            principal,
+        } => controls
+            .authorization
+            .revoke_principal(expected_generation, &principal)
+            .map(|mutation| AdministrationResponse::RevokePrincipal {
+                generation: mutation.generation(),
+                principals: mutation.configured_principals(),
+            }),
+        AdministrationRequest::Status {}
+        | AdministrationRequest::Drain {}
+        | AdministrationRequest::Snapshot {}
+        | AdministrationRequest::Validate {}
+        | AdministrationRequest::Backup { .. } => {
+            return Err(NetworkError::InvalidConfiguration);
+        }
+    };
+    match result {
+        Ok(response) => {
+            record_terminal_audit(
+                controls,
+                principal,
+                action,
+                AuditOutcome::Succeeded,
+                request_id,
+            )?;
+            let delivery = write_response_frame(
+                stream,
+                protocol_version,
+                &ResponseFrame::Administration {
+                    request_id: request_id.to_owned(),
+                    result: response,
+                },
+                context.config.max_message_bytes,
+            );
+            reconcile_response_delivery(
+                delivery,
+                controls,
+                action,
+                AuditOutcome::Succeeded,
+                request_id,
+                None,
+                None,
+            )?;
+            Ok(RequestTerminalOutcome::Success)
+        }
+        Err(error) => {
+            let code = match error {
+                security::AuthorizationError::SynchronizationUnavailable
+                | security::AuthorizationError::PolicyGenerationExhausted
+                | security::AuthorizationError::PolicyPersistenceUnavailable => {
+                    StatusCode::Internal
+                }
+                security::AuthorizationError::DuplicatePrincipal
+                | security::AuthorizationError::EmptyPolicy
+                | security::AuthorizationError::TooManyPrincipals
+                | security::AuthorizationError::PolicyRequiresOperator
+                | security::AuthorizationError::PolicyLimitOutOfRange
+                | security::AuthorizationError::PolicyGenerationMismatch
+                | security::AuthorizationError::InvalidPersistedPolicy
+                | security::AuthorizationError::InvalidRequestWindow
+                | security::AuthorizationError::ResponseByteLimitTooSmall
+                | security::AuthorizationError::UnknownPrincipal
+                | security::AuthorizationError::OperationDenied
+                | security::AuthorizationError::ConcurrentRequestLimitExceeded
+                | security::AuthorizationError::RequestRateLimitExceeded
+                | security::AuthorizationError::ResultLimitExceeded
+                | security::AuthorizationError::ResponseByteLimitExceeded
+                | security::AuthorizationError::ClockMovedBackwards => StatusCode::InvalidArgument,
+            };
+            record_terminal_audit(
+                controls,
+                principal,
+                action,
+                AuditOutcome::Failed,
+                request_id,
+            )?;
+            let delivery = write_response_frame(
+                stream,
+                protocol_version,
+                &ResponseFrame::Error {
+                    request_id: Some(request_id.to_owned()),
+                    code,
+                    message: if code == StatusCode::Internal {
+                        "authorization policy update failed".to_owned()
+                    } else {
+                        "authorization policy request is invalid".to_owned()
+                    },
+                },
+                context.config.max_message_bytes,
+            );
+            reconcile_response_delivery(
+                delivery,
+                controls,
+                action,
+                AuditOutcome::Failed,
+                request_id,
+                None,
                 None,
             )?;
             Ok(RequestTerminalOutcome::Rejected)
@@ -5468,6 +5602,45 @@ mod tests {
             first,
             backup_operation_id(ProtocolVersion::V4, &backup, "backup-2")
         );
+    }
+
+    #[test]
+    fn stage_policy_revocation_bumps_generation_and_is_audited() {
+        let (principal, audit, controls) = test_controls(security::Role::Operator);
+        let router = QueryRouter::new(MemoryStore::new());
+        let config = ServerConfig::default();
+        let cancelled = CancellationRegistry::default();
+        let state = ServiceState::new(ServiceLifecycle::Ready);
+        let observer = Observer::default();
+        let context = stage_context(
+            &router, &config, &cancelled, &state, principal, &controls, &observer,
+        );
+        let generation = controls.authorization.generation().expect("generation");
+        let mut stream = io::Cursor::new(Vec::new());
+
+        let outcome = dispatch_request(
+            &mut stream,
+            ProtocolVersion::V4,
+            Request::Administration {
+                request_id: "stale-revoke".to_owned(),
+                operation: AdministrationRequest::RevokePrincipal {
+                    expected_generation: generation + 1,
+                    principal: CertificatePrincipal::from_fingerprint([0x07; 32]),
+                },
+            },
+            &context,
+        )
+        .expect("dispatch");
+
+        assert_eq!(outcome, RequestTerminalOutcome::Rejected);
+        assert_eq!(
+            controls.authorization.generation().expect("generation"),
+            generation
+        );
+        let events = audit.events.lock().expect("events");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].action(), AuditAction::PrincipalRevocation);
+        assert_ne!(events[1].outcome(), AuditOutcome::Succeeded);
     }
 
     #[test]
