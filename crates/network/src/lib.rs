@@ -27,6 +27,7 @@ use moirai_observability::{
     Observer, Operation as ObservationOperation, Outcome as ObservationOutcome, SpanGuard,
     SpanName, SpanOutcome, SpanSpec, Subject, current_correlation, duration_micros,
 };
+use moirai_query_language::{Statement, StatementKind, parse};
 use moirai_query_router::{QueryResult, QueryRouter, RouterError};
 use moirai_security_audit::{
     Action as AuditAction, Actor as AuditActor, ArtifactId, AuditEvent, AuditSink,
@@ -2612,15 +2613,7 @@ fn dispatch_request<S: KeyValueStore>(
         }
         Request::Execute { request_id, query } => {
             if context.controls.is_some() {
-                // Course: audited query execution arrives in the next lesson;
-                // until then controlled listeners fail closed for queries.
-                write_permission_denied(
-                    stream,
-                    protocol_version,
-                    &request_id,
-                    context.config.max_message_bytes,
-                )?;
-                Ok(RequestTerminalOutcome::Rejected)
+                handle_controlled_execute(stream, context, protocol_version, request_id, &query)
             } else {
                 handle_execute(stream, context, protocol_version, request_id, &query)
             }
@@ -2939,6 +2932,456 @@ fn handle_execute<S: KeyValueStore>(
     result
 }
 
+#[allow(clippy::too_many_lines)]
+fn handle_controlled_execute<S: KeyValueStore>(
+    stream: &mut dyn TransportIo,
+    context: &RequestContext<'_, S>,
+    protocol_version: ProtocolVersion,
+    request_id: String,
+    query: &str,
+) -> Result<RequestTerminalOutcome, NetworkError> {
+    let statement = match parse(query) {
+        Ok(statement) => statement,
+        Err(error) => {
+            write_response_frame(
+                stream,
+                protocol_version,
+                &ResponseFrame::Error {
+                    request_id: Some(request_id),
+                    code: StatusCode::InvalidArgument,
+                    message: error.to_string(),
+                },
+                context.config.max_message_bytes,
+            )?;
+            return Ok(RequestTerminalOutcome::Rejected);
+        }
+    };
+    let (operation, action) = classify_statement(&statement);
+    let Some(permit) = authorize_controlled(context, operation, action, &request_id, None)? else {
+        return Err(NetworkError::InvalidConfiguration);
+    };
+    let controls = context.controls.ok_or(NetworkError::InvalidConfiguration)?;
+    let principal = context
+        .principal
+        .ok_or(NetworkError::PeerAuthenticationFailed)?;
+    if operation == security::Operation::WriteQuery {
+        let minimum = result_frames(&request_id, Vec::new(), context.config.stream_chunk_size);
+        let minimum_frame = minimum.first().ok_or(NetworkError::InvalidConfiguration)?;
+        let payload = encode_response_frame(
+            protocol_version,
+            minimum_frame,
+            context.config.max_message_bytes,
+        )?;
+        if permit
+            .check_response_bytes(security::ResponseByteCount::new(
+                FRAME_HEADER_BYTES.saturating_add(payload.len()),
+            ))
+            .is_err()
+        {
+            record_terminal_audit(
+                controls,
+                &principal,
+                action,
+                AuditOutcome::ResourceExhausted,
+                &request_id,
+            )?;
+            let delivery = write_resource_exhausted(
+                stream,
+                protocol_version,
+                &request_id,
+                context.config.max_message_bytes,
+            );
+            reconcile_response_delivery(
+                delivery,
+                controls,
+                action,
+                AuditOutcome::ResourceExhausted,
+                &request_id,
+                None,
+                None,
+            )?;
+            return Ok(RequestTerminalOutcome::Rejected);
+        }
+    }
+    let _service_guard = match context.state.admit_request(context.observer) {
+        Ok(guard) => guard,
+        Err(NetworkError::ServiceUnavailable) => {
+            record_terminal_audit(
+                controls,
+                &principal,
+                action,
+                AuditOutcome::Failed,
+                &request_id,
+            )?;
+            let delivery = write_response_frame(
+                stream,
+                protocol_version,
+                &ResponseFrame::Error {
+                    request_id: Some(request_id.clone()),
+                    code: StatusCode::Unavailable,
+                    message: "service is not ready".to_owned(),
+                },
+                context.config.max_message_bytes,
+            );
+            reconcile_response_delivery(
+                delivery,
+                controls,
+                action,
+                AuditOutcome::Failed,
+                &request_id,
+                None,
+                None,
+            )?;
+            return Ok(RequestTerminalOutcome::Rejected);
+        }
+        Err(error) => return Err(error),
+    };
+    let token = Arc::new(AtomicBool::new(false));
+    {
+        let mut registry = context
+            .cancelled
+            .lock()
+            .map_err(|_| NetworkError::LockPoisoned)?;
+        match registry.entry(request_id.clone()) {
+            Entry::Vacant(entry) => {
+                entry.insert(CancellationEntry {
+                    token: token.clone(),
+                    principal: Some(principal),
+                });
+            }
+            Entry::Occupied(_) => {
+                record_terminal_audit(
+                    controls,
+                    &principal,
+                    action,
+                    AuditOutcome::Failed,
+                    &request_id,
+                )?;
+                let delivery = write_response_frame(
+                    stream,
+                    protocol_version,
+                    &ResponseFrame::Error {
+                        request_id: Some(request_id.clone()),
+                        code: StatusCode::InvalidArgument,
+                        message: "request identifier is already active".to_owned(),
+                    },
+                    context.config.max_message_bytes,
+                );
+                reconcile_response_delivery(
+                    delivery,
+                    controls,
+                    action,
+                    AuditOutcome::Failed,
+                    &request_id,
+                    None,
+                    None,
+                )?;
+                return Ok(RequestTerminalOutcome::Rejected);
+            }
+        }
+    }
+    let result = handle_registered_controlled_execute(
+        stream,
+        context.router,
+        context.config,
+        &token,
+        protocol_version,
+        &request_id,
+        &statement,
+        &permit,
+        controls,
+        &principal,
+        operation,
+        action,
+    );
+    context
+        .cancelled
+        .lock()
+        .map_err(|_| NetworkError::LockPoisoned)?
+        .remove(&request_id);
+    result
+}
+
+fn classify_statement(statement: &Statement) -> (security::Operation, AuditAction) {
+    match &statement.kind {
+        StatementKind::Select { .. }
+        | StatementKind::Neighbors { .. }
+        | StatementKind::Similar { .. }
+        | StatementKind::SpatialIntersects { .. }
+        | StatementKind::FindNode { .. }
+        | StatementKind::Explain(_) => (security::Operation::ReadQuery, AuditAction::Read),
+        StatementKind::CreateTable { .. }
+        | StatementKind::Insert { .. }
+        | StatementKind::NodeCreate { .. }
+        | StatementKind::EdgeCreate { .. }
+        | StatementKind::EmbedStore { .. } => (security::Operation::WriteQuery, AuditAction::Write),
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn handle_registered_controlled_execute<S: KeyValueStore>(
+    stream: &mut dyn TransportIo,
+    router: &QueryRouter<S>,
+    config: &ServerConfig,
+    cancelled: &AtomicBool,
+    protocol_version: ProtocolVersion,
+    request_id: &str,
+    statement: &Statement,
+    permit: &security::AdmissionPermit,
+    controls: &SecureRequestControls,
+    principal: &CertificatePrincipal,
+    operation: security::Operation,
+    action: AuditAction,
+) -> Result<RequestTerminalOutcome, NetworkError> {
+    if cancelled.load(Ordering::Acquire) {
+        record_terminal_audit(
+            controls,
+            principal,
+            action,
+            AuditOutcome::Failed,
+            request_id,
+        )?;
+        let delivery = write_response_frame(
+            stream,
+            protocol_version,
+            &ResponseFrame::Cancelled {
+                request_id: request_id.to_owned(),
+            },
+            config.max_message_bytes,
+        );
+        reconcile_response_delivery(
+            delivery,
+            controls,
+            action,
+            AuditOutcome::Failed,
+            request_id,
+            None,
+            None,
+        )?;
+        return Ok(RequestTerminalOutcome::Cancelled);
+    }
+    let result = match router.execute(statement) {
+        Ok(result) => result,
+        Err(error) => {
+            let (code, message) = map_router_error(&error);
+            record_terminal_audit(
+                controls,
+                principal,
+                action,
+                AuditOutcome::Failed,
+                request_id,
+            )?;
+            let delivery = write_response_frame(
+                stream,
+                protocol_version,
+                &ResponseFrame::Error {
+                    request_id: Some(request_id.to_owned()),
+                    code,
+                    message,
+                },
+                config.max_message_bytes,
+            );
+            reconcile_response_delivery(
+                delivery,
+                controls,
+                action,
+                AuditOutcome::Failed,
+                request_id,
+                None,
+                None,
+            )?;
+            return Ok(router_error_outcome(code));
+        }
+    };
+    if operation == security::Operation::ReadQuery && cancelled.load(Ordering::Acquire) {
+        record_terminal_audit(
+            controls,
+            principal,
+            action,
+            AuditOutcome::Failed,
+            request_id,
+        )?;
+        let delivery = write_response_frame(
+            stream,
+            protocol_version,
+            &ResponseFrame::Cancelled {
+                request_id: request_id.to_owned(),
+            },
+            config.max_message_bytes,
+        );
+        reconcile_response_delivery(
+            delivery,
+            controls,
+            action,
+            AuditOutcome::Failed,
+            request_id,
+            None,
+            None,
+        )?;
+        return Ok(RequestTerminalOutcome::Cancelled);
+    }
+    let items = wire_items(result);
+    if items.len() > config.max_results {
+        record_terminal_audit(
+            controls,
+            principal,
+            action,
+            AuditOutcome::ResourceExhausted,
+            request_id,
+        )?;
+        let delivery = write_resource_exhausted(
+            stream,
+            protocol_version,
+            request_id,
+            config.max_message_bytes,
+        );
+        reconcile_response_delivery(
+            delivery,
+            controls,
+            action,
+            AuditOutcome::ResourceExhausted,
+            request_id,
+            None,
+            None,
+        )?;
+        return Ok(RequestTerminalOutcome::Rejected);
+    }
+    if permit
+        .check_result_count(security::ResultCount::new(items.len()))
+        .is_err()
+    {
+        record_terminal_audit(
+            controls,
+            principal,
+            action,
+            AuditOutcome::ResourceExhausted,
+            request_id,
+        )?;
+        let delivery = write_resource_exhausted(
+            stream,
+            protocol_version,
+            request_id,
+            config.max_message_bytes,
+        );
+        reconcile_response_delivery(
+            delivery,
+            controls,
+            action,
+            AuditOutcome::ResourceExhausted,
+            request_id,
+            None,
+            None,
+        )?;
+        return Ok(RequestTerminalOutcome::Rejected);
+    }
+
+    let (encoded, total_bytes) = match encode_result_stream(
+        protocol_version,
+        request_id,
+        items,
+        config,
+        MAX_RESPONSE_STREAM_BYTES,
+    ) {
+        Ok(encoded) => encoded,
+        Err(NetworkError::FrameTooLarge { .. } | NetworkError::ResponseStreamTooLarge { .. }) => {
+            record_terminal_audit(
+                controls,
+                principal,
+                action,
+                AuditOutcome::ResourceExhausted,
+                request_id,
+            )?;
+            let delivery = write_resource_exhausted(
+                stream,
+                protocol_version,
+                request_id,
+                config.max_message_bytes,
+            );
+            reconcile_response_delivery(
+                delivery,
+                controls,
+                action,
+                AuditOutcome::ResourceExhausted,
+                request_id,
+                None,
+                None,
+            )?;
+            return Ok(RequestTerminalOutcome::Rejected);
+        }
+        Err(error) => return Err(error),
+    };
+    if permit
+        .check_response_bytes(security::ResponseByteCount::new(total_bytes))
+        .is_err()
+    {
+        record_terminal_audit(
+            controls,
+            principal,
+            action,
+            AuditOutcome::ResourceExhausted,
+            request_id,
+        )?;
+        let delivery = write_resource_exhausted(
+            stream,
+            protocol_version,
+            request_id,
+            config.max_message_bytes,
+        );
+        reconcile_response_delivery(
+            delivery,
+            controls,
+            action,
+            AuditOutcome::ResourceExhausted,
+            request_id,
+            None,
+            None,
+        )?;
+        return Ok(RequestTerminalOutcome::Rejected);
+    }
+
+    record_terminal_audit(
+        controls,
+        principal,
+        action,
+        AuditOutcome::Succeeded,
+        request_id,
+    )?;
+
+    for payload in encoded {
+        if cancelled.load(Ordering::Acquire) {
+            let result = write_response_frame(
+                stream,
+                protocol_version,
+                &ResponseFrame::Cancelled {
+                    request_id: request_id.to_owned(),
+                },
+                config.max_message_bytes,
+            );
+            reconcile_response_delivery(
+                result,
+                controls,
+                action,
+                AuditOutcome::Succeeded,
+                request_id,
+                None,
+                None,
+            )?;
+            return Ok(RequestTerminalOutcome::Cancelled);
+        }
+        let result = write_encoded_frame(stream, &payload);
+        reconcile_response_delivery(
+            result,
+            controls,
+            action,
+            AuditOutcome::Succeeded,
+            request_id,
+            None,
+            None,
+        )?;
+    }
+    Ok(RequestTerminalOutcome::Success)
+}
+
 fn record_terminal_audit(
     controls: &SecureRequestControls,
     principal: &CertificatePrincipal,
@@ -3049,6 +3492,28 @@ fn reconcile_response_delivery<T>(
         )?;
     }
     result
+}
+
+fn result_frames(request_id: &str, items: Vec<WireItem>, chunk_size: usize) -> Vec<ResponseFrame> {
+    if items.is_empty() {
+        return vec![ResponseFrame::Chunk {
+            request_id: request_id.to_owned(),
+            sequence: 0,
+            items,
+            done: true,
+        }];
+    }
+    let chunk_count = items.len().div_ceil(chunk_size);
+    items
+        .chunks(chunk_size)
+        .enumerate()
+        .map(|(sequence, chunk)| ResponseFrame::Chunk {
+            request_id: request_id.to_owned(),
+            sequence,
+            items: chunk.to_vec(),
+            done: sequence + 1 == chunk_count,
+        })
+        .collect()
 }
 
 fn write_resource_exhausted(
@@ -4341,6 +4806,53 @@ mod tests {
         assert_eq!(frames.len(), 2);
     }
 
+    #[test]
+    fn committed_mutation_with_failed_response_is_durably_classified() {
+        let (principal, audit, controls) = test_controls(security::Role::Writer);
+        let router = QueryRouter::new(MemoryStore::new());
+        router
+            .execute_text("CREATE TABLE records (value INTEGER NOT NULL)")
+            .expect("schema");
+        let statement = parse("INSERT INTO records (value) VALUES (7)").expect("statement");
+        let permit = controls
+            .authorization
+            .admit(&principal, security::Operation::WriteQuery)
+            .expect("permit");
+        let mut stream = FailingWrite;
+
+        assert!(matches!(
+            handle_registered_controlled_execute(
+                &mut stream,
+                &router,
+                &ServerConfig::default(),
+                &AtomicBool::new(false),
+                ProtocolVersion::V4,
+                "lost-mutation-response",
+                &statement,
+                &permit,
+                &controls,
+                &principal,
+                security::Operation::WriteQuery,
+                AuditAction::Write,
+            ),
+            Err(NetworkError::Io(_))
+        ));
+        assert!(matches!(
+            router
+                .execute_text("SELECT * FROM records")
+                .expect("inspect mutation"),
+            QueryResult::Rows(rows) if rows.len() == 1
+        ));
+        let records = audit.reconciliation.lock().expect("reconciliation");
+        assert_eq!(records.len(), 1);
+        assert_eq!(
+            records[0].boundary(),
+            ReconciliationBoundary::ResponseDeliveryFailed
+        );
+        assert_eq!(records[0].action(), AuditAction::Write);
+        assert_eq!(records[0].outcome(), AuditOutcome::Succeeded);
+    }
+
     fn stage_context<'a>(
         router: &'a QueryRouter<MemoryStore>,
         config: &'a ServerConfig,
@@ -4540,6 +5052,28 @@ mod tests {
             records[0].boundary(),
             ReconciliationBoundary::ResponseDeliveryFailed
         );
+    }
+
+    #[test]
+    fn stage_statements_are_classified_by_durable_effect() {
+        for (query, expected) in [
+            ("SELECT * FROM records", security::Operation::ReadQuery),
+            (
+                "EXPLAIN SELECT * FROM records",
+                security::Operation::ReadQuery,
+            ),
+            (
+                "CREATE TABLE records (value INTEGER NOT NULL)",
+                security::Operation::WriteQuery,
+            ),
+            (
+                "INSERT INTO records (value) VALUES (7)",
+                security::Operation::WriteQuery,
+            ),
+        ] {
+            let statement = parse(query).expect("statement");
+            assert_eq!(classify_statement(&statement).0, expected, "{query}");
+        }
     }
 
     #[test]

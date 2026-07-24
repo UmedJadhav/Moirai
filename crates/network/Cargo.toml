@@ -10,6 +10,7 @@ description = "Bounded authenticated request and streaming protocol for Moirai"
 [dependencies]
 moirai-query-router.workspace = true
 moirai-observability.workspace = true
+moirai-query-language.workspace = true
 moirai-security-audit.workspace = true
 moirai-core-types.workspace = true
 moirai-tensor-store.workspace = true
