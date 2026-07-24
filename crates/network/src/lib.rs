@@ -42,6 +42,7 @@ use thiserror::Error;
 
 const FRAME_HEADER_BYTES: usize = 4;
 const MIN_MESSAGE_BYTES: usize = 512;
+const BACKUP_OPERATION_ID_DOMAIN: &[u8] = b"moirai-backup-operation-v1\0";
 /// Maximum encoded bytes in a complete query response, including frame headers.
 pub const MAX_RESPONSE_STREAM_BYTES: usize = 16 * 1024 * 1024;
 type CancellationRegistry = Mutex<BTreeMap<String, CancellationEntry>>;
@@ -1645,6 +1646,7 @@ pub fn start_server_with_state_and_observer<S: KeyValueStore>(
         state,
         ListenerTransport::Plaintext,
         observer,
+        None,
     )
 }
 
@@ -1714,6 +1716,7 @@ pub fn start_tls_server_with_state_and_observer<S: KeyValueStore>(
         state,
         ListenerTransport::Tls(tls),
         observer,
+        None,
     )
 }
 
@@ -1780,9 +1783,34 @@ pub fn start_controlled_tls_server_with_state_and_observer<S: KeyValueStore>(
     controls: SecureRequestControls,
     observer: Observer,
 ) -> Result<ServerHandle, NetworkError> {
-    // Course: the administrative variant of this entry point arrives with
-    // the administration lesson; until then controlled listeners serve
-    // queries, probes, and cancellation only.
+    start_controlled_tls_server_with_administration(
+        router, address, config, state, tls, controls, observer, None,
+    )
+}
+
+/// Starts a controlled TLS service with an injected administrative boundary.
+///
+/// Passing `None` keeps the protocol-v3 administrative request shapes
+/// unavailable. Administrative requests are never wired into plaintext or
+/// mutually authenticated listeners that lack deny-by-default controls.
+///
+/// # Errors
+///
+/// Returns an error for invalid limits, address resolution, or listener setup.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the secure listener receives explicit transport, policy, lifecycle, observation, and administration dependencies"
+)]
+pub fn start_controlled_tls_server_with_administration<S: KeyValueStore>(
+    router: QueryRouter<S>,
+    address: impl ToSocketAddrs,
+    config: ServerConfig,
+    state: ServiceState,
+    tls: ReloadableServerTlsConfig,
+    controls: SecureRequestControls,
+    observer: Observer,
+    administration: Option<Arc<dyn Administration>>,
+) -> Result<ServerHandle, NetworkError> {
     start_listener(
         router,
         address,
@@ -1790,6 +1818,7 @@ pub fn start_controlled_tls_server_with_state_and_observer<S: KeyValueStore>(
         state,
         ListenerTransport::ControlledTls(tls, controls),
         observer,
+        administration,
     )
 }
 
@@ -1829,6 +1858,7 @@ fn start_listener<S: KeyValueStore>(
     state: ServiceState,
     transport: ListenerTransport,
     observer: Observer,
+    administration: Option<Arc<dyn Administration>>,
 ) -> Result<ServerHandle, NetworkError> {
     validate_config(&config, transport.is_tls())?;
     let listener = TcpListener::bind(address)?;
@@ -1878,6 +1908,7 @@ fn start_listener<S: KeyValueStore>(
                         let cancelled = cancelled.clone();
                         let worker_state = listener_state.clone();
                         let worker_observer = observer.clone();
+                        let worker_administration = administration.clone();
                         let connection_guard = ConnectionGuard::new(
                             listener_connections.clone(),
                             worker_observer.clone(),
@@ -1894,6 +1925,7 @@ fn start_listener<S: KeyValueStore>(
                                     &worker_state,
                                     connection_transport,
                                     &worker_observer,
+                                    worker_administration.as_deref(),
                                 );
                             });
                         if let Ok(worker) = spawned {
@@ -2024,6 +2056,7 @@ struct RequestContext<'a, S> {
     state: &'a ServiceState,
     principal: Option<CertificatePrincipal>,
     controls: Option<&'a SecureRequestControls>,
+    administration: Option<&'a dyn Administration>,
     observer: &'a Observer,
 }
 
@@ -2193,6 +2226,10 @@ impl Write for DeadlineIo<'_> {
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the connection boundary receives explicit transport, policy, lifecycle, identity, observation, and administration dependencies"
+)]
 fn handle_connection<S: KeyValueStore>(
     mut stream: TcpStream,
     router: &QueryRouter<S>,
@@ -2201,6 +2238,7 @@ fn handle_connection<S: KeyValueStore>(
     state: &ServiceState,
     transport: ConnectionTransport,
     observer: &Observer,
+    administration: Option<&dyn Administration>,
 ) -> Result<(), NetworkError> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(config.read_timeout))?;
@@ -2215,6 +2253,7 @@ fn handle_connection<S: KeyValueStore>(
             None,
             None,
             observer,
+            administration,
         ),
         ConnectionTransport::Tls(reloadable, controls) => {
             let tls = reloadable.snapshot()?;
@@ -2252,6 +2291,7 @@ fn handle_connection<S: KeyValueStore>(
                 Some(principal),
                 controls.as_ref(),
                 observer,
+                administration,
             );
             secured.conn.send_close_notify();
             let _ = secured.conn.complete_io(&mut secured.sock);
@@ -2274,6 +2314,7 @@ fn handle_protocol_connection<S: KeyValueStore>(
     principal: Option<CertificatePrincipal>,
     controls: Option<&SecureRequestControls>,
     observer: &Observer,
+    administration: Option<&dyn Administration>,
 ) -> Result<(), NetworkError> {
     let Some(request) = read_request(stream, config, principal.as_ref(), controls)? else {
         return Ok(());
@@ -2377,6 +2418,7 @@ fn handle_protocol_connection<S: KeyValueStore>(
             state,
             principal,
             controls,
+            administration,
             observer,
         },
     );
@@ -2618,14 +2660,254 @@ fn dispatch_request<S: KeyValueStore>(
                 handle_execute(stream, context, protocol_version, request_id, &query)
             }
         }
-        // Course: administrative dispatch lands with the administration
-        // lesson; until then every peer is refused as an unauthorized caller.
-        Request::Administration { request_id, .. } => {
-            write_permission_denied(
+        Request::Administration {
+            request_id,
+            operation,
+        } => handle_administration(stream, context, protocol_version, &request_id, operation),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn handle_administration<S: KeyValueStore>(
+    stream: &mut dyn TransportIo,
+    context: &RequestContext<'_, S>,
+    protocol_version: ProtocolVersion,
+    request_id: &str,
+    operation: AdministrationRequest,
+) -> Result<RequestTerminalOutcome, NetworkError> {
+    let (authorization_operation, action) = match &operation {
+        AdministrationRequest::Status {} => (security::Operation::Admin, AuditAction::Probe),
+        AdministrationRequest::Drain {} => (security::Operation::Admin, AuditAction::Drain),
+        AdministrationRequest::Snapshot {} => (security::Operation::Admin, AuditAction::Write),
+        AdministrationRequest::Validate {} => (security::Operation::Admin, AuditAction::Read),
+        AdministrationRequest::Backup { .. } => (security::Operation::Admin, AuditAction::Backup),
+        AdministrationRequest::AuthorizationPolicyStatus {}
+        | AdministrationRequest::ReplaceAuthorizationPolicy { .. } => {
+            (security::Operation::Admin, AuditAction::AuthorizationPolicy)
+        }
+        AdministrationRequest::RevokePrincipal { .. } => {
+            (security::Operation::Admin, AuditAction::PrincipalRevocation)
+        }
+    };
+    if context.controls.is_none() || context.principal.is_none() {
+        write_permission_denied(
+            stream,
+            protocol_version,
+            request_id,
+            context.config.max_message_bytes,
+        )?;
+        return Ok(RequestTerminalOutcome::Rejected);
+    }
+    let operation_id = backup_operation_id(protocol_version, &operation, request_id);
+    let _permit = authorize_controlled(
+        context,
+        authorization_operation,
+        action,
+        request_id,
+        operation_id,
+    )?
+    .ok_or(NetworkError::InvalidConfiguration)?;
+    let controls = context.controls.ok_or(NetworkError::InvalidConfiguration)?;
+    let principal = context
+        .principal
+        .as_ref()
+        .ok_or(NetworkError::PeerAuthenticationFailed)?;
+    if matches!(
+        &operation,
+        AdministrationRequest::AuthorizationPolicyStatus {}
+            | AdministrationRequest::ReplaceAuthorizationPolicy { .. }
+            | AdministrationRequest::RevokePrincipal { .. }
+    ) {
+        // Course: live policy administration arrives in the next lesson;
+        // until then the admitted request reports the operation unavailable.
+        record_terminal_audit(
+            controls,
+            principal,
+            action,
+            AuditOutcome::Failed,
+            request_id,
+        )?;
+        let delivery = write_response_frame(
+            stream,
+            protocol_version,
+            &ResponseFrame::Error {
+                request_id: Some(request_id.to_owned()),
+                code: StatusCode::Unavailable,
+                message: "administrative operation is unavailable".to_owned(),
+            },
+            context.config.max_message_bytes,
+        );
+        reconcile_response_delivery(
+            delivery,
+            controls,
+            action,
+            AuditOutcome::Failed,
+            request_id,
+            None,
+            None,
+        )?;
+        return Ok(RequestTerminalOutcome::Rejected);
+    }
+    let Some(administration) = context.administration else {
+        record_terminal_audit_with_correlations(
+            controls,
+            principal,
+            action,
+            AuditOutcome::Failed,
+            request_id,
+            operation_id,
+            None,
+        )?;
+        let delivery = write_response_frame(
+            stream,
+            protocol_version,
+            &ResponseFrame::Error {
+                request_id: Some(request_id.to_owned()),
+                code: StatusCode::Unavailable,
+                message: "administrative operation is unavailable".to_owned(),
+            },
+            context.config.max_message_bytes,
+        );
+        reconcile_response_delivery(
+            delivery,
+            controls,
+            action,
+            AuditOutcome::Failed,
+            request_id,
+            operation_id,
+            None,
+        )?;
+        return Ok(RequestTerminalOutcome::Rejected);
+    };
+    match administration.execute(operation) {
+        Ok(mut result) => {
+            let artifact_id = match &result {
+                AdministrationResponse::Backup { artifact_id, .. } => *artifact_id,
+                _ => None,
+            };
+            if operation_id.is_some() && artifact_id.is_none() {
+                record_terminal_audit_with_correlations(
+                    controls,
+                    principal,
+                    action,
+                    AuditOutcome::Failed,
+                    request_id,
+                    operation_id,
+                    None,
+                )?;
+                let delivery = write_response_frame(
+                    stream,
+                    protocol_version,
+                    &ResponseFrame::Error {
+                        request_id: Some(request_id.to_owned()),
+                        code: StatusCode::Internal,
+                        message: "administrative operation failed".to_owned(),
+                    },
+                    context.config.max_message_bytes,
+                );
+                reconcile_response_delivery(
+                    delivery,
+                    controls,
+                    action,
+                    AuditOutcome::Failed,
+                    request_id,
+                    operation_id,
+                    None,
+                )?;
+                return Ok(RequestTerminalOutcome::Rejected);
+            }
+            record_terminal_audit_with_correlations(
+                controls,
+                principal,
+                action,
+                AuditOutcome::Succeeded,
+                request_id,
+                operation_id,
+                artifact_id,
+            )?;
+            if let AdministrationResponse::Backup {
+                operation_id: response_operation_id,
+                artifact_id: response_artifact_id,
+                ..
+            } = &mut result
+            {
+                if protocol_version >= ProtocolVersion::V4 {
+                    *response_operation_id = operation_id;
+                } else {
+                    *response_operation_id = None;
+                    *response_artifact_id = None;
+                }
+            }
+            let delivery = write_response_frame(
                 stream,
                 protocol_version,
-                &request_id,
+                &ResponseFrame::Administration {
+                    request_id: request_id.to_owned(),
+                    result,
+                },
                 context.config.max_message_bytes,
+            );
+            reconcile_response_delivery(
+                delivery,
+                controls,
+                action,
+                AuditOutcome::Succeeded,
+                request_id,
+                operation_id,
+                artifact_id,
+            )?;
+            Ok(RequestTerminalOutcome::Success)
+        }
+        Err(error) => {
+            let (code, message, audit_outcome) = match error {
+                AdministrationError::Busy => (
+                    StatusCode::ResourceExhausted,
+                    "administrative operation is already active",
+                    AuditOutcome::ResourceExhausted,
+                ),
+                AdministrationError::NotQuiescent => (
+                    StatusCode::Unavailable,
+                    "service must be drained and quiescent",
+                    AuditOutcome::Failed,
+                ),
+                AdministrationError::InvalidArgument => (
+                    StatusCode::InvalidArgument,
+                    "administrative request is invalid",
+                    AuditOutcome::Failed,
+                ),
+                AdministrationError::Failed => (
+                    StatusCode::Internal,
+                    "administrative operation failed",
+                    AuditOutcome::Failed,
+                ),
+            };
+            record_terminal_audit_with_correlations(
+                controls,
+                principal,
+                action,
+                audit_outcome,
+                request_id,
+                operation_id,
+                None,
+            )?;
+            let delivery = write_response_frame(
+                stream,
+                protocol_version,
+                &ResponseFrame::Error {
+                    request_id: Some(request_id.to_owned()),
+                    code,
+                    message: message.to_owned(),
+                },
+                context.config.max_message_bytes,
+            );
+            reconcile_response_delivery(
+                delivery,
+                controls,
+                action,
+                audit_outcome,
+                request_id,
+                operation_id,
+                None,
             )?;
             Ok(RequestTerminalOutcome::Rejected)
         }
@@ -3492,6 +3774,30 @@ fn reconcile_response_delivery<T>(
         )?;
     }
     result
+}
+
+fn backup_operation_id(
+    protocol_version: ProtocolVersion,
+    operation: &AdministrationRequest,
+    request_id: &str,
+) -> Option<OperationId> {
+    if protocol_version < ProtocolVersion::V4
+        || !matches!(operation, AdministrationRequest::Backup { .. })
+    {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(BACKUP_OPERATION_ID_DOMAIN);
+    hasher.update(
+        u64::try_from(request_id.len())
+            .unwrap_or(u64::MAX)
+            .to_le_bytes(),
+    );
+    hasher.update(request_id.as_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0_u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    Some(OperationId::from_bytes(bytes))
 }
 
 fn result_frames(request_id: &str, items: Vec<WireItem>, chunk_size: usize) -> Vec<ResponseFrame> {
@@ -4496,7 +4802,7 @@ impl NetworkError {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc;
+    use std::sync::{atomic::AtomicUsize, mpsc};
 
     use moirai_security_audit::{AuditSinkError, ReconciliationBoundary};
     use moirai_tensor_store::MemoryStore;
@@ -4583,6 +4889,26 @@ mod tests {
 
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct SuccessfulAdministration {
+        calls: AtomicUsize,
+    }
+
+    impl Administration for SuccessfulAdministration {
+        fn execute(
+            &self,
+            request: AdministrationRequest,
+        ) -> Result<AdministrationResponse, AdministrationError> {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            match request {
+                AdministrationRequest::Snapshot {} => {
+                    Ok(AdministrationResponse::Snapshot { wal_position: 17 })
+                }
+                _ => Err(AdministrationError::InvalidArgument),
+            }
         }
     }
 
@@ -4853,6 +5179,48 @@ mod tests {
         assert_eq!(records[0].outcome(), AuditOutcome::Succeeded);
     }
 
+    #[test]
+    fn completed_administration_with_failed_response_is_durably_classified() {
+        let (principal, audit, controls) = test_controls(security::Role::Operator);
+        let router = QueryRouter::new(MemoryStore::new());
+        let config = ServerConfig::default();
+        let cancelled = Mutex::new(BTreeMap::new());
+        let state = ServiceState::new(ServiceLifecycle::Ready);
+        let observer = Observer::default();
+        let administration = SuccessfulAdministration::default();
+        let context = RequestContext {
+            router: &router,
+            config: &config,
+            cancelled: &cancelled,
+            state: &state,
+            principal: Some(principal),
+            controls: Some(&controls),
+            administration: Some(&administration),
+            observer: &observer,
+        };
+        let mut stream = FailingWrite;
+
+        assert!(matches!(
+            handle_administration(
+                &mut stream,
+                &context,
+                ProtocolVersion::V4,
+                "lost-admin-response",
+                AdministrationRequest::Snapshot {},
+            ),
+            Err(NetworkError::Io(_))
+        ));
+        assert_eq!(administration.calls.load(Ordering::Acquire), 1);
+        let records = audit.reconciliation.lock().expect("reconciliation");
+        assert_eq!(records.len(), 1);
+        assert_eq!(
+            records[0].boundary(),
+            ReconciliationBoundary::ResponseDeliveryFailed
+        );
+        assert_eq!(records[0].action(), AuditAction::Write);
+        assert_eq!(records[0].outcome(), AuditOutcome::Succeeded);
+    }
+
     fn stage_context<'a>(
         router: &'a QueryRouter<MemoryStore>,
         config: &'a ServerConfig,
@@ -4869,6 +5237,7 @@ mod tests {
             state,
             principal: Some(principal),
             controls: Some(controls),
+            administration: None,
             observer,
         }
     }
@@ -5074,6 +5443,31 @@ mod tests {
             let statement = parse(query).expect("statement");
             assert_eq!(classify_statement(&statement).0, expected, "{query}");
         }
+    }
+
+    #[test]
+    fn stage_backup_operation_ids_are_versioned_and_domain_separated() {
+        let backup = AdministrationRequest::Backup {
+            name: BackupName::new("nightly").expect("backup name"),
+        };
+        assert_eq!(
+            backup_operation_id(ProtocolVersion::V3, &backup, "backup-1"),
+            None
+        );
+        assert_eq!(
+            backup_operation_id(ProtocolVersion::V4, &AdministrationRequest::Status {}, "s"),
+            None
+        );
+        let first = backup_operation_id(ProtocolVersion::V4, &backup, "backup-1");
+        assert!(first.is_some());
+        assert_eq!(
+            first,
+            backup_operation_id(ProtocolVersion::V4, &backup, "backup-1")
+        );
+        assert_ne!(
+            first,
+            backup_operation_id(ProtocolVersion::V4, &backup, "backup-2")
+        );
     }
 
     #[test]
