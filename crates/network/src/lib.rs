@@ -9,6 +9,11 @@
 mod openmetrics;
 pub mod security;
 
+pub use openmetrics::{
+    OpenMetricsServerConfig, OpenMetricsServerHandle, OpenMetricsShutdownReport,
+    start_openmetrics_server,
+};
+
 use std::{
     collections::{BTreeMap, btree_map::Entry},
     io::{self, Read, Write},
@@ -3864,6 +3869,12 @@ fn record_terminal_audit_with_id(
         return Err(NetworkError::AuditCompletionUnavailable);
     }
     Ok(())
+}
+
+fn opaque_audit_correlation() -> Result<AuditRequestId, NetworkError> {
+    let mut correlation = [0_u8; 32];
+    getrandom::fill(&mut correlation).map_err(|_| NetworkError::EntropyUnavailable)?;
+    Ok(AuditRequestId::from_sha256(correlation))
 }
 
 fn record_response_delivery_failure(
