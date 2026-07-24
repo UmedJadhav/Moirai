@@ -31,7 +31,8 @@ use moirai_query_router::{QueryResult, QueryRouter, RouterError};
 use moirai_security_audit::{
     Action as AuditAction, Actor as AuditActor, ArtifactId, AuditEvent, AuditSink,
     CertificateFingerprint, EventTimestamp, OperationId, Outcome as AuditOutcome,
-    RequestId as AuditRequestId, Target, TargetId, TargetKind,
+    ReconciliationBoundary, ReconciliationRecord, RequestId as AuditRequestId, Target, TargetId,
+    TargetKind,
 };
 use moirai_tensor_store::KeyValueStore;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -2146,6 +2147,7 @@ impl Write for CountingTransport<'_> {
 #[derive(Clone)]
 struct CancellationEntry {
     token: Arc<AtomicBool>,
+    principal: Option<CertificatePrincipal>,
 }
 
 trait TransportIo: Read + Write {}
@@ -2541,16 +2543,71 @@ fn dispatch_request<S: KeyValueStore>(
                 .map_err(|_| NetworkError::LockPoisoned)?
                 .get(&request_id)
             {
-                // Course: cancellation ownership and terminal audit arrive in
-                // the next lesson; this lesson audits only the admission.
-                entry.token.store(true, Ordering::Release);
+                if context.controls.is_none() || entry.principal == context.principal {
+                    entry.token.store(true, Ordering::Release);
+                } else {
+                    let controls = context.controls.ok_or(NetworkError::InvalidConfiguration)?;
+                    let principal = context
+                        .principal
+                        .as_ref()
+                        .ok_or(NetworkError::PeerAuthenticationFailed)?;
+                    record_terminal_audit(
+                        controls,
+                        principal,
+                        AuditAction::Cancel,
+                        AuditOutcome::Denied,
+                        &request_id,
+                    )?;
+                    let delivery = write_permission_denied(
+                        stream,
+                        protocol_version,
+                        &request_id,
+                        context.config.max_message_bytes,
+                    );
+                    reconcile_response_delivery(
+                        delivery,
+                        controls,
+                        AuditAction::Cancel,
+                        AuditOutcome::Denied,
+                        &request_id,
+                        None,
+                        None,
+                    )?;
+                    return Ok(RequestTerminalOutcome::Rejected);
+                }
             }
-            write_response_frame(
+            if let (Some(controls), Some(principal)) =
+                (context.controls, context.principal.as_ref())
+            {
+                record_terminal_audit(
+                    controls,
+                    principal,
+                    AuditAction::Cancel,
+                    AuditOutcome::Succeeded,
+                    &request_id,
+                )?;
+            }
+            let delivery = write_response_frame(
                 stream,
                 protocol_version,
-                &ResponseFrame::Cancelled { request_id },
+                &ResponseFrame::Cancelled {
+                    request_id: request_id.clone(),
+                },
                 context.config.max_message_bytes,
-            )?;
+            );
+            if let Some(controls) = context.controls {
+                reconcile_response_delivery(
+                    delivery,
+                    controls,
+                    AuditAction::Cancel,
+                    AuditOutcome::Succeeded,
+                    &request_id,
+                    None,
+                    None,
+                )?;
+            } else {
+                delivery?;
+            }
             Ok(RequestTerminalOutcome::Success)
         }
         Request::Execute { request_id, query } => {
@@ -2847,6 +2904,7 @@ fn handle_execute<S: KeyValueStore>(
             Entry::Vacant(entry) => {
                 entry.insert(CancellationEntry {
                     token: token.clone(),
+                    principal: None,
                 });
             }
             Entry::Occupied(_) => {
@@ -2878,6 +2936,118 @@ fn handle_execute<S: KeyValueStore>(
         .lock()
         .map_err(|_| NetworkError::LockPoisoned)?
         .remove(&request_id);
+    result
+}
+
+fn record_terminal_audit(
+    controls: &SecureRequestControls,
+    principal: &CertificatePrincipal,
+    action: AuditAction,
+    outcome: AuditOutcome,
+    request_id: &str,
+) -> Result<(), NetworkError> {
+    record_terminal_audit_with_correlations(
+        controls, principal, action, outcome, request_id, None, None,
+    )
+}
+
+fn record_terminal_audit_with_correlations(
+    controls: &SecureRequestControls,
+    principal: &CertificatePrincipal,
+    action: AuditAction,
+    outcome: AuditOutcome,
+    request_id: &str,
+    operation_id: Option<OperationId>,
+    artifact_id: Option<ArtifactId>,
+) -> Result<(), NetworkError> {
+    let correlation = AuditRequestId::from_sha256(Sha256::digest(request_id.as_bytes()).into());
+    record_terminal_audit_with_id(
+        controls,
+        principal,
+        action,
+        outcome,
+        correlation,
+        operation_id,
+        artifact_id,
+    )
+}
+
+fn record_terminal_audit_with_id(
+    controls: &SecureRequestControls,
+    principal: &CertificatePrincipal,
+    action: AuditAction,
+    outcome: AuditOutcome,
+    correlation: AuditRequestId,
+    operation_id: Option<OperationId>,
+    artifact_id: Option<ArtifactId>,
+) -> Result<(), NetworkError> {
+    let result = record_audit_with_ids(
+        controls,
+        principal,
+        action,
+        outcome,
+        Some(correlation),
+        operation_id,
+        artifact_id,
+    );
+    if result.is_err() {
+        let record = ReconciliationRecord::new(
+            controls.clock.now(),
+            ReconciliationBoundary::TerminalAuditDeliveryFailed,
+            action,
+            outcome,
+            correlation,
+            operation_id,
+            artifact_id,
+        );
+        let _ = controls.audit.record_reconciliation(record);
+        return Err(NetworkError::AuditCompletionUnavailable);
+    }
+    Ok(())
+}
+
+fn record_response_delivery_failure(
+    controls: &SecureRequestControls,
+    action: AuditAction,
+    outcome: AuditOutcome,
+    request_id: &str,
+    operation_id: Option<OperationId>,
+    artifact_id: Option<ArtifactId>,
+) -> Result<(), NetworkError> {
+    let request_id = AuditRequestId::from_sha256(Sha256::digest(request_id.as_bytes()).into());
+    controls
+        .audit
+        .record_reconciliation(ReconciliationRecord::new(
+            controls.clock.now(),
+            ReconciliationBoundary::ResponseDeliveryFailed,
+            action,
+            outcome,
+            request_id,
+            operation_id,
+            artifact_id,
+        ))
+        .map_err(|_| NetworkError::AuditCompletionUnavailable)
+}
+
+fn reconcile_response_delivery<T>(
+    result: Result<T, NetworkError>,
+    controls: &SecureRequestControls,
+    action: AuditAction,
+    outcome: AuditOutcome,
+    request_id: &str,
+    operation_id: Option<OperationId>,
+    artifact_id: Option<ArtifactId>,
+) -> Result<T, NetworkError> {
+    if result.is_err() {
+        record_response_delivery_failure(
+            controls,
+            action,
+            outcome,
+            request_id,
+            operation_id,
+            artifact_id,
+        )?;
+    }
     result
 }
 
@@ -3863,7 +4033,7 @@ impl NetworkError {
 mod tests {
     use std::sync::mpsc;
 
-    use moirai_security_audit::{AuditSinkError, ReconciliationRecord};
+    use moirai_security_audit::{AuditSinkError, ReconciliationBoundary};
     use moirai_tensor_store::MemoryStore;
 
     use super::*;
@@ -3925,6 +4095,28 @@ mod tests {
                 .lock()
                 .map_err(|_| AuditSinkError::Synchronization)?
                 .push(record);
+            Ok(())
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct FailingWrite;
+
+    impl Read for FailingWrite {
+        fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+            Ok(0)
+        }
+    }
+
+    impl Write for FailingWrite {
+        fn write(&mut self, _buffer: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "injected response failure",
+            ))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
     }
@@ -4276,6 +4468,78 @@ mod tests {
         assert_eq!(events[0].target().kind(), TargetKind::AuthorizationPolicy);
         assert_eq!(events[1].target().kind(), TargetKind::Service);
         assert!(!format!("{controls:?}").contains("audit:"));
+    }
+
+    #[test]
+    fn stage_cross_principal_cancel_is_denied_and_audited() {
+        let (principal, audit, controls) = test_controls(security::Role::Reader);
+        let router = QueryRouter::new(MemoryStore::new());
+        let config = ServerConfig::default();
+        let cancelled = CancellationRegistry::default();
+        let state = ServiceState::new(ServiceLifecycle::Ready);
+        let observer = Observer::default();
+        let token = Arc::new(AtomicBool::new(false));
+        cancelled.lock().expect("registry").insert(
+            "owned".to_owned(),
+            CancellationEntry {
+                token: token.clone(),
+                principal: Some(CertificatePrincipal::from_fingerprint([0x07; 32])),
+            },
+        );
+        let context = stage_context(
+            &router, &config, &cancelled, &state, principal, &controls, &observer,
+        );
+        let mut stream = io::Cursor::new(Vec::new());
+
+        let outcome = dispatch_request(
+            &mut stream,
+            ProtocolVersion::V4,
+            Request::Cancel {
+                request_id: "owned".to_owned(),
+            },
+            &context,
+        )
+        .expect("dispatch");
+
+        assert_eq!(outcome, RequestTerminalOutcome::Rejected);
+        assert!(!token.load(Ordering::Acquire));
+        let events = audit.events.lock().expect("events");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].outcome(), AuditOutcome::Allowed);
+        assert_eq!(events[1].action(), AuditAction::Cancel);
+        assert_eq!(events[1].outcome(), AuditOutcome::Denied);
+    }
+
+    #[test]
+    fn stage_failed_delivery_is_reconciled_without_hiding_the_error() {
+        let (_, audit, controls) = test_controls(security::Role::Reader);
+        let delivered = reconcile_response_delivery(
+            Ok(()),
+            &controls,
+            AuditAction::Read,
+            AuditOutcome::Succeeded,
+            "delivered",
+            None,
+            None,
+        );
+        assert!(delivered.is_ok());
+        let mut stream = FailingWrite;
+        let failed = reconcile_response_delivery::<()>(
+            write_permission_denied(&mut stream, ProtocolVersion::V4, "lost", 4096),
+            &controls,
+            AuditAction::Read,
+            AuditOutcome::Succeeded,
+            "lost",
+            None,
+            None,
+        );
+        assert!(matches!(failed, Err(NetworkError::Io(_))));
+        let records = audit.reconciliation.lock().expect("reconciliation");
+        assert_eq!(records.len(), 1);
+        assert_eq!(
+            records[0].boundary(),
+            ReconciliationBoundary::ResponseDeliveryFailed
+        );
     }
 
     #[test]
