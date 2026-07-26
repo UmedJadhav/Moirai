@@ -396,6 +396,7 @@ dependencies = [
  "getrandom 0.3.4",
  "moirai-core-types",
  "moirai-durable-store",
+ "moirai-security-audit",
  "moirai-tensor-store",
  "rustix",
  "serde",

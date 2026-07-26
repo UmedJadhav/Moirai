@@ -16,7 +16,7 @@
 use std::{
     fmt,
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, BufReader, Read, Write},
     num::{NonZeroU64, NonZeroUsize},
     path::{Path, PathBuf},
     str::FromStr,
@@ -26,6 +26,7 @@ use moirai_durable_store::{
     DurableError, DurableStore, SNAPSHOT_FORMAT_VERSION, STORE_STATE_FORMAT_VERSION,
     WAL_FORMAT_VERSION,
 };
+use moirai_security_audit::ArtifactId;
 use moirai_tensor_store::{KeyValueStore, StoreError};
 use rustix::fs::{CWD, Mode, OFlags, RenameFlags, open, renameat_with};
 use serde::{Deserialize, Serialize};
@@ -68,12 +69,14 @@ const STORE_STATE_FILE_NAME: &str = "store.state";
 const IDENTITY_MAGIC: [u8; 4] = *b"MRID";
 const IDENTITY_BYTES: usize = 32;
 const IDENTITY_ENCODED_BYTES: usize = 4 + 2 + IDENTITY_BYTES + 32;
+const COPY_BUFFER_BYTES: usize = 64 * 1024;
 const DEFAULT_MAX_FILE_BYTES: u64 = 1024 * 1024 * 1024;
 const DEFAULT_MAX_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const DEFAULT_MAX_RECORDS: usize = 10_000_000;
 const DEFAULT_MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 const MAX_STAGING_ATTEMPTS: usize = 16;
 const STATE_DIGEST_DOMAIN: &[u8] = b"moirai-state-digest-v1";
+const ARTIFACT_ID_DOMAIN: &[u8] = b"moirai-backup-artifact-v1\0";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WorkspaceKind {
@@ -369,6 +372,62 @@ impl BackupManifest {
     #[must_use]
     pub fn files(&self) -> &[ManifestFile] {
         &self.files
+    }
+}
+
+/// Verified facts about a created, checked, or restored backup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackupSummary {
+    store_identity: StoreIdentity,
+    state_digest: StateDigest,
+    record_count: u64,
+    payload_files: usize,
+    payload_bytes: u64,
+    created_unix_seconds: u64,
+    artifact_id: ArtifactId,
+}
+
+impl BackupSummary {
+    /// Returns the persistent logical-store identity.
+    #[must_use]
+    pub const fn store_identity(self) -> StoreIdentity {
+        self.store_identity
+    }
+
+    /// Returns the canonical logical-state digest.
+    #[must_use]
+    pub const fn state_digest(self) -> StateDigest {
+        self.state_digest
+    }
+
+    /// Returns the logical record count.
+    #[must_use]
+    pub const fn record_count(self) -> u64 {
+        self.record_count
+    }
+
+    /// Returns the number of authoritative payload files.
+    #[must_use]
+    pub const fn payload_files(self) -> usize {
+        self.payload_files
+    }
+
+    /// Returns the aggregate authoritative payload size.
+    #[must_use]
+    pub const fn payload_bytes(self) -> u64 {
+        self.payload_bytes
+    }
+
+    /// Returns the manifest creation time as seconds since the Unix epoch.
+    #[must_use]
+    pub const fn created_unix_seconds(self) -> u64 {
+        self.created_unix_seconds
+    }
+
+    /// Returns the stable correlation derived from the verified manifest.
+    #[must_use]
+    pub const fn artifact_id(self) -> ArtifactId {
+        self.artifact_id
     }
 }
 
@@ -1051,6 +1110,141 @@ fn check_manifest_files(
     Ok(())
 }
 
+fn verify_payload_catalog(
+    root: &Path,
+    manifest: &BackupManifest,
+    limits: BackupLimits,
+) -> Result<(), BackupError> {
+    for directory_entry in
+        fs::read_dir(root).map_err(|source| io_error("read backup directory", root, source))?
+    {
+        let directory_entry = directory_entry
+            .map_err(|source| io_error("read backup directory entry", root, source))?;
+        let name = directory_entry.file_name();
+        let Some(name) = name.to_str() else {
+            return Err(BackupError::UnexpectedEntry("<non-utf8>".to_owned()));
+        };
+        if name != MANIFEST_FILE_NAME && !manifest.files.iter().any(|entry| entry.path == name) {
+            return Err(BackupError::UnexpectedEntry(name.to_owned()));
+        }
+    }
+    for entry in &manifest.files {
+        let path = root.join(&entry.path);
+        let digest = digest_file(&path, entry.size_bytes, limits)?;
+        let expected = decode_digest(&entry.sha256, "payload digest")?;
+        if digest != expected {
+            return Err(BackupError::DigestMismatch(entry.path.clone()));
+        }
+    }
+    let identity = read_store_identity(&root.join(IDENTITY_FILE_NAME))?;
+    let expected_identity = manifest.store_identity()?;
+    if identity != expected_identity {
+        return Err(BackupError::IdentityMismatch {
+            expected: expected_identity,
+            found: identity,
+        });
+    }
+    Ok(())
+}
+
+fn digest_file(
+    path: &Path,
+    expected_size: u64,
+    limits: BackupLimits,
+) -> Result<[u8; 32], BackupError> {
+    let file = match open_regular_read(path) {
+        Ok(file) => file,
+        Err(BackupError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+            return Err(BackupError::MissingPayload(
+                path.file_name()
+                    .and_then(|value| value.to_str())
+                    .unwrap_or("<non-utf8>")
+                    .to_owned(),
+            ));
+        }
+        Err(error) => return Err(error),
+    };
+    let found_size = file
+        .metadata()
+        .map_err(|source| io_error("inspect payload", path, source))?
+        .len();
+    if found_size != expected_size {
+        return Err(BackupError::SizeMismatch {
+            path: path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or("<non-utf8>")
+                .to_owned(),
+            expected: expected_size,
+            found: found_size,
+        });
+    }
+    enforce_file_limit(found_size, limits)?;
+    let mut reader = BufReader::with_capacity(COPY_BUFFER_BYTES, file);
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0_u8; COPY_BUFFER_BYTES];
+    let mut read_total = 0_u64;
+    loop {
+        let read = reader
+            .read(&mut buffer)
+            .map_err(|source| io_error("read payload", path, source))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        read_total = read_total
+            .checked_add(u64::try_from(read).map_err(|_| BackupError::SizeOverflow)?)
+            .ok_or(BackupError::SizeOverflow)?;
+        enforce_file_limit(read_total, limits)?;
+    }
+    if read_total != expected_size {
+        return Err(BackupError::SizeMismatch {
+            path: path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or("<non-utf8>")
+                .to_owned(),
+            expected: expected_size,
+            found: read_total,
+        });
+    }
+    Ok(hasher.finalize().into())
+}
+
+fn summary_from_manifest(manifest: &BackupManifest) -> Result<BackupSummary, BackupError> {
+    let payload_bytes = manifest.files.iter().try_fold(0_u64, |total, entry| {
+        total
+            .checked_add(entry.size_bytes)
+            .ok_or(BackupError::SizeOverflow)
+    })?;
+    Ok(BackupSummary {
+        store_identity: manifest.store_identity()?,
+        state_digest: manifest.state_digest()?,
+        record_count: manifest.record_count,
+        payload_files: manifest.files.len(),
+        payload_bytes,
+        created_unix_seconds: manifest.created_unix_seconds,
+        artifact_id: artifact_id_from_manifest(manifest)?,
+    })
+}
+
+fn artifact_id_from_manifest(manifest: &BackupManifest) -> Result<ArtifactId, BackupError> {
+    let encoded = serde_json::to_vec(manifest).map_err(BackupError::ManifestMalformed)?;
+    let mut hasher = Sha256::new();
+    hasher.update(ARTIFACT_ID_DOMAIN);
+    hasher.update(
+        u64::try_from(encoded.len())
+            .map_err(|_| BackupError::SizeOverflow)?
+            .to_le_bytes(),
+    );
+    hasher.update(encoded);
+    let digest = hasher.finalize();
+    let bytes: [u8; 16] = digest[..16]
+        .try_into()
+        .map_err(|_| BackupError::SizeOverflow)?;
+    Ok(ArtifactId::from_bytes(bytes))
+}
+
 fn open_regular_read(path: &Path) -> Result<File, BackupError> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if !metadata.is_file() => {
@@ -1609,6 +1803,39 @@ mod tests {
             record_count: 0,
             files,
         }
+    }
+
+    #[test]
+    fn stage_manifest_catalog_and_payload_digests_are_checked() {
+        let root = tempfile::tempdir().expect("backup root");
+        let manifest = stage_manifest(root.path());
+        fs::write(
+            root.path().join(MANIFEST_FILE_NAME),
+            serde_json::to_vec(&manifest).expect("encode"),
+        )
+        .expect("manifest");
+        let limits = BackupLimits::default();
+        let loaded = load_and_check_manifest(root.path(), limits).expect("load");
+        assert_eq!(loaded, manifest);
+        verify_payload_catalog(root.path(), &loaded, limits).expect("catalog");
+        let summary = summary_from_manifest(&loaded).expect("summary");
+        assert_eq!(summary.payload_files(), 2);
+        assert_eq!(
+            summary.artifact_id(),
+            artifact_id_from_manifest(&manifest).expect("artifact")
+        );
+
+        fs::write(root.path().join("extra"), b"x").expect("extra");
+        assert!(matches!(
+            verify_payload_catalog(root.path(), &loaded, limits),
+            Err(BackupError::UnexpectedEntry(name)) if name == "extra"
+        ));
+        fs::remove_file(root.path().join("extra")).expect("remove extra");
+        fs::write(root.path().join(WAL_FILE_NAME), b"WAL bytes").expect("tamper");
+        assert!(matches!(
+            verify_payload_catalog(root.path(), &loaded, limits),
+            Err(BackupError::DigestMismatch(path)) if path == WAL_FILE_NAME
+        ));
     }
 
     #[test]

@@ -10,6 +10,7 @@ description = "Atomic backup verification and restore for Moirai durable stores"
 [dependencies]
 getrandom.workspace = true
 moirai-durable-store.workspace = true
+moirai-security-audit.workspace = true
 moirai-tensor-store.workspace = true
 rustix = { workspace = true, features = ["fs", "process"] }
 serde.workspace = true
