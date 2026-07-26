@@ -396,6 +396,8 @@ dependencies = [
  "getrandom 0.3.4",
  "moirai-core-types",
  "moirai-durable-store",
+ "moirai-performance-index",
+ "moirai-relational-engine",
  "moirai-security-audit",
  "moirai-store-validator",
  "moirai-tensor-store",
