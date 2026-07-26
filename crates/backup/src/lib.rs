@@ -5,18 +5,22 @@
 //! whole-store validation succeed on an isolated copy.
 
 use std::{
-    fmt, fs, io,
+    fmt,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
     num::{NonZeroU64, NonZeroUsize},
     path::{Path, PathBuf},
     str::FromStr,
 };
 
-use moirai_durable_store::DurableError;
-use moirai_tensor_store::StoreError;
+use moirai_durable_store::{DurableError, DurableStore};
+use moirai_tensor_store::{KeyValueStore, StoreError};
+use rustix::fs::{CWD, Mode, OFlags, RenameFlags, open, renameat_with};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 #[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
 /// Name of the strict backup manifest.
 pub const MANIFEST_FILE_NAME: &str = "manifest.json";
@@ -43,11 +47,16 @@ pub enum DirectoryTrustViolation {
     WritableByOthers,
 }
 
+const IDENTITY_FILE_NAME: &str = "store.identity";
+const IDENTITY_TEMP_FILE_NAME: &str = "store.identity.tmp";
+const IDENTITY_MAGIC: [u8; 4] = *b"MRID";
 const IDENTITY_BYTES: usize = 32;
+const IDENTITY_ENCODED_BYTES: usize = 4 + 2 + IDENTITY_BYTES + 32;
 const DEFAULT_MAX_FILE_BYTES: u64 = 1024 * 1024 * 1024;
 const DEFAULT_MAX_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const DEFAULT_MAX_RECORDS: usize = 10_000_000;
 const DEFAULT_MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+const STATE_DIGEST_DOMAIN: &[u8] = b"moirai-state-digest-v1";
 
 /// A persistent, random logical-store identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -571,6 +580,208 @@ fn untrusted_directory(path: &Path, reason: DirectoryTrustViolation) -> BackupEr
     }
 }
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "course: backup creation calls this later")
+)]
+fn ensure_store_identity(root: &Path) -> Result<StoreIdentity, BackupError> {
+    let installed = root.join(IDENTITY_FILE_NAME);
+    match fs::symlink_metadata(&installed) {
+        Ok(_) => return read_store_identity(&installed),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(source) => return Err(io_error("inspect store identity", &installed, source)),
+    }
+
+    let mut random = [0_u8; IDENTITY_BYTES];
+    getrandom::fill(&mut random).map_err(|_| BackupError::RandomUnavailable)?;
+    let identity = StoreIdentity(random);
+    let encoded = encode_store_identity(identity);
+    let temporary = root.join(IDENTITY_TEMP_FILE_NAME);
+    remove_abandoned_identity_temporary(&temporary)?;
+    let mut guard = TemporaryFile::new(temporary.clone());
+    let mut file = create_private_file(&temporary)
+        .map_err(|source| io_error("create store identity", &temporary, source))?;
+    file.write_all(&encoded)
+        .map_err(|source| io_error("write store identity", &temporary, source))?;
+    file.sync_all()
+        .map_err(|source| io_error("synchronize store identity", &temporary, source))?;
+    drop(file);
+    rename_no_replace(&temporary, &installed)?;
+    guard.disarm();
+    let directory =
+        File::open(root).map_err(|source| BackupError::IdentityPublicationUncertain {
+            path: installed.clone(),
+            source,
+        })?;
+    directory
+        .sync_all()
+        .map_err(|source| BackupError::IdentityPublicationUncertain {
+            path: installed,
+            source,
+        })?;
+    Ok(identity)
+}
+
+fn remove_abandoned_identity_temporary(path: &Path) -> Result<(), BackupError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() || metadata.file_type().is_symlink() => {
+            fs::remove_file(path)
+                .map_err(|source| io_error("remove abandoned store identity", path, source))
+        }
+        Ok(_) => Err(BackupError::NonRegularFile(path.to_path_buf())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(io_error("inspect abandoned store identity", path, source)),
+    }
+}
+
+fn encode_store_identity(identity: StoreIdentity) -> [u8; IDENTITY_ENCODED_BYTES] {
+    let mut encoded = [0_u8; IDENTITY_ENCODED_BYTES];
+    encoded[..4].copy_from_slice(&IDENTITY_MAGIC);
+    encoded[4..6].copy_from_slice(&STORE_IDENTITY_FORMAT_VERSION.to_le_bytes());
+    encoded[6..6 + IDENTITY_BYTES].copy_from_slice(identity.as_bytes());
+    let checksum = Sha256::digest(&encoded[..6 + IDENTITY_BYTES]);
+    encoded[6 + IDENTITY_BYTES..].copy_from_slice(&checksum);
+    encoded
+}
+
+fn read_store_identity(path: &Path) -> Result<StoreIdentity, BackupError> {
+    let mut file = open_regular_read(path)?;
+    let metadata = file
+        .metadata()
+        .map_err(|source| io_error("inspect store identity", path, source))?;
+    if metadata.len()
+        != u64::try_from(IDENTITY_ENCODED_BYTES).map_err(|_| BackupError::SizeOverflow)?
+    {
+        return Err(BackupError::InvalidStoreIdentity);
+    }
+    let mut encoded = [0_u8; IDENTITY_ENCODED_BYTES];
+    file.read_exact(&mut encoded)
+        .map_err(|source| io_error("read store identity", path, source))?;
+    if encoded[..4] != IDENTITY_MAGIC {
+        return Err(BackupError::InvalidStoreIdentity);
+    }
+    let version = u16::from_le_bytes([encoded[4], encoded[5]]);
+    if version != STORE_IDENTITY_FORMAT_VERSION {
+        return Err(BackupError::UnsupportedFormat {
+            format: "store identity",
+            found: version,
+            supported: STORE_IDENTITY_FORMAT_VERSION,
+        });
+    }
+    let checksum_offset = 6 + IDENTITY_BYTES;
+    let expected = Sha256::digest(&encoded[..checksum_offset]);
+    if encoded[checksum_offset..] != expected[..] {
+        return Err(BackupError::InvalidStoreIdentity);
+    }
+    let mut identity = [0_u8; IDENTITY_BYTES];
+    identity.copy_from_slice(&encoded[6..checksum_offset]);
+    Ok(StoreIdentity(identity))
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "course: backup creation calls this later")
+)]
+fn logical_state_digest(
+    store: &DurableStore,
+    limits: BackupLimits,
+) -> Result<(StateDigest, u64), BackupError> {
+    let records = store.scan_prefix("").map_err(BackupError::Store)?;
+    if records.len() > limits.max_records() {
+        return Err(BackupError::LimitExceeded {
+            resource: "logical record count",
+            limit: u64::try_from(limits.max_records()).map_err(|_| BackupError::SizeOverflow)?,
+            actual: u64::try_from(records.len()).map_err(|_| BackupError::SizeOverflow)?,
+        });
+    }
+    let record_count = u64::try_from(records.len()).map_err(|_| BackupError::SizeOverflow)?;
+    let mut hasher = Sha256::new();
+    hasher.update(STATE_DIGEST_DOMAIN);
+    hasher.update(record_count.to_le_bytes());
+    for (key, value) in records {
+        let value = serde_json::to_vec(&value).map_err(BackupError::StateCodec)?;
+        hash_framed(&mut hasher, key.as_bytes())?;
+        hash_framed(&mut hasher, &value)?;
+    }
+    Ok((StateDigest(hasher.finalize().into()), record_count))
+}
+
+fn hash_framed(hasher: &mut Sha256, bytes: &[u8]) -> Result<(), BackupError> {
+    let length = u64::try_from(bytes.len()).map_err(|_| BackupError::SizeOverflow)?;
+    hasher.update(length.to_le_bytes());
+    hasher.update(bytes);
+    Ok(())
+}
+
+fn open_regular_read(path: &Path) -> Result<File, BackupError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.is_file() => {
+            return Err(BackupError::NonRegularFile(path.to_path_buf()));
+        }
+        Ok(_) => {}
+        Err(source) => return Err(io_error("inspect regular file", path, source)),
+    }
+    let descriptor = open(
+        path,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )
+    .map_err(|error| io_error("open regular file", path, io::Error::from(error)))?;
+    let file = File::from(descriptor);
+    let metadata = file
+        .metadata()
+        .map_err(|source| io_error("inspect regular file", path, source))?;
+    if !metadata.is_file() {
+        return Err(BackupError::NonRegularFile(path.to_path_buf()));
+    }
+    Ok(file)
+}
+
+fn create_private_file(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    Ok(file)
+}
+
+fn rename_no_replace(source: &Path, destination: &Path) -> Result<(), BackupError> {
+    renameat_with(CWD, source, CWD, destination, RenameFlags::NOREPLACE).map_err(|error| {
+        let source_error = io::Error::from(error);
+        if source_error.kind() == io::ErrorKind::AlreadyExists {
+            BackupError::DestinationExists(destination.to_path_buf())
+        } else {
+            io_error("publish path", destination, source_error)
+        }
+    })
+}
+
+struct TemporaryFile {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TemporaryFile {
+    const fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TemporaryFile {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
 fn encode_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut encoded = String::with_capacity(bytes.len().saturating_mul(2));
@@ -708,5 +919,62 @@ mod tests {
         assert_eq!(limits.max_total_bytes(), 2 * 1024 * 1024 * 1024);
         assert_eq!(limits.max_records(), 10_000_000);
         assert_eq!(limits.max_manifest_bytes(), 1024 * 1024);
+    }
+
+    #[test]
+    fn stage_store_identity_is_created_once_and_checksummed() {
+        let root = tempfile::tempdir().expect("store root");
+        let first = ensure_store_identity(root.path()).expect("create identity");
+        let second = ensure_store_identity(root.path()).expect("reuse identity");
+        assert_eq!(first, second);
+        let path = root.path().join(IDENTITY_FILE_NAME);
+        let mut bytes = fs::read(&path).expect("identity bytes");
+        assert_eq!(bytes.len(), IDENTITY_ENCODED_BYTES);
+        assert_eq!(&bytes[..4], b"MRID");
+        assert!(!root.path().join(IDENTITY_TEMP_FILE_NAME).exists());
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0x01;
+        fs::write(&path, &bytes).expect("corrupt identity");
+        assert!(matches!(
+            read_store_identity(&path),
+            Err(BackupError::InvalidStoreIdentity)
+        ));
+    }
+
+    #[test]
+    fn stage_state_digest_depends_on_ordered_logical_records() {
+        let left = tempfile::tempdir().expect("left store");
+        let right = tempfile::tempdir().expect("right store");
+        let (left_store, _) =
+            DurableStore::open(left.path(), moirai_durable_store::DurabilityLevel::Sync)
+                .expect("left");
+        let (right_store, _) =
+            DurableStore::open(right.path(), moirai_durable_store::DurabilityLevel::Sync)
+                .expect("right");
+        for store in [&left_store, &right_store] {
+            store
+                .put("a".to_owned(), moirai_core_types::TensorData::default())
+                .expect("put a");
+        }
+        let limits = BackupLimits::default();
+        let (left_digest, left_count) = logical_state_digest(&left_store, limits).expect("digest");
+        let (right_digest, _) = logical_state_digest(&right_store, limits).expect("digest");
+        assert_eq!(left_digest, right_digest);
+        assert_eq!(left_count, 1);
+        right_store
+            .put("b".to_owned(), moirai_core_types::TensorData::default())
+            .expect("put b");
+        let (changed, _) = logical_state_digest(&right_store, limits).expect("digest");
+        assert_ne!(left_digest, changed);
+        let tight = BackupLimits::new(
+            NonZeroU64::MIN,
+            NonZeroU64::MIN,
+            NonZeroUsize::MIN,
+            NonZeroU64::MIN,
+        );
+        assert!(matches!(
+            logical_state_digest(&right_store, tight),
+            Err(BackupError::LimitExceeded { .. })
+        ));
     }
 }

@@ -8,13 +8,16 @@ publish.workspace = true
 description = "Atomic backup verification and restore for Moirai durable stores"
 
 [dependencies]
+getrandom.workspace = true
 moirai-durable-store.workspace = true
 moirai-tensor-store.workspace = true
 rustix = { workspace = true, features = ["fs", "process"] }
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+moirai-core-types.workspace = true
 tempfile.workspace = true
 
 [lints]
