@@ -20,6 +20,7 @@ use std::{
     num::{NonZeroU64, NonZeroUsize},
     path::{Path, PathBuf},
     str::FromStr,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use moirai_durable_store::{
@@ -27,7 +28,7 @@ use moirai_durable_store::{
     STORE_STATE_FORMAT_VERSION, WAL_FORMAT_VERSION,
 };
 use moirai_security_audit::ArtifactId;
-use moirai_store_validator::{ValidationPolicy, open_durable_store_validated};
+use moirai_store_validator::{ValidationPolicy, open_durable_store_validated, validate_store};
 use moirai_tensor_store::{KeyValueStore, StoreError};
 use rustix::fs::{CWD, Mode, OFlags, RenameFlags, open, renameat_with};
 use serde::{Deserialize, Serialize};
@@ -753,6 +754,130 @@ pub enum BackupError {
     },
 }
 
+/// Creates and atomically publishes a complete backup at an absent destination.
+///
+/// The source is opened with an exclusive durable-store lease and validated
+/// before any authoritative file is copied. The final directory appears only
+/// after its manifest, payload checksums, isolated recovery, and whole-store
+/// validation all succeed.
+///
+/// # Errors
+///
+/// Returns an error when the source cannot be exclusively opened and validated,
+/// the destination exists, a resource bound is exceeded, any file operation
+/// fails, or the staged backup fails verification. A failed attempt removes its
+/// unpublished staging directory and reports a typed cleanup failure if removal
+/// or cleanup-parent synchronization cannot be confirmed.
+pub fn create_backup(
+    source: impl AsRef<Path>,
+    destination: impl AsRef<Path>,
+    options: &BackupOptions,
+) -> Result<BackupSummary, BackupError> {
+    let destination_input = destination.as_ref();
+    let source_input = source.as_ref();
+    let source = canonicalize_operator_directory(source_input)?;
+    let destination = publication_target(destination_input)?;
+    reject_publication_within_input(destination_input, &destination, &source)?;
+    let verification_scratch = verification_scratch_parent(&source, options)?;
+    reject_existing_destination(destination_input)?;
+    let (store, _) = open_durable_store_validated(
+        source_input,
+        DurabilityLevel::Sync,
+        options.validation_policy(),
+    )
+    .map_err(|source_error| BackupError::Recovery {
+        path: source_input.to_path_buf(),
+        source: source_error,
+    })?;
+    create_backup_from_validated_source(
+        &store,
+        &source,
+        &destination,
+        &verification_scratch,
+        options,
+    )
+}
+
+/// Creates a backup from an already-open, externally quiesced durable store.
+///
+/// This entry point exists for the authenticated server administration path,
+/// which already owns the store's exclusive directory lease. The caller must
+/// prevent mutations for the entire call. The logical state is validated
+/// before staging and the staged recovery set is independently verified before
+/// publication. The destination must be absent.
+///
+/// # Errors
+///
+/// Returns an error when validation fails, paths are unsafe, a configured
+/// resource bound is exceeded, staging fails, or publication is uncertain.
+pub fn create_backup_from_open_store(
+    store: &DurableStore,
+    source: impl AsRef<Path>,
+    destination: impl AsRef<Path>,
+    options: &BackupOptions,
+) -> Result<BackupSummary, BackupError> {
+    let source_input = source.as_ref();
+    let destination_input = destination.as_ref();
+    let source = canonicalize_operator_directory(source_input)?;
+    let destination = publication_target(destination_input)?;
+    reject_publication_within_input(destination_input, &destination, &source)?;
+    let verification_scratch = verification_scratch_parent(&source, options)?;
+    reject_existing_destination(destination_input)?;
+    validate_store(store, options.validation_policy()).map_err(|source_error| {
+        BackupError::Recovery {
+            path: source_input.to_path_buf(),
+            source: DurableError::RecoveryValidation(source_error.to_string()),
+        }
+    })?;
+    create_backup_from_validated_source(
+        store,
+        &source,
+        &destination,
+        &verification_scratch,
+        options,
+    )
+}
+
+fn create_backup_from_validated_source(
+    store: &DurableStore,
+    source: &Path,
+    destination: &Path,
+    verification_scratch: &Path,
+    options: &BackupOptions,
+) -> Result<BackupSummary, BackupError> {
+    let identity = ensure_store_identity(source)?;
+    let (state_digest, record_count) = logical_state_digest(store, options.limits())?;
+    let created_unix_seconds = current_unix_seconds()?;
+    let parent = destination
+        .parent()
+        .ok_or_else(|| BackupError::InvalidPublicationPath(destination.to_path_buf()))?;
+    let faults = options.publication_faults();
+    let mut staging = StagingDirectory::create(parent, ".moirai-backup-", WorkspaceKind::Backup)?;
+    let result = (|| {
+        let files = copy_authoritative_store(source, staging.path(), options.limits())?;
+        let manifest = BackupManifest {
+            manifest_format_version: MANIFEST_FORMAT_VERSION,
+            software_version: env!("CARGO_PKG_VERSION").to_owned(),
+            wal_format_version: WAL_FORMAT_VERSION,
+            snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+            store_state_format_version: STORE_STATE_FORMAT_VERSION,
+            store_identity_format_version: STORE_IDENTITY_FORMAT_VERSION,
+            store_identity: identity.as_hex(),
+            created_unix_seconds,
+            state_digest: state_digest.as_hex(),
+            record_count,
+            files,
+        };
+        write_manifest(staging.path(), &manifest, options.limits())?;
+        sync_directory(staging.path())?;
+        reject_verification_scratch_within(staging.path(), verification_scratch)?;
+        let summary = verify_directory_with_scratch(staging.path(), options, verification_scratch)?;
+        publish_directory(&mut staging, destination, &faults)?;
+        Ok(summary)
+    })();
+    staging.finish(result, &faults)
+}
+
 /// Verifies a backup without modifying its directory.
 ///
 /// Payload sizes and digests are checked before files are copied to an isolated
@@ -1081,6 +1206,42 @@ fn hash_framed(hasher: &mut Sha256, bytes: &[u8]) -> Result<(), BackupError> {
     Ok(())
 }
 
+fn copy_authoritative_store(
+    source: &Path,
+    destination: &Path,
+    limits: BackupLimits,
+) -> Result<Vec<ManifestFile>, BackupError> {
+    let mut names = Vec::with_capacity(4);
+    names.push(IDENTITY_FILE_NAME);
+    for optional in [SNAPSHOT_FILE_NAME, STORE_STATE_FILE_NAME] {
+        match fs::symlink_metadata(source.join(optional)) {
+            Ok(_) => names.push(optional),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(source_error) => {
+                return Err(io_error(
+                    "inspect authoritative payload",
+                    &source.join(optional),
+                    source_error,
+                ));
+            }
+        }
+    }
+    names.push(WAL_FILE_NAME);
+    names.sort_unstable();
+
+    let mut total = 0_u64;
+    let mut files = Vec::with_capacity(names.len());
+    for name in names {
+        let entry = copy_one_file(&source.join(name), &destination.join(name), name, limits)?;
+        total = total
+            .checked_add(entry.size_bytes)
+            .ok_or(BackupError::SizeOverflow)?;
+        enforce_total_limit(total, limits)?;
+        files.push(entry);
+    }
+    Ok(files)
+}
+
 fn copy_one_file(
     source: &Path,
     destination: &Path,
@@ -1135,6 +1296,30 @@ fn copy_one_file(
         size_bytes: copied,
         sha256: encode_hex(&hasher.finalize()),
     })
+}
+
+fn write_manifest(
+    root: &Path,
+    manifest: &BackupManifest,
+    limits: BackupLimits,
+) -> Result<(), BackupError> {
+    let mut bytes = serde_json::to_vec_pretty(manifest).map_err(BackupError::ManifestMalformed)?;
+    bytes.push(b'\n');
+    let size = u64::try_from(bytes.len()).map_err(|_| BackupError::SizeOverflow)?;
+    if size > limits.max_manifest_bytes() {
+        return Err(BackupError::LimitExceeded {
+            resource: "manifest bytes",
+            limit: limits.max_manifest_bytes(),
+            actual: size,
+        });
+    }
+    let path = root.join(MANIFEST_FILE_NAME);
+    let mut file =
+        create_private_file(&path).map_err(|source| io_error("create manifest", &path, source))?;
+    file.write_all(&bytes)
+        .map_err(|source| io_error("write manifest", &path, source))?;
+    file.sync_all()
+        .map_err(|source| io_error("synchronize manifest", &path, source))
 }
 
 fn verify_directory(backup: &Path, options: &BackupOptions) -> Result<BackupSummary, BackupError> {
@@ -1588,6 +1773,13 @@ fn enforce_total_limit(size: u64, limits: BackupLimits) -> Result<(), BackupErro
     } else {
         Ok(())
     }
+}
+
+fn current_unix_seconds() -> Result<u64, BackupError> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| BackupError::InvalidSystemTime)
+        .map(|duration| duration.as_secs())
 }
 
 fn publish_directory(
@@ -2234,5 +2426,53 @@ mod tests {
             verify_backup(&backup, &nested),
             Err(BackupError::VerificationScratchWithinInput { .. })
         ));
+    }
+
+    #[test]
+    fn stage_created_backup_verifies_and_never_overwrites() {
+        let parent = tempfile::tempdir().expect("parent");
+        #[cfg(unix)]
+        fs::set_permissions(parent.path(), fs::Permissions::from_mode(0o700)).expect("private");
+        let source = parent.path().join("source");
+        fs::create_dir(&source).expect("source");
+        {
+            let (store, _) =
+                DurableStore::open(&source, DurabilityLevel::Sync).expect("open source");
+            for key in ["a", "b"] {
+                store
+                    .put(key.to_owned(), moirai_core_types::TensorData::default())
+                    .expect("put");
+            }
+        }
+        let scratch = parent.path().join("scratch");
+        fs::create_dir(&scratch).expect("scratch");
+        let options = BackupOptions::default().with_verification_scratch_parent(&scratch);
+        let destination = parent.path().join("backup");
+        let created = create_backup(&source, &destination, &options).expect("create");
+        assert_eq!(created.record_count(), 2);
+        assert_eq!(
+            verify_backup(&destination, &options).expect("verify"),
+            created
+        );
+        assert!(matches!(
+            create_backup(&source, &destination, &options),
+            Err(BackupError::DestinationExists(_))
+        ));
+        assert!(matches!(
+            create_backup(&source, source.join("nested"), &options),
+            Err(BackupError::PublicationWithinInput { .. })
+        ));
+        let leftovers = fs::read_dir(parent.path())
+            .expect("list")
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".moirai-")
+            })
+            .count();
+        assert_eq!(leftovers, 0);
     }
 }
