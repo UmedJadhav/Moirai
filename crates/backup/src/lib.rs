@@ -3,15 +3,6 @@
 //! Backups are created from an exclusively leased store, published through a
 //! same-parent staging directory, and accepted only after recovery and
 //! whole-store validation succeed on an isolated copy.
-// Course: backup creation, verification, and restore call the staged
-// helpers in later lessons; until then they are exercised only by tests.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "course: operations call these helpers in later lessons"
-    )
-)]
 
 use std::{
     fmt,
@@ -68,6 +59,7 @@ const IDENTITY_TEMP_FILE_NAME: &str = "store.identity.tmp";
 const WAL_FILE_NAME: &str = "store.wal";
 const SNAPSHOT_FILE_NAME: &str = "snapshot.bin";
 const STORE_STATE_FILE_NAME: &str = "store.state";
+const STORE_LOCK_FILE_NAME: &str = "store.lock";
 const IDENTITY_MAGIC: [u8; 4] = *b"MRID";
 const IDENTITY_BYTES: usize = 32;
 const IDENTITY_ENCODED_BYTES: usize = 4 + 2 + IDENTITY_BYTES + 32;
@@ -328,6 +320,64 @@ impl Default for BackupOptions {
             verification_scratch_parent: std::env::temp_dir(),
             verification_scratch_is_system_default: true,
         }
+    }
+}
+
+/// Options for publishing a restored database directory.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RestoreOptions {
+    limits: BackupLimits,
+    validation_policy: ValidationPolicy,
+    expected_store_identity: Option<StoreIdentity>,
+}
+
+impl RestoreOptions {
+    #[allow(
+        clippy::unused_self,
+        reason = "qualification reads this instance's plan; production contains no fault plan"
+    )]
+    fn publication_faults(&self) -> PublicationFaults {
+        // Course: the qualification fault plan arrives with its lesson.
+        PublicationFaults::default()
+    }
+
+    /// Replaces the resource bounds.
+    #[must_use]
+    pub fn with_limits(mut self, limits: BackupLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Replaces the whole-store validation policy.
+    #[must_use]
+    pub fn with_validation_policy(mut self, policy: ValidationPolicy) -> Self {
+        self.validation_policy = policy;
+        self
+    }
+
+    /// Requires the backup to carry this logical-store identity.
+    #[must_use]
+    pub const fn with_expected_store_identity(mut self, identity: StoreIdentity) -> Self {
+        self.expected_store_identity = Some(identity);
+        self
+    }
+
+    /// Returns the configured resource bounds.
+    #[must_use]
+    pub const fn limits(&self) -> BackupLimits {
+        self.limits
+    }
+
+    /// Returns the required store identity, when configured.
+    #[must_use]
+    pub const fn expected_store_identity(&self) -> Option<StoreIdentity> {
+        self.expected_store_identity
+    }
+
+    /// Returns the configured whole-store validation policy.
+    #[must_use]
+    pub const fn validation_policy(&self) -> &ValidationPolicy {
+        &self.validation_policy
     }
 }
 
@@ -895,6 +945,62 @@ pub fn verify_backup(
 ) -> Result<BackupSummary, BackupError> {
     let backup = canonicalize_operator_directory(backup.as_ref())?;
     verify_directory(&backup, options)
+}
+
+/// Restores a verified backup to a new, atomically published store directory.
+///
+/// The backup directory is read-only input. The target must be absent and its
+/// parent must already exist. Publication never replaces an existing path.
+///
+/// # Errors
+///
+/// Returns an error when verification fails, an expected identity differs,
+/// the target exists, a resource bound is exceeded, recovery or validation of
+/// the staged store fails, staging cleanup cannot be confirmed, or publication
+/// cannot be synchronized.
+pub fn restore_backup(
+    backup: impl AsRef<Path>,
+    target: impl AsRef<Path>,
+    options: &RestoreOptions,
+) -> Result<BackupSummary, BackupError> {
+    let backup = canonicalize_operator_directory(backup.as_ref())?;
+    let target_input = target.as_ref();
+    let target = publication_target(target_input)?;
+    reject_publication_within_input(target_input, &target, &backup)?;
+    reject_existing_destination(target_input)?;
+    let manifest = load_and_check_manifest(&backup, options.limits())?;
+    let identity = manifest.store_identity()?;
+    if let Some(expected) = options.expected_store_identity() {
+        if expected != identity {
+            return Err(BackupError::IdentityMismatch {
+                expected,
+                found: identity,
+            });
+        }
+    }
+    verify_payload_catalog(&backup, &manifest, options.limits())?;
+
+    let parent = target
+        .parent()
+        .ok_or_else(|| BackupError::InvalidPublicationPath(target.clone()))?;
+    let faults = options.publication_faults();
+    let mut staging = StagingDirectory::create(parent, ".moirai-restore-", WorkspaceKind::Restore)?;
+    let result = (|| {
+        copy_manifest_payload(&backup, staging.path(), &manifest, options.limits())?;
+        sync_directory(staging.path())?;
+        validate_recovered_state(
+            staging.path(),
+            &manifest,
+            options.validation_policy(),
+            options.limits(),
+        )?;
+        remove_store_lock(staging.path())?;
+        sync_directory(staging.path())?;
+        let summary = summary_from_manifest(&manifest)?;
+        publish_directory(&mut staging, &target, &faults)?;
+        Ok(summary)
+    })();
+    staging.finish(result, &faults)
 }
 
 /// Verifies that a local administration directory is directly named, owned by
@@ -1838,6 +1944,15 @@ fn sync_directory(path: &Path) -> Result<(), BackupError> {
         .map_err(|source| io_error("synchronize directory", path, source))
 }
 
+fn remove_store_lock(root: &Path) -> Result<(), BackupError> {
+    let path = root.join(STORE_LOCK_FILE_NAME);
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(io_error("remove restored lease file", &path, source)),
+    }
+}
+
 fn unique_path(parent: &Path, prefix: &str) -> Result<PathBuf, BackupError> {
     let mut random = [0_u8; 16];
     getrandom::fill(&mut random).map_err(|_| BackupError::RandomUnavailable)?;
@@ -2474,5 +2589,56 @@ mod tests {
             })
             .count();
         assert_eq!(leftovers, 0);
+    }
+
+    #[test]
+    fn stage_restore_publishes_a_recovered_store_with_identity_checks() {
+        let parent = tempfile::tempdir().expect("parent");
+        #[cfg(unix)]
+        fs::set_permissions(parent.path(), fs::Permissions::from_mode(0o700)).expect("private");
+        let source = parent.path().join("source");
+        fs::create_dir(&source).expect("source");
+        {
+            let (store, _) =
+                DurableStore::open(&source, DurabilityLevel::Sync).expect("open source");
+            store
+                .put("kept".to_owned(), moirai_core_types::TensorData::default())
+                .expect("put");
+        }
+        let scratch = parent.path().join("scratch");
+        fs::create_dir(&scratch).expect("scratch");
+        let backup = parent.path().join("backup");
+        let summary = create_backup(
+            &source,
+            &backup,
+            &BackupOptions::default().with_verification_scratch_parent(&scratch),
+        )
+        .expect("create");
+
+        let wrong = StoreIdentity([0x11; IDENTITY_BYTES]);
+        assert!(matches!(
+            restore_backup(
+                &backup,
+                parent.path().join("wrong"),
+                &RestoreOptions::default().with_expected_store_identity(wrong),
+            ),
+            Err(BackupError::IdentityMismatch { .. })
+        ));
+        let target = parent.path().join("restored");
+        let restored = restore_backup(
+            &backup,
+            &target,
+            &RestoreOptions::default().with_expected_store_identity(summary.store_identity()),
+        )
+        .expect("restore");
+        assert_eq!(restored, summary);
+        assert!(!target.join(STORE_LOCK_FILE_NAME).exists());
+        let (store, _) = DurableStore::open(&target, DurabilityLevel::Sync).expect("open");
+        assert!(store.get("kept").expect("get").is_some());
+        drop(store);
+        assert!(matches!(
+            restore_backup(&backup, &target, &RestoreOptions::default()),
+            Err(BackupError::DestinationExists(_))
+        ));
     }
 }
