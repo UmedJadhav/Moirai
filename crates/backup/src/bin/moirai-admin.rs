@@ -16,11 +16,13 @@ use moirai_backup::{
     restore_backup, verify_backup,
 };
 use moirai_security_audit::{
-    Action, Actor, ArtifactId, AuditEvent, EventTimestamp, OperationId, Outcome, SystemActor,
-    Target, TargetId, TargetKind,
+    Action, Actor, ArchiveCorrelation, ArtifactId, AuditArchiveRequest, AuditEvent,
+    CombinedAuditArchiveInfo, EventTimestamp, OperationId, Outcome, RequestId, SystemActor, Target,
+    TargetId, TargetKind, create_combined_audit_archive, read_reconciliation_records,
+    verify_combined_audit_archive,
 };
 
-const USAGE: &str = "usage: moirai-admin backup SOURCE DESTINATION\n       moirai-admin verify BACKUP\n       moirai-admin restore BACKUP TARGET EXPECTED_STORE_IDENTITY";
+const USAGE: &str = "usage: moirai-admin backup SOURCE DESTINATION\n       moirai-admin verify BACKUP\n       moirai-admin restore BACKUP TARGET EXPECTED_STORE_IDENTITY\n       moirai-admin audit-reconcile AUDIT_LEDGER REQUEST_CORRELATION|all AFTER_SEQUENCE LIMIT\n       moirai-admin audit-archive-create AUDIT_LEDGER ARCHIVE CREATED_AT_UNIX_MS OPERATOR_CORRELATION CUSTODY_CORRELATION\n       moirai-admin audit-archive-verify ARCHIVE";
 const AUDIT_FAILURE_EXIT: u8 = 3;
 const BACKUP_TARGET_ID: &str = "backup-artifact";
 const RESTORE_TARGET_ID: &str = "restored-database";
@@ -37,6 +39,20 @@ enum Command {
         backup: PathBuf,
         target: PathBuf,
         expected_identity: StoreIdentity,
+    },
+    AuditReconcile {
+        audit_ledger: PathBuf,
+        request_id: Option<RequestId>,
+        after_sequence: u64,
+        maximum_records: usize,
+    },
+    AuditArchiveCreate {
+        audit_ledger: PathBuf,
+        archive: PathBuf,
+        request: AuditArchiveRequest,
+    },
+    AuditArchiveVerify {
+        archive: PathBuf,
     },
 }
 
@@ -110,7 +126,117 @@ fn execute(command: Command) -> ExitCode {
                 result,
             )
         }
+        Command::AuditReconcile {
+            audit_ledger,
+            request_id,
+            after_sequence,
+            maximum_records,
+        } => execute_audit_reconcile(audit_ledger, request_id, after_sequence, maximum_records),
+        Command::AuditArchiveCreate {
+            audit_ledger,
+            archive,
+            request,
+        } => match create_combined_audit_archive(audit_ledger, archive, &request) {
+            Ok(info) => print_audit_archive_info("audit_archive_created", &info),
+            Err(error) => {
+                eprintln!("audit archive creation failed: {error}");
+                ExitCode::FAILURE
+            }
+        },
+        Command::AuditArchiveVerify { archive } => match verify_combined_audit_archive(archive) {
+            Ok(info) => print_audit_archive_info("audit_archive_verified", &info),
+            Err(error) => {
+                eprintln!("audit archive verification failed: {error}");
+                ExitCode::FAILURE
+            }
+        },
     }
+}
+
+fn print_audit_archive_info(kind: &str, info: &CombinedAuditArchiveInfo) -> ExitCode {
+    println!(
+        "{}",
+        serde_json::json!({
+            "kind": kind,
+            "manifest_version": moirai_security_audit::COMBINED_AUDIT_ARCHIVE_MANIFEST_VERSION,
+            "ledger_version": info.ledger_version(),
+            "ledger_entries": info.ledger_entry_count(),
+            "ledger_bytes": info.ledger_byte_length(),
+            "ledger_terminal_chain_digest": encode_hex(info.ledger_terminal_chain_digest()),
+            "ledger_source_digest": encode_hex(info.ledger_source_digest()),
+            "reconciliation_version": info.reconciliation_version(),
+            "reconciliation_entries": info.reconciliation_entry_count(),
+            "reconciliation_bytes": info.reconciliation_byte_length(),
+            "reconciliation_terminal_chain_digest": encode_hex(
+                info.reconciliation_terminal_chain_digest(),
+            ),
+            "reconciliation_source_digest": encode_hex(info.reconciliation_source_digest()),
+            "archive_digest": encode_hex(info.archive_digest()),
+            "created_at_utc_unix_ms": info.created_at_utc_unix_ms(),
+            "operator_correlation": info.operator_correlation().as_str(),
+            "custody_correlation": info.custody_correlation().as_str(),
+        })
+    );
+    ExitCode::SUCCESS
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+
+    let mut encoded = String::with_capacity(bytes.len().saturating_mul(2));
+    for byte in bytes {
+        write!(&mut encoded, "{byte:02x}").expect("writing to String cannot fail");
+    }
+    encoded
+}
+
+fn execute_audit_reconcile(
+    audit_ledger: PathBuf,
+    request_id: Option<RequestId>,
+    after_sequence: u64,
+    maximum_records: usize,
+) -> ExitCode {
+    let page = match read_reconciliation_records(
+        audit_ledger,
+        request_id,
+        after_sequence,
+        maximum_records,
+    ) {
+        Ok(page) => page,
+        Err(error) => {
+            eprintln!("audit reconciliation read failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    for entry in page.records() {
+        let record = entry.record();
+        println!(
+            "{}",
+            serde_json::json!({
+                "kind": "reconciliation_record",
+                "sequence": entry.sequence(),
+                "timestamp_unix_ms": record.timestamp().as_unix_millis(),
+                "boundary": record.boundary(),
+                "action": record.action(),
+                "outcome": record.outcome(),
+                "request_id": record.request_id(),
+                "operation_id": record.operation_id(),
+                "artifact_id": record.artifact_id(),
+            })
+        );
+    }
+    let recovery = page.recovery();
+    println!(
+        "{}",
+        serde_json::json!({
+            "kind": "reconciliation_summary",
+            "verified_entries": recovery.entries(),
+            "verified_bytes": recovery.valid_bytes(),
+            "returned_records": page.records().len(),
+            "has_more": page.has_more(),
+        })
+    );
+    ExitCode::SUCCESS
 }
 
 fn finish_audited(
@@ -246,8 +372,65 @@ fn parse_arguments(mut arguments: impl Iterator<Item = OsString>) -> Result<Comm
                 expected_identity,
             })
         }
+        Some("audit-reconcile") => {
+            let audit_ledger = arguments.next().ok_or(())?.into();
+            let request_id = arguments
+                .next()
+                .and_then(|value| value.into_string().ok())
+                .ok_or(())?;
+            let request_id = if request_id == "all" {
+                None
+            } else {
+                Some(request_id.parse().map_err(|_| ())?)
+            };
+            let after_sequence = parse_decimal(arguments.next())?;
+            let maximum_records = parse_decimal(arguments.next())?;
+            require_end(&mut arguments)?;
+            Ok(Command::AuditReconcile {
+                audit_ledger,
+                request_id,
+                after_sequence,
+                maximum_records,
+            })
+        }
+        Some("audit-archive-create") => {
+            let audit_ledger = arguments.next().ok_or(())?.into();
+            let archive = arguments.next().ok_or(())?.into();
+            let created_at_utc = EventTimestamp::from_unix_millis(parse_decimal(arguments.next())?);
+            let operator_correlation = arguments
+                .next()
+                .and_then(|value| value.into_string().ok())
+                .ok_or(())?;
+            let custody_correlation = arguments
+                .next()
+                .and_then(|value| value.into_string().ok())
+                .ok_or(())?;
+            require_end(&mut arguments)?;
+            let request = AuditArchiveRequest::new(
+                created_at_utc,
+                ArchiveCorrelation::new(operator_correlation).map_err(|_| ())?,
+                ArchiveCorrelation::new(custody_correlation).map_err(|_| ())?,
+            );
+            Ok(Command::AuditArchiveCreate {
+                audit_ledger,
+                archive,
+                request,
+            })
+        }
+        Some("audit-archive-verify") => {
+            let archive = arguments.next().ok_or(())?.into();
+            require_end(&mut arguments)?;
+            Ok(Command::AuditArchiveVerify { archive })
+        }
         _ => Err(()),
     }
+}
+
+fn parse_decimal<T: std::str::FromStr>(value: Option<OsString>) -> Result<T, ()> {
+    value
+        .and_then(|value| value.into_string().ok())
+        .and_then(|value| value.parse().ok())
+        .ok_or(())
 }
 
 fn print_summary(message: &str, summary: BackupSummary, operation_id: Option<OperationId>) {
