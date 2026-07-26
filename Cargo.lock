@@ -397,6 +397,7 @@ dependencies = [
  "moirai-core-types",
  "moirai-durable-store",
  "moirai-security-audit",
+ "moirai-store-validator",
  "moirai-tensor-store",
  "rustix",
  "serde",

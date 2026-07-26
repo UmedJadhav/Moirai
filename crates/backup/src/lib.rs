@@ -16,17 +16,18 @@
 use std::{
     fmt,
     fs::{self, File, OpenOptions},
-    io::{self, BufReader, Read, Write},
+    io::{self, BufReader, BufWriter, Read, Write},
     num::{NonZeroU64, NonZeroUsize},
     path::{Path, PathBuf},
     str::FromStr,
 };
 
 use moirai_durable_store::{
-    DurableError, DurableStore, SNAPSHOT_FORMAT_VERSION, STORE_STATE_FORMAT_VERSION,
-    WAL_FORMAT_VERSION,
+    DurabilityLevel, DurableError, DurableStore, SNAPSHOT_FORMAT_VERSION,
+    STORE_STATE_FORMAT_VERSION, WAL_FORMAT_VERSION,
 };
 use moirai_security_audit::ArtifactId;
+use moirai_store_validator::{ValidationPolicy, open_durable_store_validated};
 use moirai_tensor_store::{KeyValueStore, StoreError};
 use rustix::fs::{CWD, Mode, OFlags, RenameFlags, open, renameat_with};
 use serde::{Deserialize, Serialize};
@@ -250,6 +251,82 @@ impl Default for BackupLimits {
             NonZeroU64::new(DEFAULT_MAX_MANIFEST_BYTES)
                 .expect("default maximum manifest bytes must be non-zero"),
         )
+    }
+}
+
+/// Options for backup creation and verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupOptions {
+    limits: BackupLimits,
+    validation_policy: ValidationPolicy,
+    verification_scratch_parent: PathBuf,
+    verification_scratch_is_system_default: bool,
+}
+
+impl BackupOptions {
+    #[allow(
+        clippy::unused_self,
+        reason = "qualification reads this instance's plan; production contains no fault plan"
+    )]
+    fn publication_faults(&self) -> PublicationFaults {
+        // Course: the qualification fault plan arrives with its lesson.
+        PublicationFaults::default()
+    }
+
+    /// Replaces the resource bounds.
+    #[must_use]
+    pub fn with_limits(mut self, limits: BackupLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Replaces the whole-store validation policy.
+    #[must_use]
+    pub fn with_validation_policy(mut self, policy: ValidationPolicy) -> Self {
+        self.validation_policy = policy;
+        self
+    }
+
+    /// Selects an existing directory for private verification workspaces.
+    ///
+    /// The directory is canonicalized when an operation starts and must not be
+    /// inside the backup being verified. Callers must provision enough free
+    /// space for one complete authoritative recovery set. Random child
+    /// directories are owner-only on Unix and are removed after verification.
+    #[must_use]
+    pub fn with_verification_scratch_parent(mut self, path: impl Into<PathBuf>) -> Self {
+        self.verification_scratch_parent = path.into();
+        self.verification_scratch_is_system_default = false;
+        self
+    }
+
+    /// Returns the configured resource bounds.
+    #[must_use]
+    pub const fn limits(&self) -> BackupLimits {
+        self.limits
+    }
+
+    /// Returns the configured whole-store validation policy.
+    #[must_use]
+    pub const fn validation_policy(&self) -> &ValidationPolicy {
+        &self.validation_policy
+    }
+
+    /// Returns the directory used for private verification workspaces.
+    #[must_use]
+    pub fn verification_scratch_parent(&self) -> &Path {
+        &self.verification_scratch_parent
+    }
+}
+
+impl Default for BackupOptions {
+    fn default() -> Self {
+        Self {
+            limits: BackupLimits::default(),
+            validation_policy: ValidationPolicy::default(),
+            verification_scratch_parent: std::env::temp_dir(),
+            verification_scratch_is_system_default: true,
+        }
     }
 }
 
@@ -676,6 +753,25 @@ pub enum BackupError {
     },
 }
 
+/// Verifies a backup without modifying its directory.
+///
+/// Payload sizes and digests are checked before files are copied to an isolated
+/// temporary directory. Normal recovery and whole-store validation run only on
+/// that disposable copy.
+///
+/// # Errors
+///
+/// Returns an error for missing, extra, corrupt, incompatible, non-regular, or
+/// over-limit input, when isolated recovery and validation fail, or when the
+/// isolated verification workspace cannot be durably removed.
+pub fn verify_backup(
+    backup: impl AsRef<Path>,
+    options: &BackupOptions,
+) -> Result<BackupSummary, BackupError> {
+    let backup = canonicalize_operator_directory(backup.as_ref())?;
+    verify_directory(&backup, options)
+}
+
 /// Verifies that a local administration directory is directly named, owned by
 /// the effective process user, and not writable by group or other users.
 ///
@@ -985,6 +1081,118 @@ fn hash_framed(hasher: &mut Sha256, bytes: &[u8]) -> Result<(), BackupError> {
     Ok(())
 }
 
+fn copy_one_file(
+    source: &Path,
+    destination: &Path,
+    relative: &str,
+    limits: BackupLimits,
+) -> Result<ManifestFile, BackupError> {
+    let input = open_regular_read(source)?;
+    let size = input
+        .metadata()
+        .map_err(|source_error| io_error("inspect payload", source, source_error))?
+        .len();
+    enforce_file_limit(size, limits)?;
+    let output = create_private_file(destination)
+        .map_err(|source_error| io_error("create payload", destination, source_error))?;
+    let mut reader = BufReader::with_capacity(COPY_BUFFER_BYTES, input);
+    let mut writer = BufWriter::with_capacity(COPY_BUFFER_BYTES, output);
+    let mut buffer = vec![0_u8; COPY_BUFFER_BYTES];
+    let mut copied = 0_u64;
+    let mut hasher = Sha256::new();
+    loop {
+        let read = reader
+            .read(&mut buffer)
+            .map_err(|source_error| io_error("read payload", source, source_error))?;
+        if read == 0 {
+            break;
+        }
+        writer
+            .write_all(&buffer[..read])
+            .map_err(|source_error| io_error("write payload", destination, source_error))?;
+        hasher.update(&buffer[..read]);
+        copied = copied
+            .checked_add(u64::try_from(read).map_err(|_| BackupError::SizeOverflow)?)
+            .ok_or(BackupError::SizeOverflow)?;
+        enforce_file_limit(copied, limits)?;
+    }
+    writer
+        .flush()
+        .map_err(|source_error| io_error("flush payload", destination, source_error))?;
+    writer
+        .get_ref()
+        .sync_all()
+        .map_err(|source_error| io_error("synchronize payload", destination, source_error))?;
+    if copied != size {
+        return Err(BackupError::SizeMismatch {
+            path: relative.to_owned(),
+            expected: size,
+            found: copied,
+        });
+    }
+    Ok(ManifestFile {
+        path: relative.to_owned(),
+        size_bytes: copied,
+        sha256: encode_hex(&hasher.finalize()),
+    })
+}
+
+fn verify_directory(backup: &Path, options: &BackupOptions) -> Result<BackupSummary, BackupError> {
+    let scratch = verification_scratch_parent(backup, options)?;
+    verify_directory_with_scratch(backup, options, &scratch)
+}
+
+fn verify_directory_with_scratch(
+    backup: &Path,
+    options: &BackupOptions,
+    scratch: &Path,
+) -> Result<BackupSummary, BackupError> {
+    let manifest = load_and_check_manifest(backup, options.limits())?;
+    verify_payload_catalog(backup, &manifest, options.limits())?;
+    let faults = options.publication_faults();
+    let isolated =
+        StagingDirectory::create(scratch, ".moirai-verify-", WorkspaceKind::Verification)?;
+    let result = (|| {
+        copy_manifest_payload(backup, isolated.path(), &manifest, options.limits())?;
+        sync_directory(isolated.path())?;
+        validate_recovered_state(
+            isolated.path(),
+            &manifest,
+            options.validation_policy(),
+            options.limits(),
+        )?;
+        summary_from_manifest(&manifest)
+    })();
+    isolated.finish(result, &faults)
+}
+
+fn verification_scratch_parent(
+    protected_input: &Path,
+    options: &BackupOptions,
+) -> Result<PathBuf, BackupError> {
+    let policy = if options.verification_scratch_is_system_default {
+        DirectoryTrustPolicy::SystemTemporary
+    } else {
+        DirectoryTrustPolicy::OperatorPrivate
+    };
+    let scratch = canonicalize_trusted_directory(options.verification_scratch_parent(), policy)?;
+    reject_verification_scratch_within(protected_input, &scratch)?;
+    Ok(scratch)
+}
+
+fn reject_verification_scratch_within(
+    protected_input: &Path,
+    scratch: &Path,
+) -> Result<(), BackupError> {
+    if scratch == protected_input || scratch.starts_with(protected_input) {
+        return Err(BackupError::VerificationScratchWithinInput {
+            scratch: scratch.to_path_buf(),
+            input: protected_input.to_path_buf(),
+        });
+    }
+    Ok(())
+}
+
 fn load_and_check_manifest(
     root: &Path,
     limits: BackupLimits,
@@ -1209,6 +1417,77 @@ fn digest_file(
         });
     }
     Ok(hasher.finalize().into())
+}
+
+fn copy_manifest_payload(
+    source: &Path,
+    destination: &Path,
+    manifest: &BackupManifest,
+    limits: BackupLimits,
+) -> Result<(), BackupError> {
+    let mut total = 0_u64;
+    for entry in &manifest.files {
+        let copied = copy_one_file(
+            &source.join(&entry.path),
+            &destination.join(&entry.path),
+            &entry.path,
+            limits,
+        )?;
+        if copied.size_bytes != entry.size_bytes {
+            return Err(BackupError::SizeMismatch {
+                path: entry.path.clone(),
+                expected: entry.size_bytes,
+                found: copied.size_bytes,
+            });
+        }
+        if copied.sha256 != entry.sha256 {
+            return Err(BackupError::DigestMismatch(entry.path.clone()));
+        }
+        total = total
+            .checked_add(copied.size_bytes)
+            .ok_or(BackupError::SizeOverflow)?;
+        enforce_total_limit(total, limits)?;
+    }
+    Ok(())
+}
+
+fn validate_recovered_state(
+    root: &Path,
+    manifest: &BackupManifest,
+    policy: &ValidationPolicy,
+    limits: BackupLimits,
+) -> Result<(), BackupError> {
+    let (store, _) =
+        open_durable_store_validated(root, DurabilityLevel::Sync, policy).map_err(|source| {
+            BackupError::Recovery {
+                path: root.to_path_buf(),
+                source,
+            }
+        })?;
+    let found_identity = read_store_identity(&root.join(IDENTITY_FILE_NAME))?;
+    let expected_identity = manifest.store_identity()?;
+    if found_identity != expected_identity {
+        return Err(BackupError::IdentityMismatch {
+            expected: expected_identity,
+            found: found_identity,
+        });
+    }
+    let (found_digest, found_count) = logical_state_digest(&store, limits)?;
+    let expected_digest = manifest.state_digest()?;
+    if found_digest != expected_digest {
+        return Err(BackupError::StateDigestMismatch {
+            expected: expected_digest,
+            found: found_digest,
+        });
+    }
+    if found_count != manifest.record_count {
+        return Err(BackupError::RecordCountMismatch {
+            expected: manifest.record_count,
+            found: found_count,
+        });
+    }
+    drop(store);
+    Ok(())
 }
 
 fn summary_from_manifest(manifest: &BackupManifest) -> Result<BackupSummary, BackupError> {
@@ -1885,5 +2164,75 @@ mod tests {
         let mut value = serde_json::to_value(&manifest).expect("value");
         value["unexpected"] = serde_json::json!(true);
         assert!(serde_json::from_value::<BackupManifest>(value).is_err());
+    }
+
+    #[test]
+    fn stage_verification_recovers_an_isolated_copy_without_touching_input() {
+        let parent = tempfile::tempdir().expect("parent");
+        let source = parent.path().join("source");
+        fs::create_dir(&source).expect("source");
+        {
+            let (store, _) =
+                DurableStore::open(&source, DurabilityLevel::Sync).expect("open source");
+            store
+                .put(
+                    "record".to_owned(),
+                    moirai_core_types::TensorData::default(),
+                )
+                .expect("put");
+        }
+        let identity = ensure_store_identity(&source).expect("identity");
+        let backup = parent.path().join("backup");
+        fs::create_dir(&backup).expect("backup");
+        #[cfg(unix)]
+        fs::set_permissions(&backup, fs::Permissions::from_mode(0o700)).expect("private");
+        let limits = BackupLimits::default();
+        let files = {
+            let mut entries = Vec::new();
+            for name in [IDENTITY_FILE_NAME, WAL_FILE_NAME] {
+                entries.push(
+                    copy_one_file(&source.join(name), &backup.join(name), name, limits)
+                        .expect("copy"),
+                );
+            }
+            entries
+        };
+        let (store, _) = DurableStore::open(&source, DurabilityLevel::Sync).expect("reopen");
+        let (digest, count) = logical_state_digest(&store, limits).expect("digest");
+        drop(store);
+        let manifest = BackupManifest {
+            manifest_format_version: MANIFEST_FORMAT_VERSION,
+            software_version: "course".to_owned(),
+            wal_format_version: WAL_FORMAT_VERSION,
+            snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+            store_state_format_version: STORE_STATE_FORMAT_VERSION,
+            store_identity_format_version: STORE_IDENTITY_FORMAT_VERSION,
+            store_identity: identity.as_hex(),
+            created_unix_seconds: 1,
+            state_digest: digest.as_hex(),
+            record_count: count,
+            files,
+        };
+        fs::write(
+            backup.join(MANIFEST_FILE_NAME),
+            serde_json::to_vec(&manifest).expect("encode"),
+        )
+        .expect("manifest");
+        let before = fs::read_dir(&backup).expect("list").count();
+        let scratch = parent.path().join("scratch");
+        fs::create_dir(&scratch).expect("scratch");
+        #[cfg(unix)]
+        fs::set_permissions(&scratch, fs::Permissions::from_mode(0o700)).expect("private");
+        let options = BackupOptions::default().with_verification_scratch_parent(&scratch);
+        let summary = verify_backup(&backup, &options).expect("verify");
+        assert_eq!(summary.record_count(), 1);
+        assert_eq!(summary.store_identity(), identity);
+        assert_eq!(fs::read_dir(&backup).expect("list").count(), before);
+        assert_eq!(fs::read_dir(&scratch).expect("scratch").count(), 0);
+        let nested = BackupOptions::default().with_verification_scratch_parent(&backup);
+        assert!(matches!(
+            verify_backup(&backup, &nested),
+            Err(BackupError::VerificationScratchWithinInput { .. })
+        ));
     }
 }
