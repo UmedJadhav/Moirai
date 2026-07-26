@@ -14,6 +14,14 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(feature = "durability-qualification")]
+use std::collections::BTreeMap;
+#[cfg(feature = "durability-qualification")]
+use std::{
+    sync::{Arc, Condvar, Mutex},
+    time::Duration,
+};
+
 use moirai_durable_store::{
     DurabilityLevel, DurableError, DurableStore, SNAPSHOT_FORMAT_VERSION,
     STORE_STATE_FORMAT_VERSION, WAL_FORMAT_VERSION,
@@ -72,6 +80,291 @@ const MAX_STAGING_ATTEMPTS: usize = 16;
 const STATE_DIGEST_DOMAIN: &[u8] = b"moirai-state-digest-v1";
 const ARTIFACT_ID_DOMAIN: &[u8] = b"moirai-backup-artifact-v1\0";
 
+/// Staging workspace selected by the deterministic publication test seam.
+#[cfg(feature = "durability-qualification")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PublicationWorkspace {
+    /// Workspace used to assemble a new backup.
+    Backup,
+    /// Isolated workspace used while verifying a backup.
+    Verification,
+    /// Workspace used to assemble a restored store.
+    Restore,
+}
+
+/// Filesystem boundary selected by the deterministic publication test seam.
+#[cfg(feature = "durability-qualification")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PublicationOperation {
+    /// No-replace rename that makes a backup or restore visible.
+    Rename,
+    /// Parent-directory synchronization after publication.
+    SynchronizePublicationParent,
+    /// Recursive removal of an unpublished staging workspace.
+    RemoveStaging,
+    /// Parent-directory synchronization after staging cleanup.
+    SynchronizeCleanupParent,
+}
+
+/// Exact boundary addressed by a deterministic publication fault.
+#[cfg(feature = "durability-qualification")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PublicationFaultPoint {
+    /// Workspace affected by the operation.
+    pub workspace: PublicationWorkspace,
+    /// Filesystem operation that fails.
+    pub operation: PublicationOperation,
+}
+
+#[cfg(feature = "durability-qualification")]
+impl PublicationFaultPoint {
+    /// Creates an exact deterministic fault point.
+    #[must_use]
+    pub const fn new(workspace: PublicationWorkspace, operation: PublicationOperation) -> Self {
+        Self {
+            workspace,
+            operation,
+        }
+    }
+}
+
+/// Portable failure category used by deterministic publication tests.
+#[cfg(feature = "durability-qualification")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublicationFailure {
+    /// The storage device has no remaining capacity.
+    DiskFull,
+    /// The process lacks permission for the operation.
+    PermissionDenied,
+    /// The backing filesystem rejects writes.
+    ReadOnlyFilesystem,
+    /// A generic input/output failure.
+    InputOutput,
+}
+
+#[cfg(feature = "durability-qualification")]
+const PUBLICATION_GATE_DEADLINE: Duration = Duration::from_secs(10);
+
+#[cfg(feature = "durability-qualification")]
+struct PublicationGateState {
+    status: Mutex<PublicationGateStatus>,
+    ready: Condvar,
+    deadline: Duration,
+}
+
+#[cfg(feature = "durability-qualification")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PublicationGateStatus {
+    Empty,
+    Waiting,
+    Released,
+    Poisoned,
+}
+
+/// Shared one-shot gate that releases exactly two publication invocations.
+///
+/// Each invocation waits immediately before its no-replace rename. The gate
+/// releases only after both have arrived, returns a bounded error after ten
+/// seconds, and rejects reuse after the two admitted arrivals.
+#[cfg(feature = "durability-qualification")]
+#[derive(Clone)]
+pub struct PublicationGate(Arc<PublicationGateState>);
+
+#[cfg(feature = "durability-qualification")]
+impl PublicationGate {
+    /// Creates a gate for exactly two competing publication invocations.
+    #[must_use]
+    pub fn pair() -> Self {
+        Self::with_deadline(PUBLICATION_GATE_DEADLINE)
+    }
+
+    fn with_deadline(deadline: Duration) -> Self {
+        Self(Arc::new(PublicationGateState {
+            status: Mutex::new(PublicationGateStatus::Empty),
+            ready: Condvar::new(),
+            deadline,
+        }))
+    }
+
+    fn wait(&self) -> io::Result<()> {
+        let status = self
+            .0
+            .status
+            .lock()
+            .map_err(|_| io::Error::other("publication gate is poisoned"))?;
+        let mut status = status;
+        match *status {
+            PublicationGateStatus::Empty => {
+                *status = PublicationGateStatus::Waiting;
+                let (mut status, timeout) = self
+                    .0
+                    .ready
+                    .wait_timeout_while(status, self.0.deadline, |status| {
+                        *status == PublicationGateStatus::Waiting
+                    })
+                    .map_err(|_| io::Error::other("publication gate is poisoned"))?;
+                match *status {
+                    PublicationGateStatus::Released => Ok(()),
+                    PublicationGateStatus::Poisoned => Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "publication gate deadline elapsed",
+                    )),
+                    PublicationGateStatus::Waiting if timeout.timed_out() => {
+                        *status = PublicationGateStatus::Poisoned;
+                        self.0.ready.notify_all();
+                        Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "publication gate deadline elapsed",
+                        ))
+                    }
+                    PublicationGateStatus::Empty | PublicationGateStatus::Waiting => {
+                        Err(io::Error::other("publication gate changed unexpectedly"))
+                    }
+                }
+            }
+            PublicationGateStatus::Waiting => {
+                *status = PublicationGateStatus::Released;
+                self.0.ready.notify_all();
+                Ok(())
+            }
+            PublicationGateStatus::Released => {
+                Err(io::Error::other("publication gate is exhausted"))
+            }
+            PublicationGateStatus::Poisoned => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "publication gate was poisoned by an earlier timeout",
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "durability-qualification")]
+impl fmt::Debug for PublicationGate {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PublicationGate")
+            .field("shared", &Arc::as_ptr(&self.0))
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "durability-qualification")]
+impl PartialEq for PublicationGate {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+#[cfg(feature = "durability-qualification")]
+impl Eq for PublicationGate {}
+
+#[cfg(all(test, feature = "durability-qualification"))]
+mod publication_gate_tests {
+    use std::{io, thread, time::Duration};
+
+    use super::PublicationGate;
+
+    #[test]
+    fn timeout_poisoning_rejects_every_late_arrival() {
+        let gate = PublicationGate::with_deadline(Duration::from_millis(20));
+        let first = {
+            let gate = gate.clone();
+            thread::spawn(move || gate.wait())
+        };
+        let first_error = first
+            .join()
+            .expect("join first gate arrival")
+            .expect_err("unpaired arrival must time out");
+        assert_eq!(first_error.kind(), io::ErrorKind::TimedOut);
+
+        let late_error = gate
+            .wait()
+            .expect_err("late arrival must not release a timed-out gate");
+        assert_eq!(late_error.kind(), io::ErrorKind::BrokenPipe);
+        let repeated_error = gate.wait().expect_err("poisoned gate must remain terminal");
+        assert_eq!(repeated_error.kind(), io::ErrorKind::BrokenPipe);
+    }
+}
+
+#[cfg(feature = "durability-qualification")]
+impl PublicationFailure {
+    fn into_io_error(self) -> io::Error {
+        let (kind, message) = match self {
+            Self::DiskFull => (
+                io::ErrorKind::StorageFull,
+                "injected publication capacity exhaustion",
+            ),
+            Self::PermissionDenied => (
+                io::ErrorKind::PermissionDenied,
+                "injected publication permission denial",
+            ),
+            Self::ReadOnlyFilesystem => (
+                io::ErrorKind::ReadOnlyFilesystem,
+                "injected read-only publication filesystem",
+            ),
+            Self::InputOutput => (
+                io::ErrorKind::Other,
+                "injected publication input/output failure",
+            ),
+        };
+        io::Error::new(kind, message)
+    }
+}
+
+/// Immutable deterministic fault plan for publication and workspace cleanup.
+#[cfg(feature = "durability-qualification")]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PublicationFaultPlan {
+    failures: BTreeMap<PublicationFaultPoint, PublicationFailure>,
+    rename_gates: BTreeMap<PublicationWorkspace, PublicationGate>,
+}
+
+#[cfg(feature = "durability-qualification")]
+impl PublicationFaultPlan {
+    /// Creates an empty plan that uses the standard filesystem path.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            failures: BTreeMap::new(),
+            rename_gates: BTreeMap::new(),
+        }
+    }
+
+    /// Adds or replaces the failure at one exact boundary.
+    #[must_use]
+    pub fn fail_at(mut self, point: PublicationFaultPoint, failure: PublicationFailure) -> Self {
+        self.failures.insert(point, failure);
+        self
+    }
+
+    /// Waits at the selected workspace's next publication rename.
+    ///
+    /// Two independently configured invocations must share clones of the same
+    /// gate. Each invocation can cross the gate once.
+    #[must_use]
+    pub fn gate_before_rename(
+        mut self,
+        workspace: PublicationWorkspace,
+        gate: PublicationGate,
+    ) -> Self {
+        self.rename_gates.insert(workspace, gate);
+        self
+    }
+
+    fn failure(&self, point: PublicationFaultPoint) -> Option<io::Error> {
+        self.failures
+            .get(&point)
+            .copied()
+            .map(PublicationFailure::into_io_error)
+    }
+
+    fn wait_before_rename(&self, workspace: PublicationWorkspace) -> io::Result<()> {
+        self.rename_gates
+            .get(&workspace)
+            .map_or(Ok(()), PublicationGate::wait)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WorkspaceKind {
     Backup,
@@ -79,33 +372,80 @@ enum WorkspaceKind {
     Restore,
 }
 
-// Course: the durability-qualification fault plan field arrives with the
-// qualification lesson; production builds carry no injected fault state.
 #[derive(Debug, Clone, Default)]
-struct PublicationFaults {}
+struct PublicationFaults {
+    #[cfg(feature = "durability-qualification")]
+    plan: PublicationFaultPlan,
+}
 
 impl PublicationFaults {
-    #[allow(
-        clippy::unused_self,
-        reason = "production keeps the instance fault interface but has no injected fault state"
+    #[cfg(feature = "durability-qualification")]
+    fn from_plan(plan: &PublicationFaultPlan) -> Self {
+        Self { plan: plan.clone() }
+    }
+
+    #[cfg_attr(
+        not(feature = "durability-qualification"),
+        allow(
+            clippy::unused_self,
+            reason = "production keeps the instance fault interface but has no injected fault state"
+        )
     )]
     fn failure(
         &self,
         workspace: WorkspaceKind,
         operation: InternalPublicationOperation,
     ) -> Option<io::Error> {
-        let _ = (workspace, operation);
-        None
+        #[cfg(feature = "durability-qualification")]
+        {
+            let workspace = match workspace {
+                WorkspaceKind::Backup => PublicationWorkspace::Backup,
+                WorkspaceKind::Verification => PublicationWorkspace::Verification,
+                WorkspaceKind::Restore => PublicationWorkspace::Restore,
+            };
+            let operation = match operation {
+                InternalPublicationOperation::Rename => PublicationOperation::Rename,
+                InternalPublicationOperation::SynchronizePublicationParent => {
+                    PublicationOperation::SynchronizePublicationParent
+                }
+                InternalPublicationOperation::RemoveStaging => PublicationOperation::RemoveStaging,
+                InternalPublicationOperation::SynchronizeCleanupParent => {
+                    PublicationOperation::SynchronizeCleanupParent
+                }
+            };
+            self.plan
+                .failure(PublicationFaultPoint::new(workspace, operation))
+        }
+        #[cfg(not(feature = "durability-qualification"))]
+        {
+            let _ = (workspace, operation);
+            None
+        }
     }
 
-    #[allow(
-        clippy::unused_self,
-        clippy::unnecessary_wraps,
-        reason = "the fallible instance gate is a no-op only when qualification is disabled"
+    #[cfg_attr(
+        not(feature = "durability-qualification"),
+        allow(
+            clippy::unused_self,
+            clippy::unnecessary_wraps,
+            reason = "the fallible instance gate is a no-op only when qualification is disabled"
+        )
     )]
     fn wait_before_rename(&self, workspace: WorkspaceKind) -> io::Result<()> {
-        let _ = workspace;
-        Ok(())
+        #[cfg(feature = "durability-qualification")]
+        {
+            let workspace = match workspace {
+                WorkspaceKind::Backup => PublicationWorkspace::Backup,
+                WorkspaceKind::Verification => PublicationWorkspace::Verification,
+                WorkspaceKind::Restore => PublicationWorkspace::Restore,
+            };
+            self.plan.wait_before_rename(workspace)
+        }
+        #[cfg(not(feature = "durability-qualification"))]
+        {
+            let _ = workspace;
+            Ok(())
+        }
     }
 }
 
@@ -254,16 +594,27 @@ pub struct BackupOptions {
     validation_policy: ValidationPolicy,
     verification_scratch_parent: PathBuf,
     verification_scratch_is_system_default: bool,
+    #[cfg(feature = "durability-qualification")]
+    publication_fault_plan: PublicationFaultPlan,
 }
 
 impl BackupOptions {
-    #[allow(
-        clippy::unused_self,
-        reason = "qualification reads this instance's plan; production contains no fault plan"
+    #[cfg_attr(
+        not(feature = "durability-qualification"),
+        allow(
+            clippy::unused_self,
+            reason = "qualification reads this instance's plan; production contains no fault plan"
+        )
     )]
     fn publication_faults(&self) -> PublicationFaults {
-        // Course: the qualification fault plan arrives with its lesson.
-        PublicationFaults::default()
+        #[cfg(feature = "durability-qualification")]
+        {
+            PublicationFaults::from_plan(&self.publication_fault_plan)
+        }
+        #[cfg(not(feature = "durability-qualification"))]
+        {
+            PublicationFaults::default()
+        }
     }
 
     /// Replaces the resource bounds.
@@ -310,6 +661,14 @@ impl BackupOptions {
     pub fn verification_scratch_parent(&self) -> &Path {
         &self.verification_scratch_parent
     }
+
+    /// Installs deterministic publication failures for qualification tests.
+    #[cfg(feature = "durability-qualification")]
+    #[must_use]
+    pub fn with_publication_fault_plan(mut self, plan: PublicationFaultPlan) -> Self {
+        self.publication_fault_plan = plan;
+        self
+    }
 }
 
 impl Default for BackupOptions {
@@ -319,6 +678,8 @@ impl Default for BackupOptions {
             validation_policy: ValidationPolicy::default(),
             verification_scratch_parent: std::env::temp_dir(),
             verification_scratch_is_system_default: true,
+            #[cfg(feature = "durability-qualification")]
+            publication_fault_plan: PublicationFaultPlan::default(),
         }
     }
 }
@@ -329,16 +690,27 @@ pub struct RestoreOptions {
     limits: BackupLimits,
     validation_policy: ValidationPolicy,
     expected_store_identity: Option<StoreIdentity>,
+    #[cfg(feature = "durability-qualification")]
+    publication_fault_plan: PublicationFaultPlan,
 }
 
 impl RestoreOptions {
-    #[allow(
-        clippy::unused_self,
-        reason = "qualification reads this instance's plan; production contains no fault plan"
+    #[cfg_attr(
+        not(feature = "durability-qualification"),
+        allow(
+            clippy::unused_self,
+            reason = "qualification reads this instance's plan; production contains no fault plan"
+        )
     )]
     fn publication_faults(&self) -> PublicationFaults {
-        // Course: the qualification fault plan arrives with its lesson.
-        PublicationFaults::default()
+        #[cfg(feature = "durability-qualification")]
+        {
+            PublicationFaults::from_plan(&self.publication_fault_plan)
+        }
+        #[cfg(not(feature = "durability-qualification"))]
+        {
+            PublicationFaults::default()
+        }
     }
 
     /// Replaces the resource bounds.
@@ -378,6 +750,14 @@ impl RestoreOptions {
     #[must_use]
     pub const fn validation_policy(&self) -> &ValidationPolicy {
         &self.validation_policy
+    }
+
+    /// Installs deterministic publication failures for qualification tests.
+    #[cfg(feature = "durability-qualification")]
+    #[must_use]
+    pub fn with_publication_fault_plan(mut self, plan: PublicationFaultPlan) -> Self {
+        self.publication_fault_plan = plan;
+        self
     }
 }
 
