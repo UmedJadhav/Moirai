@@ -395,7 +395,9 @@ version = "0.1.0"
 dependencies = [
  "moirai-durable-store",
  "moirai-tensor-store",
+ "rustix",
  "serde_json",
+ "tempfile",
  "thiserror",
 ]
 

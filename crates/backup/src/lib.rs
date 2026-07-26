@@ -4,11 +4,19 @@
 //! same-parent staging directory, and accepted only after recovery and
 //! whole-store validation succeed on an isolated copy.
 
-use std::{fmt, io, path::PathBuf, str::FromStr};
+use std::{
+    fmt, fs, io,
+    num::{NonZeroU64, NonZeroUsize},
+    path::{Path, PathBuf},
+    str::FromStr,
+};
 
 use moirai_durable_store::DurableError;
 use moirai_tensor_store::StoreError;
 use thiserror::Error;
+
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 /// Name of the strict backup manifest.
 pub const MANIFEST_FILE_NAME: &str = "manifest.json";
@@ -36,6 +44,10 @@ pub enum DirectoryTrustViolation {
 }
 
 const IDENTITY_BYTES: usize = 32;
+const DEFAULT_MAX_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+const DEFAULT_MAX_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const DEFAULT_MAX_RECORDS: usize = 10_000_000;
+const DEFAULT_MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 
 /// A persistent, random logical-store identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -98,6 +110,72 @@ impl FromStr for StateDigest {
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         Ok(Self(decode_digest(value, "state digest")?))
+    }
+}
+
+/// Hard bounds applied while creating, verifying, and restoring backups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackupLimits {
+    file_bytes: NonZeroU64,
+    total_bytes: NonZeroU64,
+    records: NonZeroUsize,
+    manifest_bytes: NonZeroU64,
+}
+
+impl BackupLimits {
+    /// Creates a complete set of non-zero resource bounds.
+    #[must_use]
+    pub const fn new(
+        max_file_bytes: NonZeroU64,
+        max_total_bytes: NonZeroU64,
+        max_records: NonZeroUsize,
+        max_manifest_bytes: NonZeroU64,
+    ) -> Self {
+        Self {
+            file_bytes: max_file_bytes,
+            total_bytes: max_total_bytes,
+            records: max_records,
+            manifest_bytes: max_manifest_bytes,
+        }
+    }
+
+    /// Maximum bytes accepted for one payload file.
+    #[must_use]
+    pub const fn max_file_bytes(self) -> u64 {
+        self.file_bytes.get()
+    }
+
+    /// Maximum aggregate payload bytes accepted for one backup.
+    #[must_use]
+    pub const fn max_total_bytes(self) -> u64 {
+        self.total_bytes.get()
+    }
+
+    /// Maximum logical records accepted during validation.
+    #[must_use]
+    pub const fn max_records(self) -> usize {
+        self.records.get()
+    }
+
+    /// Maximum encoded manifest bytes accepted during parsing.
+    #[must_use]
+    pub const fn max_manifest_bytes(self) -> u64 {
+        self.manifest_bytes.get()
+    }
+}
+
+impl Default for BackupLimits {
+    fn default() -> Self {
+        Self::new(
+            NonZeroU64::new(DEFAULT_MAX_FILE_BYTES)
+                .expect("default maximum file bytes must be non-zero"),
+            NonZeroU64::new(DEFAULT_MAX_TOTAL_BYTES)
+                .expect("default maximum total bytes must be non-zero"),
+            NonZeroUsize::new(DEFAULT_MAX_RECORDS)
+                .expect("default maximum record count must be non-zero"),
+            NonZeroU64::new(DEFAULT_MAX_MANIFEST_BYTES)
+                .expect("default maximum manifest bytes must be non-zero"),
+        )
     }
 }
 
@@ -350,6 +428,149 @@ pub enum BackupError {
     },
 }
 
+/// Verifies that a local administration directory is directly named, owned by
+/// the effective process user, and not writable by group or other users.
+///
+/// On platforms without Unix ownership and mode bits, this verifies that the
+/// path directly names a directory and is not a symbolic link.
+///
+/// # Errors
+///
+/// Returns a typed trust violation, a missing-directory error, or an I/O error
+/// without changing the directory.
+pub fn validate_operator_directory(path: impl AsRef<Path>) -> Result<(), BackupError> {
+    canonicalize_trusted_directory(path.as_ref(), DirectoryTrustPolicy::OperatorPrivate).map(|_| ())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DirectoryTrustPolicy {
+    OperatorPrivate,
+    SystemTemporary,
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "course: backup and restore call this later")
+)]
+fn canonicalize_operator_directory(path: &Path) -> Result<PathBuf, BackupError> {
+    canonicalize_trusted_directory(path, DirectoryTrustPolicy::OperatorPrivate)
+}
+
+fn canonicalize_trusted_directory(
+    path: &Path,
+    policy: DirectoryTrustPolicy,
+) -> Result<PathBuf, BackupError> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(source) if source.kind() == io::ErrorKind::NotFound => {
+            return Err(BackupError::DirectoryMissing(path.to_path_buf()));
+        }
+        Err(source) => return Err(io_error("inspect trusted directory", path, source)),
+    };
+    if metadata.file_type().is_symlink() {
+        return Err(untrusted_directory(
+            path,
+            DirectoryTrustViolation::SymbolicLink,
+        ));
+    }
+    if !metadata.is_dir() {
+        return Err(untrusted_directory(
+            path,
+            DirectoryTrustViolation::NotDirectory,
+        ));
+    }
+    validate_directory_metadata(path, &metadata, policy)?;
+    fs::canonicalize(path).map_err(|source| io_error("canonicalize directory", path, source))
+}
+
+#[cfg(unix)]
+fn validate_directory_metadata(
+    path: &Path,
+    metadata: &fs::Metadata,
+    policy: DirectoryTrustPolicy,
+) -> Result<(), BackupError> {
+    let owner = metadata.uid();
+    let effective_owner = rustix::process::geteuid().as_raw();
+    let mode = metadata.permissions().mode();
+    unix_directory_trust_violation(owner, effective_owner, mode, policy)
+        .map_or(Ok(()), |reason| Err(untrusted_directory(path, reason)))
+}
+
+#[cfg(unix)]
+fn unix_directory_trust_violation(
+    owner: u32,
+    effective_owner: u32,
+    mode: u32,
+    policy: DirectoryTrustPolicy,
+) -> Option<DirectoryTrustViolation> {
+    if owner == effective_owner && mode & 0o022 == 0 {
+        return None;
+    }
+    if policy == DirectoryTrustPolicy::SystemTemporary && owner == 0 && mode & 0o1000 != 0 {
+        return None;
+    }
+    Some(if owner == effective_owner {
+        DirectoryTrustViolation::WritableByOthers
+    } else {
+        DirectoryTrustViolation::OwnerMismatch
+    })
+}
+
+#[cfg(all(test, unix))]
+mod directory_trust_tests {
+    use super::*;
+
+    #[test]
+    fn unix_directory_policy_is_closed_over_owner_mode_and_system_temporary_exception() {
+        assert_eq!(
+            unix_directory_trust_violation(
+                1_000,
+                1_001,
+                0o700,
+                DirectoryTrustPolicy::OperatorPrivate
+            ),
+            Some(DirectoryTrustViolation::OwnerMismatch)
+        );
+        assert_eq!(
+            unix_directory_trust_violation(
+                1_000,
+                1_000,
+                0o770,
+                DirectoryTrustPolicy::OperatorPrivate
+            ),
+            Some(DirectoryTrustViolation::WritableByOthers)
+        );
+        assert_eq!(
+            unix_directory_trust_violation(0, 1_000, 0o1777, DirectoryTrustPolicy::SystemTemporary),
+            None
+        );
+        assert_eq!(
+            unix_directory_trust_violation(0, 1_000, 0o1777, DirectoryTrustPolicy::OperatorPrivate),
+            Some(DirectoryTrustViolation::OwnerMismatch)
+        );
+        assert_eq!(
+            unix_directory_trust_violation(0, 1_000, 0o0777, DirectoryTrustPolicy::SystemTemporary),
+            Some(DirectoryTrustViolation::OwnerMismatch)
+        );
+    }
+}
+
+#[cfg(not(unix))]
+fn validate_directory_metadata(
+    _path: &Path,
+    _metadata: &fs::Metadata,
+    _policy: DirectoryTrustPolicy,
+) -> Result<(), BackupError> {
+    Ok(())
+}
+
+fn untrusted_directory(path: &Path, reason: DirectoryTrustViolation) -> BackupError {
+    BackupError::UntrustedDirectory {
+        path: path.to_path_buf(),
+        reason,
+    }
+}
+
 fn encode_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut encoded = String::with_capacity(bytes.len().saturating_mul(2));
@@ -378,6 +599,14 @@ const fn decode_nibble(value: u8) -> Option<u8> {
         b'0'..=b'9' => Some(value - b'0'),
         b'a'..=b'f' => Some(value - b'a' + 10),
         _ => None,
+    }
+}
+
+fn io_error(operation: &'static str, path: &Path, source: io::Error) -> BackupError {
+    BackupError::Io {
+        operation,
+        path: path.to_path_buf(),
+        source,
     }
 }
 
@@ -429,5 +658,55 @@ mod tests {
             StagingCleanupStep::SynchronizeParent.to_string(),
             "synchronize cleanup parent"
         );
+    }
+
+    #[test]
+    fn stage_operator_directory_rejects_links_files_and_missing_paths() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let private = root.path().join("private");
+        fs::create_dir(&private).expect("private directory");
+        #[cfg(unix)]
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o700))
+            .expect("owner-only permissions");
+        validate_operator_directory(&private).expect("private directory is trusted");
+        assert_eq!(
+            canonicalize_operator_directory(&private).expect("canonical directory"),
+            fs::canonicalize(&private).expect("canonicalize")
+        );
+
+        let file = root.path().join("file");
+        fs::write(&file, b"not a directory").expect("file");
+        assert!(matches!(
+            validate_operator_directory(&file),
+            Err(BackupError::UntrustedDirectory {
+                reason: DirectoryTrustViolation::NotDirectory,
+                ..
+            })
+        ));
+        assert!(matches!(
+            validate_operator_directory(root.path().join("missing")),
+            Err(BackupError::DirectoryMissing(_))
+        ));
+        #[cfg(unix)]
+        {
+            let link = root.path().join("link");
+            std::os::unix::fs::symlink(&private, &link).expect("symlink");
+            assert!(matches!(
+                validate_operator_directory(&link),
+                Err(BackupError::UntrustedDirectory {
+                    reason: DirectoryTrustViolation::SymbolicLink,
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn stage_default_limits_are_bounded_and_nonzero() {
+        let limits = BackupLimits::default();
+        assert_eq!(limits.max_file_bytes(), 1024 * 1024 * 1024);
+        assert_eq!(limits.max_total_bytes(), 2 * 1024 * 1024 * 1024);
+        assert_eq!(limits.max_records(), 10_000_000);
+        assert_eq!(limits.max_manifest_bytes(), 1024 * 1024);
     }
 }
