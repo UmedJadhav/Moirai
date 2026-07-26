@@ -3,6 +3,15 @@
 //! Backups are created from an exclusively leased store, published through a
 //! same-parent staging directory, and accepted only after recovery and
 //! whole-store validation succeed on an isolated copy.
+// Course: backup creation, verification, and restore call the staged
+// helpers in later lessons; until then they are exercised only by tests.
+#![cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "course: operations call these helpers in later lessons"
+    )
+)]
 
 use std::{
     fmt,
@@ -20,7 +29,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 #[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 
 /// Name of the strict backup manifest.
 pub const MANIFEST_FILE_NAME: &str = "manifest.json";
@@ -56,7 +65,53 @@ const DEFAULT_MAX_FILE_BYTES: u64 = 1024 * 1024 * 1024;
 const DEFAULT_MAX_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const DEFAULT_MAX_RECORDS: usize = 10_000_000;
 const DEFAULT_MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+const MAX_STAGING_ATTEMPTS: usize = 16;
 const STATE_DIGEST_DOMAIN: &[u8] = b"moirai-state-digest-v1";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkspaceKind {
+    Backup,
+    Verification,
+    Restore,
+}
+
+// Course: the durability-qualification fault plan field arrives with the
+// qualification lesson; production builds carry no injected fault state.
+#[derive(Debug, Clone, Default)]
+struct PublicationFaults {}
+
+impl PublicationFaults {
+    #[allow(
+        clippy::unused_self,
+        reason = "production keeps the instance fault interface but has no injected fault state"
+    )]
+    fn failure(
+        &self,
+        workspace: WorkspaceKind,
+        operation: InternalPublicationOperation,
+    ) -> Option<io::Error> {
+        let _ = (workspace, operation);
+        None
+    }
+
+    #[allow(
+        clippy::unused_self,
+        clippy::unnecessary_wraps,
+        reason = "the fallible instance gate is a no-op only when qualification is disabled"
+    )]
+    fn wait_before_rename(&self, workspace: WorkspaceKind) -> io::Result<()> {
+        let _ = workspace;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InternalPublicationOperation {
+    Rename,
+    SynchronizePublicationParent,
+    RemoveStaging,
+    SynchronizeCleanupParent,
+}
 
 /// A persistent, random logical-store identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -211,10 +266,6 @@ impl fmt::Display for StagingCleanupStep {
 pub struct PrecedingOperationFailure(Option<Box<BackupError>>);
 
 impl PrecedingOperationFailure {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "course: staging cleanup constructs this later")
-    )]
     fn new(error: Option<BackupError>) -> Self {
         Self(error.map(Box::new))
     }
@@ -457,10 +508,6 @@ enum DirectoryTrustPolicy {
     SystemTemporary,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "course: backup and restore call this later")
-)]
 fn canonicalize_operator_directory(path: &Path) -> Result<PathBuf, BackupError> {
     canonicalize_trusted_directory(path, DirectoryTrustPolicy::OperatorPrivate)
 }
@@ -580,10 +627,51 @@ fn untrusted_directory(path: &Path, reason: DirectoryTrustViolation) -> BackupEr
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "course: backup creation calls this later")
-)]
+fn publication_target(path: &Path) -> Result<PathBuf, BackupError> {
+    let Some(name) = path.file_name() else {
+        return Err(BackupError::InvalidPublicationPath(path.to_path_buf()));
+    };
+    if name == "." || name == ".." {
+        return Err(BackupError::InvalidPublicationPath(path.to_path_buf()));
+    }
+    let parent_input = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = match canonicalize_operator_directory(parent_input) {
+        Err(BackupError::DirectoryMissing(_)) => {
+            return Err(BackupError::InvalidPublicationPath(path.to_path_buf()));
+        }
+        result => result?,
+    };
+    Ok(parent.join(name))
+}
+
+fn reject_existing_destination(path: &Path) -> Result<(), BackupError> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Err(BackupError::DestinationExists(path.to_path_buf())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(io_error("inspect destination", path, source)),
+    }
+}
+
+fn reject_publication_within_input(
+    reported_destination: &Path,
+    destination: &Path,
+    input: &Path,
+) -> Result<(), BackupError> {
+    if destination == input {
+        return Err(BackupError::SourceEqualsDestination);
+    }
+    if destination
+        .parent()
+        .is_some_and(|parent| parent.starts_with(input))
+    {
+        return Err(BackupError::PublicationWithinInput {
+            destination: reported_destination.to_path_buf(),
+            input: input.to_path_buf(),
+        });
+    }
+    Ok(())
+}
+
 fn ensure_store_identity(root: &Path) -> Result<StoreIdentity, BackupError> {
     let installed = root.join(IDENTITY_FILE_NAME);
     match fs::symlink_metadata(&installed) {
@@ -678,10 +766,6 @@ fn read_store_identity(path: &Path) -> Result<StoreIdentity, BackupError> {
     Ok(StoreIdentity(identity))
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "course: backup creation calls this later")
-)]
 fn logical_state_digest(
     store: &DurableStore,
     limits: BackupLimits,
@@ -748,6 +832,50 @@ fn create_private_file(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+fn create_private_directory(path: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(path)
+}
+
+fn publish_directory(
+    staging: &mut StagingDirectory,
+    destination: &Path,
+    faults: &PublicationFaults,
+) -> Result<(), BackupError> {
+    if let Some(source) = faults.failure(staging.workspace, InternalPublicationOperation::Rename) {
+        return Err(io_error("publish path", destination, source));
+    }
+    faults
+        .wait_before_rename(staging.workspace)
+        .map_err(|source| io_error("wait before publication rename", destination, source))?;
+    rename_no_replace(staging.path(), destination)?;
+    let parent = destination
+        .parent()
+        .ok_or_else(|| BackupError::InvalidPublicationPath(destination.to_path_buf()))?;
+    staging.disarm();
+    if let Some(source) = faults.failure(
+        staging.workspace,
+        InternalPublicationOperation::SynchronizePublicationParent,
+    ) {
+        return Err(BackupError::PublicationUncertain {
+            destination: destination.to_path_buf(),
+            source,
+        });
+    }
+    let directory = File::open(parent).map_err(|source| BackupError::PublicationUncertain {
+        destination: destination.to_path_buf(),
+        source,
+    })?;
+    directory
+        .sync_all()
+        .map_err(|source| BackupError::PublicationUncertain {
+            destination: destination.to_path_buf(),
+            source,
+        })
+}
+
 fn rename_no_replace(source: &Path, destination: &Path) -> Result<(), BackupError> {
     renameat_with(CWD, source, CWD, destination, RenameFlags::NOREPLACE).map_err(|error| {
         let source_error = io::Error::from(error);
@@ -757,6 +885,136 @@ fn rename_no_replace(source: &Path, destination: &Path) -> Result<(), BackupErro
             io_error("publish path", destination, source_error)
         }
     })
+}
+
+fn sync_directory(path: &Path) -> Result<(), BackupError> {
+    let directory = File::open(path)
+        .map_err(|source| io_error("open directory for synchronization", path, source))?;
+    directory
+        .sync_all()
+        .map_err(|source| io_error("synchronize directory", path, source))
+}
+
+fn unique_path(parent: &Path, prefix: &str) -> Result<PathBuf, BackupError> {
+    let mut random = [0_u8; 16];
+    getrandom::fill(&mut random).map_err(|_| BackupError::RandomUnavailable)?;
+    Ok(parent.join(format!("{prefix}{}", encode_hex(&random))))
+}
+
+struct StagingDirectory {
+    path: PathBuf,
+    workspace: WorkspaceKind,
+    armed: bool,
+}
+
+impl StagingDirectory {
+    fn create(parent: &Path, prefix: &str, workspace: WorkspaceKind) -> Result<Self, BackupError> {
+        for _ in 0..MAX_STAGING_ATTEMPTS {
+            let path = unique_path(parent, prefix)?;
+            match create_private_directory(&path) {
+                Ok(()) => {
+                    let staging = Self {
+                        path,
+                        workspace,
+                        armed: true,
+                    };
+                    #[cfg(unix)]
+                    if let Err(source) =
+                        fs::set_permissions(staging.path(), fs::Permissions::from_mode(0o700))
+                    {
+                        let error =
+                            io_error("set staging directory permissions", staging.path(), source);
+                        return match staging.finish::<()>(Err(error), &PublicationFaults::default())
+                        {
+                            Err(error) => Err(error),
+                            Ok(()) => unreachable!("failed staging creation returned success"),
+                        };
+                    }
+                    if let Err(error) = sync_directory(parent) {
+                        return match staging.finish::<()>(Err(error), &PublicationFaults::default())
+                        {
+                            Err(error) => Err(error),
+                            Ok(()) => unreachable!("failed staging creation returned success"),
+                        };
+                    }
+                    return Ok(staging);
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(source) => return Err(io_error("create staging directory", &path, source)),
+            }
+        }
+        Err(BackupError::RandomUnavailable)
+    }
+
+    fn path(&self) -> &Path {
+        self.path.as_path()
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    fn finish<T>(
+        mut self,
+        result: Result<T, BackupError>,
+        faults: &PublicationFaults,
+    ) -> Result<T, BackupError> {
+        if !self.armed {
+            return result;
+        }
+        let cleanup = self.cleanup(faults);
+        match cleanup {
+            Ok(()) => result,
+            Err((step, source)) => Err(BackupError::StagingCleanupFailed {
+                staging: self.path.clone(),
+                step,
+                preceding: PrecedingOperationFailure::new(result.err()),
+                cleanup: source,
+            }),
+        }
+    }
+
+    fn cleanup(
+        &mut self,
+        faults: &PublicationFaults,
+    ) -> Result<(), (StagingCleanupStep, io::Error)> {
+        self.armed = false;
+        if let Some(source) =
+            faults.failure(self.workspace, InternalPublicationOperation::RemoveStaging)
+        {
+            return Err((StagingCleanupStep::Remove, source));
+        }
+        fs::remove_dir_all(&self.path).map_err(|source| (StagingCleanupStep::Remove, source))?;
+        let Some(parent) = self.path.parent() else {
+            return Err((
+                StagingCleanupStep::SynchronizeParent,
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "staging directory has no parent",
+                ),
+            ));
+        };
+        if let Some(source) = faults.failure(
+            self.workspace,
+            InternalPublicationOperation::SynchronizeCleanupParent,
+        ) {
+            return Err((StagingCleanupStep::SynchronizeParent, source));
+        }
+        File::open(parent)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|source| (StagingCleanupStep::SynchronizeParent, source))
+    }
+}
+
+impl Drop for StagingDirectory {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_dir_all(&self.path);
+            if let Some(parent) = self.path.parent() {
+                let _ = File::open(parent).and_then(|directory| directory.sync_all());
+            }
+        }
+    }
 }
 
 struct TemporaryFile {
@@ -975,6 +1233,76 @@ mod tests {
         assert!(matches!(
             logical_state_digest(&right_store, tight),
             Err(BackupError::LimitExceeded { .. })
+        ));
+    }
+
+    #[test]
+    fn stage_staging_is_private_and_removed_unless_published() {
+        let parent = tempfile::tempdir().expect("parent");
+        let staging =
+            StagingDirectory::create(parent.path(), ".course-", WorkspaceKind::Verification)
+                .expect("staging");
+        let staged = staging.path().to_path_buf();
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(&staged)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        let result: Result<(), BackupError> = staging.finish(
+            Err(BackupError::SizeOverflow),
+            &PublicationFaults::default(),
+        );
+        assert!(matches!(result, Err(BackupError::SizeOverflow)));
+        assert!(!staged.exists());
+
+        let mut staging =
+            StagingDirectory::create(parent.path(), ".course-", WorkspaceKind::Backup)
+                .expect("staging");
+        fs::write(staging.path().join("payload"), b"bytes").expect("payload");
+        let destination = parent.path().join("published");
+        publish_directory(&mut staging, &destination, &PublicationFaults::default())
+            .expect("publish");
+        drop(staging);
+        assert_eq!(
+            fs::read(destination.join("payload")).expect("published payload"),
+            b"bytes"
+        );
+    }
+
+    #[test]
+    fn stage_publication_never_replaces_or_nests_in_its_input() {
+        let parent = tempfile::tempdir().expect("parent");
+        let input = parent.path().join("input");
+        fs::create_dir(&input).expect("input");
+        let existing = parent.path().join("existing");
+        fs::create_dir(&existing).expect("existing");
+        assert!(matches!(
+            reject_existing_destination(&existing),
+            Err(BackupError::DestinationExists(_))
+        ));
+        assert!(matches!(
+            reject_publication_within_input(&input, &input, &input),
+            Err(BackupError::SourceEqualsDestination)
+        ));
+        let nested = input.join("copy");
+        assert!(matches!(
+            reject_publication_within_input(&nested, &nested, &input),
+            Err(BackupError::PublicationWithinInput { .. })
+        ));
+        assert!(matches!(
+            publication_target(Path::new("..")),
+            Err(BackupError::InvalidPublicationPath(_))
+        ));
+        let mut staging =
+            StagingDirectory::create(parent.path(), ".course-", WorkspaceKind::Restore)
+                .expect("staging");
+        assert!(matches!(
+            publish_directory(&mut staging, &existing, &PublicationFaults::default()),
+            Err(BackupError::DestinationExists(_))
         ));
     }
 }
