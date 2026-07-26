@@ -398,6 +398,7 @@ dependencies = [
  "moirai-durable-store",
  "moirai-tensor-store",
  "rustix",
+ "serde",
  "serde_json",
  "sha2",
  "tempfile",

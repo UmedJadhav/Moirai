@@ -22,9 +22,13 @@ use std::{
     str::FromStr,
 };
 
-use moirai_durable_store::{DurableError, DurableStore};
+use moirai_durable_store::{
+    DurableError, DurableStore, SNAPSHOT_FORMAT_VERSION, STORE_STATE_FORMAT_VERSION,
+    WAL_FORMAT_VERSION,
+};
 use moirai_tensor_store::{KeyValueStore, StoreError};
 use rustix::fs::{CWD, Mode, OFlags, RenameFlags, open, renameat_with};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
@@ -58,6 +62,9 @@ pub enum DirectoryTrustViolation {
 
 const IDENTITY_FILE_NAME: &str = "store.identity";
 const IDENTITY_TEMP_FILE_NAME: &str = "store.identity.tmp";
+const WAL_FILE_NAME: &str = "store.wal";
+const SNAPSHOT_FILE_NAME: &str = "snapshot.bin";
+const STORE_STATE_FILE_NAME: &str = "store.state";
 const IDENTITY_MAGIC: [u8; 4] = *b"MRID";
 const IDENTITY_BYTES: usize = 32;
 const IDENTITY_ENCODED_BYTES: usize = 4 + 2 + IDENTITY_BYTES + 32;
@@ -240,6 +247,128 @@ impl Default for BackupLimits {
             NonZeroU64::new(DEFAULT_MAX_MANIFEST_BYTES)
                 .expect("default maximum manifest bytes must be non-zero"),
         )
+    }
+}
+
+/// One authoritative payload entry recorded by a backup manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManifestFile {
+    path: String,
+    size_bytes: u64,
+    sha256: String,
+}
+
+impl ManifestFile {
+    /// Returns the fixed relative payload path.
+    #[must_use]
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// Returns the exact encoded payload size.
+    #[must_use]
+    pub const fn size_bytes(&self) -> u64 {
+        self.size_bytes
+    }
+
+    /// Returns the lowercase SHA-256 digest.
+    #[must_use]
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+}
+
+/// Strict, versioned description of one complete backup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackupManifest {
+    manifest_format_version: u16,
+    software_version: String,
+    wal_format_version: u16,
+    snapshot_format_version: u16,
+    store_state_format_version: u16,
+    store_identity_format_version: u16,
+    store_identity: String,
+    created_unix_seconds: u64,
+    state_digest: String,
+    record_count: u64,
+    files: Vec<ManifestFile>,
+}
+
+impl BackupManifest {
+    /// Returns the backup manifest format version.
+    #[must_use]
+    pub const fn manifest_format_version(&self) -> u16 {
+        self.manifest_format_version
+    }
+
+    /// Returns the software version that created the backup.
+    #[must_use]
+    pub fn software_version(&self) -> &str {
+        &self.software_version
+    }
+
+    /// Returns the WAL format version.
+    #[must_use]
+    pub const fn wal_format_version(&self) -> u16 {
+        self.wal_format_version
+    }
+
+    /// Returns the snapshot format version.
+    #[must_use]
+    pub const fn snapshot_format_version(&self) -> u16 {
+        self.snapshot_format_version
+    }
+
+    /// Returns the store-state marker format version.
+    #[must_use]
+    pub const fn store_state_format_version(&self) -> u16 {
+        self.store_state_format_version
+    }
+
+    /// Returns the persistent identity format version.
+    #[must_use]
+    pub const fn store_identity_format_version(&self) -> u16 {
+        self.store_identity_format_version
+    }
+
+    /// Returns the logical-store identity recorded by the manifest.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackupError::InvalidHex`] if the in-memory manifest was
+    /// constructed with a malformed identity string.
+    pub fn store_identity(&self) -> Result<StoreIdentity, BackupError> {
+        self.store_identity.parse()
+    }
+
+    /// Returns the creation time as seconds since the Unix epoch.
+    #[must_use]
+    pub const fn created_unix_seconds(&self) -> u64 {
+        self.created_unix_seconds
+    }
+
+    /// Returns the canonical logical-state digest recorded by the manifest.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackupError::InvalidHex`] if the in-memory manifest was
+    /// constructed with a malformed digest string.
+    pub fn state_digest(&self) -> Result<StateDigest, BackupError> {
+        self.state_digest.parse()
+    }
+
+    /// Returns the logical record count.
+    #[must_use]
+    pub const fn record_count(&self) -> u64 {
+        self.record_count
+    }
+
+    /// Returns authoritative payload entries in lexical path order.
+    #[must_use]
+    pub fn files(&self) -> &[ManifestFile] {
+        &self.files
     }
 }
 
@@ -797,6 +926,131 @@ fn hash_framed(hasher: &mut Sha256, bytes: &[u8]) -> Result<(), BackupError> {
     Ok(())
 }
 
+fn load_and_check_manifest(
+    root: &Path,
+    limits: BackupLimits,
+) -> Result<BackupManifest, BackupError> {
+    let path = root.join(MANIFEST_FILE_NAME);
+    let file = match open_regular_read(&path) {
+        Ok(file) => file,
+        Err(BackupError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+            return Err(BackupError::ManifestMissing(path));
+        }
+        Err(error) => return Err(error),
+    };
+    let size = file
+        .metadata()
+        .map_err(|source| io_error("inspect manifest", &path, source))?
+        .len();
+    if size > limits.max_manifest_bytes() {
+        return Err(BackupError::LimitExceeded {
+            resource: "manifest bytes",
+            limit: limits.max_manifest_bytes(),
+            actual: size,
+        });
+    }
+    let capacity = usize::try_from(size).map_err(|_| BackupError::SizeOverflow)?;
+    let mut bytes = Vec::with_capacity(capacity);
+    let read_limit = limits
+        .max_manifest_bytes()
+        .checked_add(1)
+        .ok_or(BackupError::SizeOverflow)?;
+    file.take(read_limit)
+        .read_to_end(&mut bytes)
+        .map_err(|source| io_error("read manifest", &path, source))?;
+    let actual_size = u64::try_from(bytes.len()).map_err(|_| BackupError::SizeOverflow)?;
+    if actual_size > limits.max_manifest_bytes() {
+        return Err(BackupError::LimitExceeded {
+            resource: "manifest bytes",
+            limit: limits.max_manifest_bytes(),
+            actual: actual_size,
+        });
+    }
+    let manifest: BackupManifest =
+        serde_json::from_slice(&bytes).map_err(BackupError::ManifestMalformed)?;
+    check_manifest_compatibility(&manifest)?;
+    check_manifest_files(&manifest, limits)?;
+    Ok(manifest)
+}
+
+fn check_manifest_compatibility(manifest: &BackupManifest) -> Result<(), BackupError> {
+    for (format, found, supported) in [
+        (
+            "backup manifest",
+            manifest.manifest_format_version,
+            MANIFEST_FORMAT_VERSION,
+        ),
+        ("WAL", manifest.wal_format_version, WAL_FORMAT_VERSION),
+        (
+            "snapshot",
+            manifest.snapshot_format_version,
+            SNAPSHOT_FORMAT_VERSION,
+        ),
+        (
+            "store state",
+            manifest.store_state_format_version,
+            STORE_STATE_FORMAT_VERSION,
+        ),
+        (
+            "store identity",
+            manifest.store_identity_format_version,
+            STORE_IDENTITY_FORMAT_VERSION,
+        ),
+    ] {
+        if found != supported {
+            return Err(BackupError::UnsupportedFormat {
+                format,
+                found,
+                supported,
+            });
+        }
+    }
+    let _ = manifest.store_identity()?;
+    let _ = manifest.state_digest()?;
+    Ok(())
+}
+
+fn check_manifest_files(
+    manifest: &BackupManifest,
+    limits: BackupLimits,
+) -> Result<(), BackupError> {
+    if manifest.files.len() > 4 {
+        return Err(BackupError::LimitExceeded {
+            resource: "payload file count",
+            limit: 4,
+            actual: u64::try_from(manifest.files.len()).map_err(|_| BackupError::SizeOverflow)?,
+        });
+    }
+    let allowed = [
+        IDENTITY_FILE_NAME,
+        SNAPSHOT_FILE_NAME,
+        STORE_STATE_FILE_NAME,
+        WAL_FILE_NAME,
+    ];
+    let mut previous: Option<&str> = None;
+    let mut total = 0_u64;
+    for entry in &manifest.files {
+        if !allowed.contains(&entry.path.as_str())
+            || previous.is_some_and(|path| path >= entry.path.as_str())
+        {
+            return Err(BackupError::InvalidPayloadPath(entry.path.clone()));
+        }
+        let _ = decode_digest(&entry.sha256, "payload digest")?;
+        enforce_file_limit(entry.size_bytes, limits)?;
+        total = total
+            .checked_add(entry.size_bytes)
+            .ok_or(BackupError::SizeOverflow)?;
+        enforce_total_limit(total, limits)?;
+        previous = Some(&entry.path);
+    }
+    for required in [IDENTITY_FILE_NAME, WAL_FILE_NAME] {
+        if !manifest.files.iter().any(|entry| entry.path == required) {
+            return Err(BackupError::MissingPayload(required.to_owned()));
+        }
+    }
+    Ok(())
+}
+
 fn open_regular_read(path: &Path) -> Result<File, BackupError> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if !metadata.is_file() => {
@@ -837,6 +1091,30 @@ fn create_private_directory(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     builder.mode(0o700);
     builder.create(path)
+}
+
+fn enforce_file_limit(size: u64, limits: BackupLimits) -> Result<(), BackupError> {
+    if size > limits.max_file_bytes() {
+        Err(BackupError::LimitExceeded {
+            resource: "payload file bytes",
+            limit: limits.max_file_bytes(),
+            actual: size,
+        })
+    } else {
+        Ok(())
+    }
+}
+
+fn enforce_total_limit(size: u64, limits: BackupLimits) -> Result<(), BackupError> {
+    if size > limits.max_total_bytes() {
+        Err(BackupError::LimitExceeded {
+            resource: "aggregate payload bytes",
+            limit: limits.max_total_bytes(),
+            actual: size,
+        })
+    } else {
+        Ok(())
+    }
 }
 
 fn publish_directory(
@@ -1304,5 +1582,81 @@ mod tests {
             publish_directory(&mut staging, &existing, &PublicationFaults::default()),
             Err(BackupError::DestinationExists(_))
         ));
+    }
+
+    fn stage_manifest(root: &Path) -> BackupManifest {
+        let identity = ensure_store_identity(root).expect("identity");
+        fs::write(root.join(WAL_FILE_NAME), b"wal bytes").expect("wal");
+        let mut files = Vec::new();
+        for name in [IDENTITY_FILE_NAME, WAL_FILE_NAME] {
+            let bytes = fs::read(root.join(name)).expect("payload");
+            files.push(ManifestFile {
+                path: name.to_owned(),
+                size_bytes: u64::try_from(bytes.len()).expect("size"),
+                sha256: encode_hex(&Sha256::digest(&bytes)),
+            });
+        }
+        BackupManifest {
+            manifest_format_version: MANIFEST_FORMAT_VERSION,
+            software_version: "course".to_owned(),
+            wal_format_version: WAL_FORMAT_VERSION,
+            snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+            store_state_format_version: STORE_STATE_FORMAT_VERSION,
+            store_identity_format_version: STORE_IDENTITY_FORMAT_VERSION,
+            store_identity: identity.as_hex(),
+            created_unix_seconds: 1,
+            state_digest: "00".repeat(32),
+            record_count: 0,
+            files,
+        }
+    }
+
+    #[test]
+    fn stage_manifest_loads_only_bounded_strict_json() {
+        let root = tempfile::tempdir().expect("backup root");
+        let manifest = stage_manifest(root.path());
+        let encoded = serde_json::to_vec(&manifest).expect("encode");
+        fs::write(root.path().join(MANIFEST_FILE_NAME), &encoded).expect("manifest");
+        let loaded = load_and_check_manifest(root.path(), BackupLimits::default()).expect("load");
+        assert_eq!(loaded, manifest);
+        let tight = BackupLimits::new(
+            NonZeroU64::MAX,
+            NonZeroU64::MAX,
+            NonZeroUsize::MAX,
+            NonZeroU64::new(16).expect("nonzero"),
+        );
+        assert!(matches!(
+            load_and_check_manifest(root.path(), tight),
+            Err(BackupError::LimitExceeded {
+                resource: "manifest bytes",
+                ..
+            })
+        ));
+        fs::remove_file(root.path().join(MANIFEST_FILE_NAME)).expect("remove");
+        assert!(matches!(
+            load_and_check_manifest(root.path(), BackupLimits::default()),
+            Err(BackupError::ManifestMissing(_))
+        ));
+    }
+
+    #[test]
+    fn stage_manifest_rejects_versions_order_and_unknown_fields() {
+        let root = tempfile::tempdir().expect("backup root");
+        let manifest = stage_manifest(root.path());
+        let mut future = manifest.clone();
+        future.wal_format_version = WAL_FORMAT_VERSION + 1;
+        assert!(matches!(
+            check_manifest_compatibility(&future),
+            Err(BackupError::UnsupportedFormat { format: "WAL", .. })
+        ));
+        let mut reordered = manifest.clone();
+        reordered.files.reverse();
+        assert!(matches!(
+            check_manifest_files(&reordered, BackupLimits::default()),
+            Err(BackupError::InvalidPayloadPath(_))
+        ));
+        let mut value = serde_json::to_value(&manifest).expect("value");
+        value["unexpected"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<BackupManifest>(value).is_err());
     }
 }
