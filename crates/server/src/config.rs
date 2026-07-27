@@ -6,10 +6,10 @@
 //! opens a listener.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     ffi::OsString,
     fmt,
-    fs::OpenOptions,
+    fs::{File, OpenOptions},
     io::{self, Read},
     net::SocketAddr,
     num::{NonZeroU64, NonZeroUsize},
@@ -17,7 +17,7 @@ use std::{
     time::Duration,
 };
 
-use serde::Deserialize;
+use serde::{Deserialize, de};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
@@ -1013,6 +1013,560 @@ impl EffectiveConfig {
     }
 }
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "course: used when load_config lands")
+)]
+fn read_bounded(path: &Path) -> Result<Vec<u8>, ConfigError> {
+    let mut file = File::open(path).map_err(|source| ConfigError::Read {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let maximum = u64::try_from(MAX_CONFIG_BYTES).map_err(|_| ConfigError::ConfigTooLarge {
+        maximum: MAX_CONFIG_BYTES,
+    })?;
+    let mut contents = Vec::new();
+    file.by_ref()
+        .take(maximum.saturating_add(1))
+        .read_to_end(&mut contents)
+        .map_err(|source| ConfigError::Read {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if contents.len() > MAX_CONFIG_BYTES {
+        return Err(ConfigError::ConfigTooLarge {
+            maximum: MAX_CONFIG_BYTES,
+        });
+    }
+    Ok(contents)
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "course: used when load_config lands")
+)]
+fn decode_config(contents: &[u8]) -> Result<RawConfig, ConfigError> {
+    let probe: VersionProbe = serde_json::from_slice(contents).map_err(ConfigError::Decode)?;
+    match probe.version {
+        LOOPBACK_CONFIG_VERSION => {
+            let config: RawConfigV1 =
+                serde_json::from_slice(contents).map_err(ConfigError::Decode)?;
+            debug_assert_eq!(config.version, LOOPBACK_CONFIG_VERSION);
+            Ok(RawConfig::Loopback(config))
+        }
+        MUTUAL_TLS_CONFIG_VERSION => {
+            let config: RawConfigV2 =
+                serde_json::from_slice(contents).map_err(ConfigError::Decode)?;
+            debug_assert_eq!(config.version, MUTUAL_TLS_CONFIG_VERSION);
+            Ok(RawConfig::MutualTls(config))
+        }
+        AUTHORIZED_TLS_CONFIG_VERSION => {
+            let config: RawConfigV3 =
+                serde_json::from_slice(contents).map_err(ConfigError::Decode)?;
+            debug_assert_eq!(config.version, AUTHORIZED_TLS_CONFIG_VERSION);
+            Ok(RawConfig::AuthorizedTls(config))
+        }
+        CONTROLLED_TLS_CONFIG_VERSION => {
+            let config: RawConfigV4 =
+                serde_json::from_slice(contents).map_err(ConfigError::Decode)?;
+            debug_assert_eq!(config.version, CONTROLLED_TLS_CONFIG_VERSION);
+            Ok(RawConfig::ControlledTls(config))
+        }
+        MONITORED_TLS_CONFIG_VERSION => {
+            let config: RawConfigV5 =
+                serde_json::from_slice(contents).map_err(ConfigError::Decode)?;
+            debug_assert_eq!(config.version, MONITORED_TLS_CONFIG_VERSION);
+            Ok(RawConfig::MonitoredTls(config))
+        }
+        version => Err(ConfigError::UnsupportedVersion { version }),
+    }
+}
+
+struct VersionProbe {
+    version: u16,
+}
+
+impl<'de> Deserialize<'de> for VersionProbe {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ProbeVisitor;
+
+        impl<'de> de::Visitor<'de> for ProbeVisitor {
+            type Value = VersionProbe;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a service configuration object")
+            }
+
+            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+            where
+                M: de::MapAccess<'de>,
+            {
+                let mut seen = HashSet::new();
+                let mut version = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if !seen.insert(key.clone()) {
+                        return Err(de::Error::custom(format_args!("duplicate field `{key}`")));
+                    }
+                    if key == "version" {
+                        version = Some(map.next_value::<u16>()?);
+                    } else {
+                        let _ = map.next_value::<de::IgnoredAny>()?;
+                    }
+                }
+                let version = version.ok_or_else(|| de::Error::missing_field("version"))?;
+                Ok(VersionProbe { version })
+            }
+        }
+
+        deserializer.deserialize_map(ProbeVisitor)
+    }
+}
+
+#[expect(dead_code, reason = "course: raw fields read when validation lands")]
+#[derive(Debug)]
+enum RawConfig {
+    Loopback(RawConfigV1),
+    MutualTls(RawConfigV2),
+    AuthorizedTls(RawConfigV3),
+    ControlledTls(RawConfigV4),
+    MonitoredTls(RawConfigV5),
+}
+
+#[expect(dead_code, reason = "course: raw fields read when validation lands")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawConfigV1 {
+    version: u16,
+    bind_address: String,
+    database_directory: String,
+    durability: String,
+    transport: String,
+    authentication: RawAuthentication,
+    limits: RawLimits,
+    timeouts: RawTimeouts,
+    #[serde(skip)]
+    lifecycle: RawLifecycleSchedule,
+    log: RawLogDestination,
+}
+
+#[expect(dead_code, reason = "course: raw fields read when validation lands")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawConfigV2 {
+    version: u16,
+    bind_address: String,
+    database_directory: String,
+    durability: String,
+    security: RawMutualTlsSecurity,
+    limits: RawLimits,
+    timeouts: RawTimeouts,
+    #[serde(skip)]
+    lifecycle: RawLifecycleSchedule,
+    log: RawLogDestination,
+}
+
+#[expect(dead_code, reason = "course: raw fields read when validation lands")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawConfigV3 {
+    version: u16,
+    bind_address: String,
+    database_directory: String,
+    durability: String,
+    security: RawMutualTlsSecurity,
+    authorization: RawAuthorization,
+    limits: RawLimits,
+    timeouts: RawTimeouts,
+    #[serde(skip)]
+    lifecycle: RawLifecycleSchedule,
+    log: RawLogDestination,
+}
+
+#[expect(dead_code, reason = "course: raw fields read when validation lands")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawConfigV4 {
+    version: u16,
+    bind_address: String,
+    database_directory: String,
+    durability: String,
+    security: RawMutualTlsSecurity,
+    authorization: RawAuthorization,
+    audit: RawAuditLedger,
+    limits: RawLimits,
+    timeouts: RawTimeouts,
+    #[serde(skip)]
+    lifecycle: RawLifecycleSchedule,
+    log: RawLogDestination,
+}
+
+#[expect(dead_code, reason = "course: raw fields read when validation lands")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawConfigV5 {
+    version: u16,
+    #[serde(default)]
+    service_profile: ServiceProfile,
+    bind_address: String,
+    database_directory: String,
+    durability: String,
+    security: RawMutualTlsSecurity,
+    authorization: RawAuthorization,
+    audit: RawAuditLedger,
+    monitoring: RawMonitoring,
+    limits: RawLimits,
+    timeouts: RawTimeouts,
+    #[serde(skip)]
+    lifecycle: RawLifecycleSchedule,
+    log: RawLogDestination,
+}
+
+#[expect(dead_code, reason = "course: raw fields read when validation lands")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawMonitoring {
+    bind_address: String,
+    max_series: usize,
+    max_request_bytes: usize,
+    max_response_bytes: usize,
+    max_connections: usize,
+    read_millis: u64,
+    write_millis: u64,
+}
+
+#[expect(dead_code, reason = "course: raw fields read when validation lands")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAuditLedger {
+    path: String,
+    maximum_bytes: u64,
+}
+
+#[expect(dead_code, reason = "course: raw fields read when validation lands")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAuthentication {
+    secret_environment_variable: String,
+}
+
+#[expect(dead_code, reason = "course: raw fields read when validation lands")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawMutualTlsSecurity {
+    mode: String,
+    protocol: String,
+    certificate_chain_path: String,
+    client_trust_root_path: String,
+    private_key_reference: String,
+}
+
+#[expect(dead_code, reason = "course: raw fields read when validation lands")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAuthorization {
+    principals: RawPrincipalPolicies,
+}
+
+#[expect(dead_code, reason = "course: raw fields read when validation lands")]
+#[derive(Debug)]
+struct RawPrincipalPolicies(Vec<(String, RawPrincipalPolicy)>);
+
+impl<'de> Deserialize<'de> for RawPrincipalPolicies {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct PoliciesVisitor;
+
+        impl<'de> de::Visitor<'de> for PoliciesVisitor {
+            type Value = RawPrincipalPolicies;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a map of certificate fingerprints to principal policies")
+            }
+
+            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+            where
+                M: de::MapAccess<'de>,
+            {
+                let mut normalized = HashSet::new();
+                let mut policies = Vec::new();
+                while let Some(fingerprint) = map.next_key::<String>()? {
+                    if !normalized.insert(fingerprint.to_ascii_lowercase()) {
+                        return Err(de::Error::custom("duplicate principal fingerprint"));
+                    }
+                    policies.push((fingerprint, map.next_value::<RawPrincipalPolicy>()?));
+                }
+                Ok(RawPrincipalPolicies(policies))
+            }
+        }
+
+        deserializer.deserialize_map(PoliciesVisitor)
+    }
+}
+
+#[expect(dead_code, reason = "course: raw fields read when validation lands")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPrincipalPolicy {
+    role: RawAuthorizationRole,
+    quotas: RawPrincipalQuotas,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RawAuthorizationRole {
+    Reader,
+    Writer,
+    Operator,
+}
+
+#[expect(dead_code, reason = "course: raw fields read when validation lands")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPrincipalQuotas {
+    max_concurrent_requests: usize,
+    max_requests_per_window: usize,
+    request_window_millis: u64,
+    max_results_per_request: usize,
+    max_response_bytes_per_request: usize,
+}
+
+#[expect(dead_code, reason = "course: raw fields read when validation lands")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawLimits {
+    max_frame_bytes: usize,
+    max_results: usize,
+    stream_chunk_size: usize,
+    max_connections: usize,
+}
+
+#[expect(dead_code, reason = "course: raw fields read when validation lands")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTimeouts {
+    #[serde(rename = "read_millis")]
+    read: u64,
+    #[serde(rename = "write_millis")]
+    write: u64,
+    #[serde(rename = "execution_millis")]
+    execution: u64,
+    #[serde(rename = "shutdown_millis")]
+    shutdown: u64,
+}
+
+#[expect(dead_code, reason = "course: raw fields read when validation lands")]
+#[derive(Debug)]
+struct RawLifecycleSchedule {
+    interval_millis: u64,
+    wal_threshold_bytes: u64,
+}
+
+impl Default for RawLifecycleSchedule {
+    fn default() -> Self {
+        Self {
+            interval_millis: u64::try_from(DEFAULT_LIFECYCLE_INTERVAL.as_millis())
+                .expect("the fixed lifecycle interval fits in u64 milliseconds"),
+            wal_threshold_bytes: DEFAULT_LIFECYCLE_WAL_THRESHOLD_BYTES,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum RawLogDestination {
+    Stderr,
+    Stdout,
+}
+
+/// Typed configuration loading and validation failure.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum ConfigError {
+    /// The configuration file could not be opened or read.
+    #[error("cannot read configuration file {path}: {source}")]
+    Read {
+        /// Configuration path.
+        path: PathBuf,
+        /// Underlying I/O failure.
+        #[source]
+        source: io::Error,
+    },
+    /// The configuration file exceeded its hard parsing bound.
+    #[error("configuration exceeds the {maximum}-byte limit")]
+    ConfigTooLarge {
+        /// Maximum accepted bytes.
+        maximum: usize,
+    },
+    /// Strict JSON decoding failed.
+    #[error("invalid configuration document: {0}")]
+    Decode(#[source] serde_json::Error),
+    /// The format identifier is not supported.
+    #[error("unsupported configuration version {version}")]
+    UnsupportedVersion {
+        /// Rejected identifier.
+        version: u16,
+    },
+    /// The durable audit retention ceiling is zero or unsupported.
+    #[error("audit.maximum_bytes must be between 1 and {maximum}")]
+    InvalidAuditLedgerLimit {
+        /// Largest supported durable ledger.
+        maximum: u64,
+    },
+    /// The monitoring listener address duplicates the request listener.
+    #[error("monitoring.bind_address must differ from bind_address")]
+    DuplicateMonitoringBindAddress,
+    /// A monitoring endpoint has no principal permitted to scrape it.
+    #[error("authorization.principals must include an operator when monitoring is configured")]
+    MonitoringRequiresOperator,
+    /// Audit data must not be captured by database snapshots or backups.
+    #[error("audit.path must be outside database_directory")]
+    AuditLedgerInsideDatabase,
+    /// The bind address is not a concrete socket address.
+    #[error("bind_address must be a numeric socket address")]
+    InvalidBindAddress,
+    /// The service would be exposed beyond the only currently safe interface.
+    #[error("bind_address must use an IP loopback address")]
+    NonLoopbackBindAddress,
+    /// The durability name is not the required production setting.
+    #[error("durability must be sync")]
+    UnsupportedDurability,
+    /// The transport name is not currently supported.
+    #[error("transport must be loopback_plaintext")]
+    UnsupportedTransport,
+    /// The secure transport mode is not mutually authenticated TLS.
+    #[error("security.mode must be mutual_tls")]
+    UnsupportedSecurityMode,
+    /// The TLS protocol selection is not the closed supported value.
+    #[error("security.protocol must be tls_1_3")]
+    UnsupportedTlsProtocol,
+    /// The authentication environment-variable name is malformed.
+    #[error("authentication secret environment variable name is invalid")]
+    InvalidAuthenticationSecretEnvironment,
+    /// The configured secret-bearing variable is absent.
+    #[error("authentication secret environment variable is not set")]
+    MissingAuthenticationSecret,
+    /// The configured secret-bearing variable is empty.
+    #[error("authentication secret environment variable is empty")]
+    EmptyAuthenticationSecret,
+    /// The built-in development credential was supplied.
+    #[error("development authentication credential is not permitted")]
+    DevelopmentAuthenticationSecret,
+    /// A secret cannot be represented as the protocol's UTF-8 string.
+    #[error("authentication secret environment variable is not valid Unicode")]
+    NonUnicodeAuthenticationSecret,
+    /// A secret exceeded its startup resource bound.
+    #[error("authentication secret exceeds its size limit")]
+    AuthenticationSecretTooLarge,
+    /// The private-key provider reference is absent or malformed.
+    #[error("private-key secret reference is invalid")]
+    InvalidPrivateKeyReference,
+    /// The private-key provider could not resolve the configured reference.
+    #[error("private-key secret resolution failed: {0}")]
+    PrivateKeyProvider(#[source] SecretProviderError),
+    /// The private-key provider returned an empty value.
+    #[error("private-key secret is empty")]
+    EmptyPrivateKeySecret,
+    /// The authorization policy does not name any authenticated principal.
+    #[error("authorization.principals must not be empty")]
+    EmptyAuthorizationPrincipals,
+    /// The authorization policy exceeded its hard principal-count bound.
+    #[error("authorization.principals exceeds the supported maximum {maximum}")]
+    TooManyAuthorizationPrincipals {
+        /// Largest accepted number of configured principals.
+        maximum: usize,
+    },
+    /// A certificate fingerprint was not canonical lowercase SHA-256 hex.
+    #[error("authorization principal fingerprint must be 64 lowercase hexadecimal characters")]
+    InvalidPrincipalFingerprint,
+    /// Two raw principal identifiers resolve to the same fingerprint.
+    #[error("authorization contains a duplicate principal fingerprint")]
+    DuplicatePrincipalFingerprint,
+    /// A per-principal result allowance exceeded the configured service limit.
+    #[error("principal result quota exceeds limits.max_results")]
+    ResultsQuotaExceedsGlobalLimit,
+    /// A fixed override variable is not Unicode.
+    #[error("environment override {variable} is not valid Unicode")]
+    NonUnicodeEnvironmentValue {
+        /// Fixed override variable name.
+        variable: &'static str,
+    },
+    /// A fixed override variable exceeded its parsing bound.
+    #[error("environment override {variable} exceeds its size limit")]
+    EnvironmentValueTooLarge {
+        /// Fixed override variable name.
+        variable: &'static str,
+    },
+    /// A fixed override has invalid syntax.
+    #[error("environment override {variable} is invalid")]
+    InvalidEnvironmentOverride {
+        /// Fixed override variable name.
+        variable: &'static str,
+    },
+    /// The automatic lifecycle interval is too short for bounded scheduling.
+    #[error("lifecycle interval must be at least {minimum_millis} milliseconds")]
+    LifecycleIntervalBelowMinimum {
+        /// Smallest supported interval in milliseconds.
+        minimum_millis: u64,
+    },
+    /// The automatic lifecycle interval exceeds the supported bound.
+    #[error("lifecycle interval exceeds the supported maximum {maximum_millis} milliseconds")]
+    LifecycleIntervalExceedsMaximum {
+        /// Largest supported interval in milliseconds.
+        maximum_millis: u64,
+    },
+    /// The automatic lifecycle WAL threshold exceeds the recovery envelope.
+    #[error("lifecycle WAL threshold exceeds the supported maximum {maximum} bytes")]
+    LifecycleWalThresholdExceedsMaximum {
+        /// Largest supported threshold in bytes.
+        maximum: u64,
+    },
+    /// An otherwise recognized override is invalid for this document version.
+    #[error("environment override {variable} is not allowed for this configuration version")]
+    OverrideNotAllowedForVersion {
+        /// Fixed override variable name.
+        variable: &'static str,
+    },
+    /// A required resource value is zero.
+    #[error("{field} must be nonzero")]
+    ZeroValue {
+        /// Configuration field name.
+        field: &'static str,
+    },
+    /// A resource value is too small for the implementation.
+    #[error("{field} must be at least {minimum}")]
+    ValueBelowMinimum {
+        /// Configuration field name.
+        field: &'static str,
+        /// Smallest accepted value.
+        minimum: usize,
+    },
+    /// A resource value exceeds the supported envelope.
+    #[error("{field} exceeds the supported maximum {maximum}")]
+    ValueExceedsMaximum {
+        /// Configuration field name.
+        field: &'static str,
+        /// Largest accepted value.
+        maximum: usize,
+    },
+    /// A response chunk cannot be larger than a complete result set.
+    #[error("limits.stream_chunk_size cannot exceed limits.max_results")]
+    ChunkExceedsResultLimit,
+    /// A configured path is empty or too large.
+    #[error("{field} is not a valid path")]
+    InvalidPath {
+        /// Configuration field name.
+        field: &'static str,
+    },
+    /// A canonical configuration file unexpectedly had no parent directory.
+    #[error("configuration path has no parent directory")]
+    ConfigHasNoParent,
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -1109,5 +1663,22 @@ mod tests {
         assert_eq!(ServiceProfile::default(), ServiceProfile::Oss);
         assert_eq!(ServiceProfile::Oss.as_str(), "oss");
         assert_eq!(ServiceProfile::SaasV1.as_str(), "saas_v1");
+    }
+
+    #[test]
+    fn stage_decode_config_rejects_unsupported_version_and_unknown_fields() {
+        let v0 = decode_config(br#"{"version": 0}"#);
+        assert!(matches!(
+            v0,
+            Err(ConfigError::UnsupportedVersion { version: 0 })
+        ));
+
+        let unknown = decode_config(br#"{"version": 1, "extra_field": true}"#);
+        assert!(matches!(unknown, Err(ConfigError::Decode(_))));
+
+        let dir = TempDir::new().expect("tempdir");
+        let path = dir.path().join("small.json");
+        fs::write(&path, br#"{"version": 5}"#).expect("write");
+        assert_eq!(read_bounded(&path).expect("read"), br#"{"version": 5}"#);
     }
 }

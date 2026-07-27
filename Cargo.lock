@@ -552,6 +552,7 @@ version = "0.1.0"
 dependencies = [
  "moirai-durable-store",
  "serde",
+ "serde_json",
  "tempfile",
  "thiserror",
  "zeroize",
