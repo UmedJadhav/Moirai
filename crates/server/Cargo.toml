@@ -9,6 +9,7 @@ description = "Validated process boundary for the Moirai service"
 
 [dependencies]
 moirai-durable-store.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 zeroize.workspace = true
 

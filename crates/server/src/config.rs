@@ -2,7 +2,7 @@
 //!
 //! Configuration is decoded into an untrusted representation, explicit
 //! environment overrides are applied, and only then is a validated
-//! effective config produced. Loading never creates a database directory or
+//! [`EffectiveConfig`] produced. Loading never creates a database directory or
 //! opens a listener.
 
 use std::{
@@ -11,11 +11,13 @@ use std::{
     fmt,
     fs::OpenOptions,
     io::{self, Read},
-    num::NonZeroUsize,
+    net::SocketAddr,
+    num::{NonZeroU64, NonZeroUsize},
     path::{Path, PathBuf},
     time::Duration,
 };
 
+use serde::Deserialize;
 use thiserror::Error;
 use zeroize::Zeroizing;
 
@@ -655,6 +657,362 @@ pub enum SecurityConfig {
     MutualTls(TlsConfig),
 }
 
+/// Validated network and result limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NetworkLimits {
+    max_frame_bytes: NonZeroUsize,
+    max_results: NonZeroUsize,
+    stream_chunk_size: NonZeroUsize,
+    max_connections: NonZeroUsize,
+}
+
+impl NetworkLimits {
+    /// Maximum serialized request or response bytes.
+    #[must_use]
+    pub const fn max_frame_bytes(self) -> usize {
+        self.max_frame_bytes.get()
+    }
+
+    /// Maximum items returned by one query.
+    #[must_use]
+    pub const fn max_results(self) -> usize {
+        self.max_results.get()
+    }
+
+    /// Maximum items carried in one response chunk.
+    #[must_use]
+    pub const fn stream_chunk_size(self) -> usize {
+        self.stream_chunk_size.get()
+    }
+
+    /// Maximum concurrently accepted connections.
+    #[must_use]
+    pub const fn max_connections(self) -> usize {
+        self.max_connections.get()
+    }
+}
+
+/// Validated service time bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServiceTimeouts {
+    read: Duration,
+    write: Duration,
+    execution: Duration,
+    shutdown: Duration,
+}
+
+/// Validated automatic snapshot and WAL maintenance controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LifecycleSchedule {
+    interval: Duration,
+    wal_threshold_bytes: NonZeroU64,
+}
+
+impl LifecycleSchedule {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "course: used when lifecycle validation lands")
+    )]
+    pub(crate) const fn from_validated(
+        interval: Duration,
+        wal_threshold_bytes: NonZeroU64,
+    ) -> Self {
+        Self {
+            interval,
+            wal_threshold_bytes,
+        }
+    }
+
+    /// Interval between deterministic maintenance checks.
+    #[must_use]
+    pub const fn interval(self) -> Duration {
+        self.interval
+    }
+
+    /// Total WAL size that triggers snapshot publication and reclamation.
+    #[must_use]
+    pub const fn wal_threshold_bytes(self) -> NonZeroU64 {
+        self.wal_threshold_bytes
+    }
+}
+
+impl ServiceTimeouts {
+    /// Socket read inactivity timeout.
+    #[must_use]
+    pub const fn read(self) -> Duration {
+        self.read
+    }
+
+    /// Socket write inactivity timeout.
+    #[must_use]
+    pub const fn write(self) -> Duration {
+        self.write
+    }
+
+    /// Query execution deadline.
+    #[must_use]
+    pub const fn execution(self) -> Duration {
+        self.execution
+    }
+
+    /// Graceful drain and shutdown deadline.
+    #[must_use]
+    pub const fn shutdown(self) -> Duration {
+        self.shutdown
+    }
+}
+
+/// Validated logging sink.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LogDestination {
+    /// Write diagnostic records to standard error.
+    Stderr,
+    /// Write diagnostic records to standard output.
+    Stdout,
+}
+
+/// Validated durable security-audit configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditLedgerConfig {
+    path: PathBuf,
+    maximum_bytes: u64,
+}
+
+/// Validated authenticated `OpenMetrics` listener configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitoringConfig {
+    bind_address: SocketAddr,
+    max_series: NonZeroUsize,
+    max_request_bytes: NonZeroUsize,
+    max_response_bytes: NonZeroUsize,
+    max_connections: NonZeroUsize,
+    read_timeout: Duration,
+    write_timeout: Duration,
+}
+
+impl MonitoringConfig {
+    /// Concrete address for the dedicated mutual-TLS listener.
+    #[must_use]
+    pub const fn bind_address(self) -> SocketAddr {
+        self.bind_address
+    }
+
+    /// Maximum label-distinct metric series retained in memory.
+    #[must_use]
+    pub const fn max_series(self) -> NonZeroUsize {
+        self.max_series
+    }
+
+    /// Maximum complete HTTP request header bytes.
+    #[must_use]
+    pub const fn max_request_bytes(self) -> NonZeroUsize {
+        self.max_request_bytes
+    }
+
+    /// Maximum complete HTTP response bytes.
+    #[must_use]
+    pub const fn max_response_bytes(self) -> NonZeroUsize {
+        self.max_response_bytes
+    }
+
+    /// Maximum concurrent monitoring connections.
+    #[must_use]
+    pub const fn max_connections(self) -> NonZeroUsize {
+        self.max_connections
+    }
+
+    /// TLS handshake and request read deadline.
+    #[must_use]
+    pub const fn read_timeout(self) -> Duration {
+        self.read_timeout
+    }
+
+    /// Complete response write deadline.
+    #[must_use]
+    pub const fn write_timeout(self) -> Duration {
+        self.write_timeout
+    }
+}
+
+impl AuditLedgerConfig {
+    /// Absolute, lexically normalized ledger path.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Hard ledger retention ceiling.
+    #[must_use]
+    pub const fn maximum_bytes(&self) -> u64 {
+        self.maximum_bytes
+    }
+}
+
+/// Explicit service capability profile. This does not certify deployment readiness.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceProfile {
+    /// Independently usable OSS service, including experimental spatial queries.
+    #[default]
+    Oss,
+    /// Bounded hosted offering; spatial queries are rejected for every principal.
+    SaasV1,
+}
+
+impl ServiceProfile {
+    /// Stable configuration and diagnostic name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Oss => "oss",
+            Self::SaasV1 => "saas_v1",
+        }
+    }
+}
+
+/// Configuration safe for use by service construction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectiveConfig {
+    version: u16,
+    source: PathBuf,
+    bind_address: SocketAddr,
+    database_directory: PathBuf,
+    durability: ConfiguredDurability,
+    security: SecurityConfig,
+    authorization: Option<AuthorizationConfig>,
+    network_limits: NetworkLimits,
+    timeouts: ServiceTimeouts,
+    lifecycle: LifecycleSchedule,
+    log_destination: LogDestination,
+    audit_ledger: Option<AuditLedgerConfig>,
+    monitoring: Option<MonitoringConfig>,
+    service_profile: ServiceProfile,
+}
+
+impl EffectiveConfig {
+    /// Validated deployment capability profile.
+    #[must_use]
+    pub const fn service_profile(&self) -> ServiceProfile {
+        self.service_profile
+    }
+
+    /// Configuration compatibility identifier.
+    #[must_use]
+    pub const fn version(&self) -> u16 {
+        self.version
+    }
+
+    /// Canonical path of the configuration file that produced this value.
+    #[must_use]
+    pub fn source(&self) -> &Path {
+        &self.source
+    }
+
+    /// Validated loopback listener address.
+    #[must_use]
+    pub const fn bind_address(&self) -> SocketAddr {
+        self.bind_address
+    }
+
+    /// Absolute, lexically normalized database directory.
+    #[must_use]
+    pub fn database_directory(&self) -> &Path {
+        &self.database_directory
+    }
+
+    /// Required production durability mode.
+    #[must_use]
+    pub const fn durability(&self) -> ConfiguredDurability {
+        self.durability
+    }
+
+    /// Restricted transport mode.
+    #[must_use]
+    pub const fn transport(&self) -> TransportMode {
+        match self.security {
+            SecurityConfig::LoopbackSharedToken { .. } => TransportMode::LoopbackPlaintext,
+            SecurityConfig::MutualTls(_) => TransportMode::MutualTls,
+        }
+    }
+
+    /// Validated security mode and its mode-specific material.
+    #[must_use]
+    pub const fn security(&self) -> &SecurityConfig {
+        &self.security
+    }
+
+    /// Name of the shared-token environment variable for configuration `1`.
+    #[must_use]
+    pub fn authentication_secret_environment(&self) -> Option<&str> {
+        match &self.security {
+            SecurityConfig::LoopbackSharedToken {
+                secret_environment, ..
+            } => Some(secret_environment),
+            SecurityConfig::MutualTls(_) => None,
+        }
+    }
+
+    /// Resolved shared token for configuration `1`.
+    #[must_use]
+    pub const fn authentication_secret(&self) -> Option<&AuthenticationSecret> {
+        match &self.security {
+            SecurityConfig::LoopbackSharedToken { secret, .. } => Some(secret),
+            SecurityConfig::MutualTls(_) => None,
+        }
+    }
+
+    /// Validated mutual-TLS inputs for configuration `2`.
+    #[must_use]
+    pub const fn tls(&self) -> Option<&TlsConfig> {
+        match &self.security {
+            SecurityConfig::LoopbackSharedToken { .. } => None,
+            SecurityConfig::MutualTls(tls) => Some(tls),
+        }
+    }
+
+    /// Validated authorization policy for configurations that require one.
+    #[must_use]
+    pub const fn authorization(&self) -> Option<&AuthorizationConfig> {
+        self.authorization.as_ref()
+    }
+
+    /// Validated network and result limits.
+    #[must_use]
+    pub const fn network_limits(&self) -> NetworkLimits {
+        self.network_limits
+    }
+
+    /// Validated time bounds.
+    #[must_use]
+    pub const fn timeouts(&self) -> ServiceTimeouts {
+        self.timeouts
+    }
+
+    /// Bounded automatic snapshot and WAL maintenance schedule.
+    #[must_use]
+    pub const fn lifecycle_schedule(&self) -> LifecycleSchedule {
+        self.lifecycle
+    }
+
+    /// Explicit logging destination.
+    #[must_use]
+    pub const fn log_destination(&self) -> &LogDestination {
+        &self.log_destination
+    }
+
+    /// Durable security-audit destination for controlled deployments.
+    #[must_use]
+    pub const fn audit_ledger(&self) -> Option<&AuditLedgerConfig> {
+        self.audit_ledger.as_ref()
+    }
+
+    /// Dedicated authenticated monitoring listener, when configured.
+    #[must_use]
+    pub const fn monitoring(&self) -> Option<MonitoringConfig> {
+        self.monitoring
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -738,5 +1096,18 @@ mod tests {
         let policy = authz.policy(&fp).expect("configured principal");
         assert_eq!(policy.role(), AuthorizationRole::Operator);
         assert_eq!(policy.quotas(), quotas);
+    }
+
+    #[test]
+    fn stage_lifecycle_schedule_and_service_profile_invariants() {
+        let schedule = LifecycleSchedule::from_validated(
+            Duration::from_secs(30),
+            NonZeroU64::new(1024).unwrap(),
+        );
+        assert_eq!(schedule.interval(), Duration::from_secs(30));
+        assert_eq!(schedule.wal_threshold_bytes().get(), 1024);
+        assert_eq!(ServiceProfile::default(), ServiceProfile::Oss);
+        assert_eq!(ServiceProfile::Oss.as_str(), "oss");
+        assert_eq!(ServiceProfile::SaasV1.as_str(), "saas_v1");
     }
 }

@@ -551,6 +551,7 @@ name = "moirai-server"
 version = "0.1.0"
 dependencies = [
  "moirai-durable-store",
+ "serde",
  "tempfile",
  "thiserror",
  "zeroize",
