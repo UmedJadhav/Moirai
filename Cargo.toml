@@ -1,5 +1,23 @@
 [workspace]
-members = ["crates/core-types", "crates/tensor-store", "crates/relational-engine", "crates/graph-engine", "crates/vector-engine", "crates/unified-engine", "crates/query-language", "crates/observability", "crates/security-audit", "crates/spatial-index", "crates/query-router", "crates/durable-store", "crates/performance-index", "crates/store-validator", "crates/network", "crates/backup"]
+members = [
+    "crates/core-types",
+    "crates/tensor-store",
+    "crates/relational-engine",
+    "crates/graph-engine",
+    "crates/vector-engine",
+    "crates/unified-engine",
+    "crates/query-language",
+    "crates/query-router",
+    "crates/durable-store",
+    "crates/performance-index",
+    "crates/network",
+    "crates/spatial-index",
+    "crates/store-validator",
+    "crates/backup",
+    "crates/server",
+    "crates/security-audit",
+    "crates/observability",
+]
 exclude = ["fuzz"]
 resolver = "3"
 
@@ -11,9 +29,13 @@ license = "MIT"
 publish = false
 
 [workspace.dependencies]
+criterion = "0.7"
+getrandom = "0.3"
+moirai-backup = { path = "crates/backup" }
 moirai-core-types = { path = "crates/core-types" }
 moirai-durable-store = { path = "crates/durable-store" }
 moirai-graph-engine = { path = "crates/graph-engine" }
+moirai-network = { path = "crates/network" }
 moirai-observability = { path = "crates/observability" }
 moirai-performance-index = { path = "crates/performance-index" }
 moirai-query-language = { path = "crates/query-language" }
@@ -25,15 +47,15 @@ moirai-store-validator = { path = "crates/store-validator" }
 moirai-tensor-store = { path = "crates/tensor-store" }
 moirai-unified-engine = { path = "crates/unified-engine" }
 moirai-vector-engine = { path = "crates/vector-engine" }
-criterion = "0.7"
-getrandom = "0.3"
 proptest = "1.7"
 rustix = "1.1"
+rustls-pki-types = "1.15"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
 tempfile = "3.20"
 thiserror = "2.0"
+zeroize = "1.8"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

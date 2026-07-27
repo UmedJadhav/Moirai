@@ -547,6 +547,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "moirai-server"
+version = "0.1.0"
+dependencies = [
+ "moirai-durable-store",
+ "tempfile",
+ "thiserror",
+ "zeroize",
+]
+
+[[package]]
 name = "moirai-spatial-index"
 version = "0.1.0"
 dependencies = [
