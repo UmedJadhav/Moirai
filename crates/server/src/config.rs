@@ -6,11 +6,13 @@
 //! opens a listener.
 
 use std::{
+    collections::BTreeMap,
     ffi::OsString,
     fmt,
     fs::OpenOptions,
     io::{self, Read},
-    path::Path,
+    num::NonZeroUsize,
+    path::{Path, PathBuf},
     time::Duration,
 };
 
@@ -398,6 +400,261 @@ impl fmt::Display for AuthenticationSecret {
     }
 }
 
+/// Production persistence setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfiguredDurability {
+    /// Synchronize a complete WAL frame before acknowledging its commit.
+    Sync,
+}
+
+/// Transport mode supported before secure transport is available.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportMode {
+    /// Plain TCP restricted to an IP loopback address.
+    LoopbackPlaintext,
+    /// TLS 1.3 with mandatory client certificates.
+    MutualTls,
+}
+
+/// Closed TLS protocol selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TlsProtocol {
+    /// TLS 1.3 only.
+    Tls13,
+}
+
+/// Validated TLS identity inputs resolved before runtime construction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TlsConfig {
+    protocol: TlsProtocol,
+    certificate_chain_path: PathBuf,
+    client_trust_root_path: PathBuf,
+    private_key_reference: SecretReference,
+    private_key: SecretBytes,
+}
+
+impl TlsConfig {
+    /// Required wire-security protocol.
+    #[must_use]
+    pub const fn protocol(&self) -> TlsProtocol {
+        self.protocol
+    }
+
+    /// Absolute, normalized server certificate-chain path.
+    #[must_use]
+    pub fn certificate_chain_path(&self) -> &Path {
+        &self.certificate_chain_path
+    }
+
+    /// Absolute, normalized client trust-root path.
+    #[must_use]
+    pub fn client_trust_root_path(&self) -> &Path {
+        &self.client_trust_root_path
+    }
+
+    /// Opaque private-key lookup reference retained for reload.
+    #[must_use]
+    pub const fn private_key_reference(&self) -> &SecretReference {
+        &self.private_key_reference
+    }
+
+    /// Initially resolved private-key material.
+    #[must_use]
+    pub const fn private_key(&self) -> &SecretBytes {
+        &self.private_key
+    }
+}
+
+/// Canonical SHA-256 fingerprint of a client certificate.
+///
+/// Formatting is deliberately redacted because fingerprints are stable
+/// security identifiers. Use [`Self::as_bytes`] only at the authorization
+/// boundary.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CertificateFingerprint([u8; 32]);
+
+impl CertificateFingerprint {
+    /// Creates a fingerprint from an already computed SHA-256 digest.
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// Returns the digest bytes for matching an authenticated principal.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for CertificateFingerprint {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("CertificateFingerprint([REDACTED])")
+    }
+}
+
+impl fmt::Display for CertificateFingerprint {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("[REDACTED]")
+    }
+}
+
+/// Closed hierarchical authorization role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AuthorizationRole {
+    /// May execute read-only requests.
+    Reader,
+    /// May execute read and mutation requests.
+    Writer,
+    /// May execute read, mutation, and operational requests.
+    Operator,
+}
+
+impl AuthorizationRole {
+    /// Returns whether this role includes the required role's authority.
+    #[must_use]
+    pub const fn permits(self, required: Self) -> bool {
+        match self {
+            Self::Operator => true,
+            Self::Writer => !matches!(required, Self::Operator),
+            Self::Reader => matches!(required, Self::Reader),
+        }
+    }
+}
+
+/// Validated query resource allowances for one authenticated principal.
+///
+/// The concurrency and fixed-window counters apply only to read and write
+/// queries. Authenticated, authorized probes and cancellation bypass those two
+/// counters while remaining subject to global connection and socket bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrincipalQuotas {
+    concurrent_requests: NonZeroUsize,
+    requests_per_window: NonZeroUsize,
+    request_window: Duration,
+    results_per_request: NonZeroUsize,
+    response_bytes_per_request: NonZeroUsize,
+}
+
+impl PrincipalQuotas {
+    /// Maximum read and write queries from this principal that may execute concurrently.
+    #[must_use]
+    pub const fn concurrent_requests(self) -> usize {
+        self.concurrent_requests.get()
+    }
+
+    /// Maximum read and write queries accepted during one quota window.
+    #[must_use]
+    pub const fn requests_per_window(self) -> usize {
+        self.requests_per_window.get()
+    }
+
+    /// Duration of one query-count quota window.
+    #[must_use]
+    pub const fn request_window(self) -> Duration {
+        self.request_window
+    }
+
+    /// Maximum result items returned by one query.
+    #[must_use]
+    pub const fn results_per_request(self) -> usize {
+        self.results_per_request.get()
+    }
+
+    /// Maximum encoded response bytes returned by one query.
+    #[must_use]
+    pub const fn response_bytes_per_request(self) -> usize {
+        self.response_bytes_per_request.get()
+    }
+}
+
+/// Authorization policy and query quotas for one authenticated principal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrincipalPolicy {
+    role: AuthorizationRole,
+    quotas: PrincipalQuotas,
+}
+
+impl PrincipalPolicy {
+    /// Principal's hierarchical role.
+    #[must_use]
+    pub const fn role(self) -> AuthorizationRole {
+        self.role
+    }
+
+    /// Returns whether the principal's role includes the requested authority.
+    #[must_use]
+    pub const fn permits(self, required: AuthorizationRole) -> bool {
+        self.role.permits(required)
+    }
+
+    /// Principal's validated query resource allowances.
+    #[must_use]
+    pub const fn quotas(self) -> PrincipalQuotas {
+        self.quotas
+    }
+}
+
+/// Closed authorization policy keyed by authenticated certificate identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorizationConfig {
+    principals: BTreeMap<CertificateFingerprint, PrincipalPolicy>,
+}
+
+impl AuthorizationConfig {
+    /// Returns the policy for an authenticated certificate fingerprint.
+    #[must_use]
+    pub fn policy(&self, fingerprint: &CertificateFingerprint) -> Option<&PrincipalPolicy> {
+        self.principals.get(fingerprint)
+    }
+
+    /// Iterates over configured fingerprints and their policies.
+    #[must_use]
+    pub fn principals(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (&CertificateFingerprint, &PrincipalPolicy)> {
+        self.principals.iter()
+    }
+
+    /// Number of configured principals.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.principals.len()
+    }
+
+    /// Returns whether the policy contains no principals.
+    ///
+    /// Validated service configurations always return `false`.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.principals.is_empty()
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "course: used when authorization validation lands")
+    )]
+    fn has_operator(&self) -> bool {
+        self.principals
+            .values()
+            .any(|policy| policy.role == AuthorizationRole::Operator)
+    }
+}
+
+/// Validated security configuration with incompatible modes excluded by type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecurityConfig {
+    /// Shared-token authentication restricted to a loopback listener.
+    LoopbackSharedToken {
+        /// Name of the environment variable holding the token.
+        secret_environment: String,
+        /// Resolved authentication token.
+        secret: AuthenticationSecret,
+    },
+    /// TLS 1.3 with mandatory client certificate authentication.
+    MutualTls(TlsConfig),
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -446,5 +703,40 @@ mod tests {
 
         let loaded = read_secret_file(&path).expect("private file reads");
         assert_eq!(loaded.expose_secret(), b"private-key-bytes");
+    }
+
+    #[test]
+    fn stage_authorization_policy_and_fingerprint_accessors() {
+        let fp = CertificateFingerprint([0xab; 32]);
+        assert_eq!(fp.as_bytes(), &[0xab; 32]);
+        assert_eq!(fp.to_string(), "[REDACTED]");
+
+        assert!(AuthorizationRole::Operator.permits(AuthorizationRole::Operator));
+        assert!(AuthorizationRole::Writer.permits(AuthorizationRole::Reader));
+        assert!(!AuthorizationRole::Writer.permits(AuthorizationRole::Operator));
+        assert!(!AuthorizationRole::Reader.permits(AuthorizationRole::Writer));
+
+        let quotas = PrincipalQuotas {
+            concurrent_requests: NonZeroUsize::new(2).unwrap(),
+            requests_per_window: NonZeroUsize::new(100).unwrap(),
+            request_window: Duration::from_secs(60),
+            results_per_request: NonZeroUsize::new(50).unwrap(),
+            response_bytes_per_request: NonZeroUsize::new(4096).unwrap(),
+        };
+        let mut principals = BTreeMap::new();
+        principals.insert(
+            fp,
+            PrincipalPolicy {
+                role: AuthorizationRole::Operator,
+                quotas,
+            },
+        );
+        let authz = AuthorizationConfig { principals };
+        assert_eq!(authz.len(), 1);
+        assert!(!authz.is_empty());
+        assert!(authz.has_operator());
+        let policy = authz.policy(&fp).expect("configured principal");
+        assert_eq!(policy.role(), AuthorizationRole::Operator);
+        assert_eq!(policy.quotas(), quotas);
     }
 }
