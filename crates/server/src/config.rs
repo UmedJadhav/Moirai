@@ -136,7 +136,6 @@ pub const TLS_CLIENT_TRUST_ROOT_OVERRIDE: &str = "MOIRAI_TLS_CLIENT_TRUST_ROOT";
 /// Environment variable that overrides the private-key secret reference.
 pub const TLS_PRIVATE_KEY_REFERENCE_OVERRIDE: &str = "MOIRAI_TLS_PRIVATE_KEY_REFERENCE";
 
-#[expect(dead_code, reason = "course: used when environment overrides land")]
 const MAX_ENVIRONMENT_VALUE_BYTES: usize = 4 * 1024;
 #[expect(
     dead_code,
@@ -1125,7 +1124,262 @@ impl<'de> Deserialize<'de> for VersionProbe {
     }
 }
 
-#[expect(dead_code, reason = "course: raw fields read when validation lands")]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "course: used when load_config lands")
+)]
+fn apply_environment_overrides(
+    raw: &mut RawConfig,
+    environment: &impl Environment,
+) -> Result<(), ConfigError> {
+    match raw {
+        RawConfig::Loopback(config) => {
+            reject_override(environment, TLS_CERTIFICATE_CHAIN_OVERRIDE)?;
+            reject_override(environment, TLS_CLIENT_TRUST_ROOT_OVERRIDE)?;
+            reject_override(environment, TLS_PRIVATE_KEY_REFERENCE_OVERRIDE)?;
+            apply_common_environment_overrides(
+                environment,
+                &mut config.bind_address,
+                &mut config.database_directory,
+                &mut config.durability,
+                &mut config.limits,
+                &mut config.timeouts,
+                &mut config.lifecycle,
+                &mut config.log,
+            )?;
+            override_string(
+                environment,
+                AUTHENTICATION_SECRET_ENVIRONMENT_OVERRIDE,
+                &mut config.authentication.secret_environment_variable,
+            )
+        }
+        RawConfig::MutualTls(config) => apply_tls_environment_overrides(
+            environment,
+            &mut config.bind_address,
+            &mut config.database_directory,
+            &mut config.durability,
+            &mut config.security,
+            &mut config.limits,
+            &mut config.timeouts,
+            &mut config.lifecycle,
+            &mut config.log,
+        ),
+        RawConfig::AuthorizedTls(config) => apply_tls_environment_overrides(
+            environment,
+            &mut config.bind_address,
+            &mut config.database_directory,
+            &mut config.durability,
+            &mut config.security,
+            &mut config.limits,
+            &mut config.timeouts,
+            &mut config.lifecycle,
+            &mut config.log,
+        ),
+        RawConfig::ControlledTls(config) => apply_tls_environment_overrides(
+            environment,
+            &mut config.bind_address,
+            &mut config.database_directory,
+            &mut config.durability,
+            &mut config.security,
+            &mut config.limits,
+            &mut config.timeouts,
+            &mut config.lifecycle,
+            &mut config.log,
+        ),
+        RawConfig::MonitoredTls(config) => apply_tls_environment_overrides(
+            environment,
+            &mut config.bind_address,
+            &mut config.database_directory,
+            &mut config.durability,
+            &mut config.security,
+            &mut config.limits,
+            &mut config.timeouts,
+            &mut config.lifecycle,
+            &mut config.log,
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_tls_environment_overrides(
+    environment: &impl Environment,
+    bind_address: &mut String,
+    database_directory: &mut String,
+    durability: &mut String,
+    security: &mut RawMutualTlsSecurity,
+    limits: &mut RawLimits,
+    timeouts: &mut RawTimeouts,
+    lifecycle: &mut RawLifecycleSchedule,
+    log: &mut RawLogDestination,
+) -> Result<(), ConfigError> {
+    reject_override(environment, AUTHENTICATION_SECRET_ENVIRONMENT_OVERRIDE)?;
+    apply_common_environment_overrides(
+        environment,
+        bind_address,
+        database_directory,
+        durability,
+        limits,
+        timeouts,
+        lifecycle,
+        log,
+    )?;
+    override_string(
+        environment,
+        TLS_CERTIFICATE_CHAIN_OVERRIDE,
+        &mut security.certificate_chain_path,
+    )?;
+    override_string(
+        environment,
+        TLS_CLIENT_TRUST_ROOT_OVERRIDE,
+        &mut security.client_trust_root_path,
+    )?;
+    override_string(
+        environment,
+        TLS_PRIVATE_KEY_REFERENCE_OVERRIDE,
+        &mut security.private_key_reference,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_common_environment_overrides(
+    environment: &impl Environment,
+    bind_address: &mut String,
+    database_directory: &mut String,
+    durability: &mut String,
+    limits: &mut RawLimits,
+    timeouts: &mut RawTimeouts,
+    lifecycle: &mut RawLifecycleSchedule,
+    log: &mut RawLogDestination,
+) -> Result<(), ConfigError> {
+    override_string(environment, BIND_ADDRESS_OVERRIDE, bind_address)?;
+    override_string(environment, DATABASE_DIRECTORY_OVERRIDE, database_directory)?;
+    override_string(environment, DURABILITY_OVERRIDE, durability)?;
+    override_usize(
+        environment,
+        MAX_FRAME_BYTES_OVERRIDE,
+        &mut limits.max_frame_bytes,
+    )?;
+    override_usize(environment, MAX_RESULTS_OVERRIDE, &mut limits.max_results)?;
+    override_usize(
+        environment,
+        STREAM_CHUNK_SIZE_OVERRIDE,
+        &mut limits.stream_chunk_size,
+    )?;
+    override_usize(
+        environment,
+        MAX_CONNECTIONS_OVERRIDE,
+        &mut limits.max_connections,
+    )?;
+    override_u64(
+        environment,
+        READ_TIMEOUT_MILLIS_OVERRIDE,
+        &mut timeouts.read,
+    )?;
+    override_u64(
+        environment,
+        WRITE_TIMEOUT_MILLIS_OVERRIDE,
+        &mut timeouts.write,
+    )?;
+    override_u64(
+        environment,
+        EXECUTION_TIMEOUT_MILLIS_OVERRIDE,
+        &mut timeouts.execution,
+    )?;
+    override_u64(
+        environment,
+        SHUTDOWN_TIMEOUT_MILLIS_OVERRIDE,
+        &mut timeouts.shutdown,
+    )?;
+    override_u64(
+        environment,
+        LIFECYCLE_INTERVAL_MILLIS_OVERRIDE,
+        &mut lifecycle.interval_millis,
+    )?;
+    override_u64(
+        environment,
+        LIFECYCLE_WAL_THRESHOLD_BYTES_OVERRIDE,
+        &mut lifecycle.wal_threshold_bytes,
+    )?;
+    if let Some(value) = environment_unicode(environment, LOG_DESTINATION_OVERRIDE)? {
+        *log = parse_log_override(&value)?;
+    }
+    Ok(())
+}
+
+fn reject_override(
+    environment: &impl Environment,
+    variable: &'static str,
+) -> Result<(), ConfigError> {
+    if environment.value(variable).is_some() {
+        Err(ConfigError::OverrideNotAllowedForVersion { variable })
+    } else {
+        Ok(())
+    }
+}
+
+fn override_string(
+    environment: &impl Environment,
+    variable: &'static str,
+    target: &mut String,
+) -> Result<(), ConfigError> {
+    if let Some(value) = environment_unicode(environment, variable)? {
+        *target = value;
+    }
+    Ok(())
+}
+
+fn override_usize(
+    environment: &impl Environment,
+    variable: &'static str,
+    target: &mut usize,
+) -> Result<(), ConfigError> {
+    if let Some(value) = environment_unicode(environment, variable)? {
+        *target = value
+            .parse()
+            .map_err(|_| ConfigError::InvalidEnvironmentOverride { variable })?;
+    }
+    Ok(())
+}
+
+fn override_u64(
+    environment: &impl Environment,
+    variable: &'static str,
+    target: &mut u64,
+) -> Result<(), ConfigError> {
+    if let Some(value) = environment_unicode(environment, variable)? {
+        *target = value
+            .parse()
+            .map_err(|_| ConfigError::InvalidEnvironmentOverride { variable })?;
+    }
+    Ok(())
+}
+
+fn environment_unicode(
+    environment: &impl Environment,
+    variable: &'static str,
+) -> Result<Option<String>, ConfigError> {
+    let Some(value) = environment.value(variable) else {
+        return Ok(None);
+    };
+    if value.as_encoded_bytes().len() > MAX_ENVIRONMENT_VALUE_BYTES {
+        return Err(ConfigError::EnvironmentValueTooLarge { variable });
+    }
+    value
+        .into_string()
+        .map(Some)
+        .map_err(|_| ConfigError::NonUnicodeEnvironmentValue { variable })
+}
+
+fn parse_log_override(value: &str) -> Result<RawLogDestination, ConfigError> {
+    match value {
+        "stderr" => Ok(RawLogDestination::Stderr),
+        "stdout" => Ok(RawLogDestination::Stdout),
+        _ => Err(ConfigError::InvalidEnvironmentOverride {
+            variable: LOG_DESTINATION_OVERRIDE,
+        }),
+    }
+}
+
 #[derive(Debug)]
 enum RawConfig {
     Loopback(RawConfigV1),
@@ -1152,7 +1406,6 @@ struct RawConfigV1 {
     log: RawLogDestination,
 }
 
-#[expect(dead_code, reason = "course: raw fields read when validation lands")]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawConfigV2 {
@@ -1245,7 +1498,6 @@ struct RawAuditLedger {
     maximum_bytes: u64,
 }
 
-#[expect(dead_code, reason = "course: raw fields read when validation lands")]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawAuthentication {
@@ -1335,7 +1587,6 @@ struct RawPrincipalQuotas {
     max_response_bytes_per_request: usize,
 }
 
-#[expect(dead_code, reason = "course: raw fields read when validation lands")]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawLimits {
@@ -1345,7 +1596,6 @@ struct RawLimits {
     max_connections: usize,
 }
 
-#[expect(dead_code, reason = "course: raw fields read when validation lands")]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawTimeouts {
@@ -1359,7 +1609,6 @@ struct RawTimeouts {
     shutdown: u64,
 }
 
-#[expect(dead_code, reason = "course: raw fields read when validation lands")]
 #[derive(Debug)]
 struct RawLifecycleSchedule {
     interval_millis: u64,
@@ -1680,5 +1929,57 @@ mod tests {
         let path = dir.path().join("small.json");
         fs::write(&path, br#"{"version": 5}"#).expect("write");
         assert_eq!(read_bounded(&path).expect("read"), br#"{"version": 5}"#);
+    }
+
+    #[test]
+    fn stage_environment_overrides_apply_and_reject_incompatible_vars() {
+        struct MapEnv(BTreeMap<&'static str, OsString>);
+        impl Environment for MapEnv {
+            fn value(&self, name: &str) -> Option<OsString> {
+                self.0.get(name).cloned()
+            }
+        }
+
+        let mut raw = decode_config(
+            br#"{
+                "version": 1,
+                "bind_address": "127.0.0.1:7000",
+                "database_directory": "./db",
+                "durability": "sync",
+                "transport": "loopback_plaintext",
+                "authentication": { "secret_environment_variable": "MOIRAI_SECRET" },
+                "limits": {
+                    "max_frame_bytes": 4096,
+                    "max_results": 100,
+                    "stream_chunk_size": 16,
+                    "max_connections": 8
+                },
+                "timeouts": {
+                    "read_millis": 1000,
+                    "write_millis": 1000,
+                    "execution_millis": 2000,
+                    "shutdown_millis": 3000
+                },
+                "log": { "kind": "stderr" }
+            }"#,
+        )
+        .expect("decode v1");
+
+        let mut env_map = BTreeMap::new();
+        env_map.insert(BIND_ADDRESS_OVERRIDE, OsString::from("127.0.0.1:9999"));
+        env_map.insert(MAX_RESULTS_OVERRIDE, OsString::from("250"));
+        apply_environment_overrides(&mut raw, &MapEnv(env_map)).expect("apply overrides");
+        let RawConfig::Loopback(v1) = &raw else {
+            panic!("expected v1");
+        };
+        assert_eq!(v1.bind_address, "127.0.0.1:9999");
+        assert_eq!(v1.limits.max_results, 250);
+
+        let mut bad_env = BTreeMap::new();
+        bad_env.insert(
+            TLS_CERTIFICATE_CHAIN_OVERRIDE,
+            OsString::from("/tmp/cert.pem"),
+        );
+        assert!(apply_environment_overrides(&mut raw, &MapEnv(bad_env)).is_err());
     }
 }
