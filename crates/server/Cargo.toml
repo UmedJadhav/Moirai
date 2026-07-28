@@ -7,12 +7,18 @@ license.workspace = true
 publish.workspace = true
 description = "Validated process boundary for the Moirai service"
 
+[features]
+process-qualification = []
+
 [dependencies]
+moirai-backup.workspace = true
+moirai-core-types.workspace = true
 moirai-durable-store.workspace = true
 moirai-network.workspace = true
 moirai-observability.workspace = true
 moirai-security-audit.workspace = true
 moirai-store-validator.workspace = true
+moirai-tensor-store.workspace = true
 rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true

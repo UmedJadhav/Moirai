@@ -550,11 +550,14 @@ dependencies = [
 name = "moirai-server"
 version = "0.1.0"
 dependencies = [
+ "moirai-backup",
+ "moirai-core-types",
  "moirai-durable-store",
  "moirai-network",
  "moirai-observability",
  "moirai-security-audit",
  "moirai-store-validator",
+ "moirai-tensor-store",
  "rustls-pki-types",
  "serde",
  "serde_json",
