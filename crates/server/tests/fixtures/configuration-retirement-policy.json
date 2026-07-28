@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "current_version": 5,
+  "minimum_readable_version": 1,
+  "future_version_floor": 6,
+  "versions": [
+    { "version": 0, "state": "retired", "fixture": "unsupported-config-v0.json", "migration_target": null },
+    { "version": 1, "state": "readable_migration_required", "fixture": "valid-config-v1.json", "migration_target": 5 },
+    { "version": 2, "state": "readable_migration_required", "fixture": "valid-config-v2.json", "migration_target": 5 },
+    { "version": 3, "state": "readable_migration_required", "fixture": "valid-config-v3.json", "migration_target": 5 },
+    { "version": 4, "state": "readable_migration_required", "fixture": "valid-config-v4.json", "migration_target": 5 },
+    { "version": 5, "state": "current", "fixture": "valid-config-v5.json", "migration_target": 5 }
+  ],
+  "migration_equivalence": [
+    {
+      "source_version": 1,
+      "source_fixture": "valid-config-v1.json",
+      "target_fixture": "migrated-config-v1-to-v5.json",
+      "preserved_semantics": ["bind_address", "database_directory", "durability", "network_limits", "timeouts", "log_destination"],
+      "required_additions": ["security", "authorization", "audit_ledger", "monitoring"]
+    },
+    {
+      "source_version": 2,
+      "source_fixture": "valid-config-v2.json",
+      "target_fixture": "valid-config-v5.json",
+      "preserved_semantics": ["bind_address", "database_directory", "durability", "security", "network_limits", "timeouts", "log_destination"],
+      "required_additions": ["authorization", "audit_ledger", "monitoring"]
+    },
+    {
+      "source_version": 3,
+      "source_fixture": "valid-config-v3.json",
+      "target_fixture": "valid-config-v5.json",
+      "preserved_semantics": ["bind_address", "database_directory", "durability", "security", "network_limits", "timeouts", "log_destination"],
+      "required_additions": ["authorization", "audit_ledger", "monitoring"]
+    },
+    {
+      "source_version": 4,
+      "source_fixture": "valid-config-v4.json",
+      "target_fixture": "valid-config-v5.json",
+      "preserved_semantics": ["bind_address", "database_directory", "durability", "security", "audit_ledger", "network_limits", "timeouts", "log_destination"],
+      "required_additions": ["authorization", "monitoring"]
+    },
+    {
+      "source_version": 5,
+      "source_fixture": "valid-config-v5.json",
+      "target_fixture": "valid-config-v5.json",
+      "preserved_semantics": ["bind_address", "database_directory", "durability", "security", "authorization", "audit_ledger", "monitoring", "network_limits", "timeouts", "log_destination"],
+      "required_additions": []
+    }
+  ],
+  "retirement_window": { "minimum_notice_days": 180, "minimum_supported_releases": 2 },
+  "required_retirement_evidence": [
+    "migration_equivalence_green",
+    "usage_inventory_reviewed",
+    "operator_notice_published",
+    "rollback_procedure_verified",
+    "service_security_operations_approval"
+  ],
+  "stable_rejection_error": "unsupported_version"
+}
