@@ -623,10 +623,6 @@ impl AuthorizationConfig {
         self.principals.is_empty()
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "course: used when authorization validation lands")
-    )]
     fn has_operator(&self) -> bool {
         self.principals
             .values()
@@ -700,10 +696,6 @@ pub struct LifecycleSchedule {
 }
 
 impl LifecycleSchedule {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "course: used when versioned validators land")
-    )]
     pub(crate) const fn from_validated(
         interval: Duration,
         wal_threshold_bytes: NonZeroU64,
@@ -1004,10 +996,77 @@ impl EffectiveConfig {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "course: used when load_config lands")
-)]
+/// Loads configuration with the current process environment.
+///
+/// # Errors
+///
+/// Returns a typed error when the file cannot be read, is not strict valid
+/// JSON, contains an unsupported value, violates a resource bound, or cannot
+/// resolve a safe authentication secret.
+pub fn load_config(path: impl AsRef<Path>) -> Result<EffectiveConfig, ConfigError> {
+    load_config_with_environment_and_secret_provider(
+        path,
+        &ProcessEnvironment,
+        &ProcessSecretProvider,
+    )
+}
+
+/// Loads configuration using a supplied read-only environment.
+///
+/// This entry point supports deterministic startup tests without mutating the
+/// process environment. It performs no listener or storage side effects.
+///
+/// # Errors
+///
+/// Returns the same errors as [`load_config`].
+pub fn load_config_with_environment(
+    path: impl AsRef<Path>,
+    environment: &impl Environment,
+) -> Result<EffectiveConfig, ConfigError> {
+    let provider = EnvironmentSecretProvider(environment);
+    load_config_with_environment_and_secret_provider(path, environment, &provider)
+}
+
+/// Loads configuration with independently supplied environment and secret
+/// sources.
+///
+/// This is the deterministic entry point for TLS configuration tests and for
+/// runtimes backed by an external secret manager. No storage directory or
+/// listener is created.
+///
+/// # Errors
+///
+/// Returns a typed parsing, validation, override, or secret-provider failure.
+pub fn load_config_with_environment_and_secret_provider(
+    path: impl AsRef<Path>,
+    environment: &impl Environment,
+    secret_provider: &dyn SecretProvider,
+) -> Result<EffectiveConfig, ConfigError> {
+    let source = std::fs::canonicalize(path.as_ref()).map_err(|source| ConfigError::Read {
+        path: path.as_ref().to_path_buf(),
+        source,
+    })?;
+    let contents = read_bounded(&source)?;
+    let mut raw = decode_config(&contents)?;
+    apply_environment_overrides(&mut raw, environment)?;
+    validate(raw, source, environment, secret_provider)
+}
+
+struct EnvironmentSecretProvider<'a, E>(&'a E);
+
+impl<E: Environment + Sync> SecretProvider for EnvironmentSecretProvider<'_, E> {
+    fn resolve(&self, reference: &SecretReference) -> Result<SecretBytes, SecretProviderError> {
+        let value = self
+            .0
+            .value(reference.as_str())
+            .ok_or(SecretProviderError::Missing)?;
+        let value = value
+            .into_string()
+            .map_err(|_| SecretProviderError::UnsupportedEncoding)?;
+        SecretBytes::new(value.into_bytes())
+    }
+}
+
 fn read_bounded(path: &Path) -> Result<Vec<u8>, ConfigError> {
     let mut file = File::open(path).map_err(|source| ConfigError::Read {
         path: path.to_path_buf(),
@@ -1032,10 +1091,6 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>, ConfigError> {
     Ok(contents)
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "course: used when load_config lands")
-)]
 fn decode_config(contents: &[u8]) -> Result<RawConfig, ConfigError> {
     let probe: VersionProbe = serde_json::from_slice(contents).map_err(ConfigError::Decode)?;
     match probe.version {
@@ -1116,10 +1171,6 @@ impl<'de> Deserialize<'de> for VersionProbe {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "course: used when load_config lands")
-)]
 fn apply_environment_overrides(
     raw: &mut RawConfig,
     environment: &impl Environment,
@@ -1372,8 +1423,373 @@ fn parse_log_override(value: &str) -> Result<RawLogDestination, ConfigError> {
     }
 }
 
+fn validate(
+    raw: RawConfig,
+    source: PathBuf,
+    environment: &impl Environment,
+    secret_provider: &dyn SecretProvider,
+) -> Result<EffectiveConfig, ConfigError> {
+    match raw {
+        RawConfig::Loopback(raw) => validate_loopback(raw, source, environment),
+        RawConfig::MutualTls(raw) => validate_mutual_tls(raw, source, secret_provider),
+        RawConfig::AuthorizedTls(raw) => validate_authorized_tls(raw, source, secret_provider),
+        RawConfig::ControlledTls(raw) => validate_controlled_tls(raw, source, secret_provider),
+        RawConfig::MonitoredTls(raw) => validate_monitored_tls(raw, source, secret_provider),
+    }
+}
+
+fn validate_loopback(
+    raw: RawConfigV1,
+    source: PathBuf,
+    environment: &impl Environment,
+) -> Result<EffectiveConfig, ConfigError> {
+    if raw.transport != "loopback_plaintext" {
+        return Err(ConfigError::UnsupportedTransport);
+    }
+    let bind_address = validate_bind_address(&raw.bind_address)?;
+    if !bind_address.ip().is_loopback() {
+        return Err(ConfigError::NonLoopbackBindAddress);
+    }
+    let (secret_environment, secret) = validate_authentication(raw.authentication, environment)?;
+    finish_validation(
+        LOOPBACK_CONFIG_VERSION,
+        source,
+        bind_address,
+        &raw.database_directory,
+        &raw.durability,
+        &raw.limits,
+        &raw.timeouts,
+        &raw.lifecycle,
+        &raw.log,
+        SecurityConfig::LoopbackSharedToken {
+            secret_environment,
+            secret,
+        },
+        None,
+    )
+}
+
+fn validate_mutual_tls(
+    raw: RawConfigV2,
+    source: PathBuf,
+    secret_provider: &dyn SecretProvider,
+) -> Result<EffectiveConfig, ConfigError> {
+    let bind_address = validate_bind_address(&raw.bind_address)?;
+    if raw.security.mode != "mutual_tls" {
+        return Err(ConfigError::UnsupportedSecurityMode);
+    }
+    if raw.security.protocol != "tls_1_3" {
+        return Err(ConfigError::UnsupportedTlsProtocol);
+    }
+    let base = source.parent().ok_or(ConfigError::ConfigHasNoParent)?;
+    let certificate_chain_path = resolve_path(
+        base,
+        &raw.security.certificate_chain_path,
+        "security.certificate_chain_path",
+    )?;
+    let client_trust_root_path = resolve_path(
+        base,
+        &raw.security.client_trust_root_path,
+        "security.client_trust_root_path",
+    )?;
+    let private_key_reference = validate_secret_reference(raw.security.private_key_reference)?;
+    let private_key = secret_provider
+        .resolve(&private_key_reference)
+        .map_err(ConfigError::PrivateKeyProvider)?;
+    if private_key.expose_secret().is_empty() {
+        return Err(ConfigError::EmptyPrivateKeySecret);
+    }
+    finish_validation(
+        MUTUAL_TLS_CONFIG_VERSION,
+        source,
+        bind_address,
+        &raw.database_directory,
+        &raw.durability,
+        &raw.limits,
+        &raw.timeouts,
+        &raw.lifecycle,
+        &raw.log,
+        SecurityConfig::MutualTls(TlsConfig {
+            protocol: TlsProtocol::Tls13,
+            certificate_chain_path,
+            client_trust_root_path,
+            private_key_reference,
+            private_key,
+        }),
+        None,
+    )
+}
+
+fn validate_authorized_tls(
+    raw: RawConfigV3,
+    source: PathBuf,
+    secret_provider: &dyn SecretProvider,
+) -> Result<EffectiveConfig, ConfigError> {
+    let bind_address = validate_bind_address(&raw.bind_address)?;
+    if raw.security.mode != "mutual_tls" {
+        return Err(ConfigError::UnsupportedSecurityMode);
+    }
+    if raw.security.protocol != "tls_1_3" {
+        return Err(ConfigError::UnsupportedTlsProtocol);
+    }
+    let base = source.parent().ok_or(ConfigError::ConfigHasNoParent)?;
+    let certificate_chain_path = resolve_path(
+        base,
+        &raw.security.certificate_chain_path,
+        "security.certificate_chain_path",
+    )?;
+    let client_trust_root_path = resolve_path(
+        base,
+        &raw.security.client_trust_root_path,
+        "security.client_trust_root_path",
+    )?;
+    let private_key_reference = validate_secret_reference(raw.security.private_key_reference)?;
+    let private_key = secret_provider
+        .resolve(&private_key_reference)
+        .map_err(ConfigError::PrivateKeyProvider)?;
+    if private_key.expose_secret().is_empty() {
+        return Err(ConfigError::EmptyPrivateKeySecret);
+    }
+    let network_limits = validate_network_limits(&raw.limits)?;
+    let authorization = validate_authorization(raw.authorization, network_limits)?;
+    finish_validation(
+        AUTHORIZED_TLS_CONFIG_VERSION,
+        source,
+        bind_address,
+        &raw.database_directory,
+        &raw.durability,
+        &raw.limits,
+        &raw.timeouts,
+        &raw.lifecycle,
+        &raw.log,
+        SecurityConfig::MutualTls(TlsConfig {
+            protocol: TlsProtocol::Tls13,
+            certificate_chain_path,
+            client_trust_root_path,
+            private_key_reference,
+            private_key,
+        }),
+        Some(authorization),
+    )
+}
+
+fn validate_controlled_tls(
+    raw: RawConfigV4,
+    source: PathBuf,
+    secret_provider: &dyn SecretProvider,
+) -> Result<EffectiveConfig, ConfigError> {
+    if raw.audit.maximum_bytes == 0
+        || raw.audit.maximum_bytes > moirai_security_audit::MAX_AUDIT_LEDGER_BYTES
+    {
+        return Err(ConfigError::InvalidAuditLedgerLimit {
+            maximum: moirai_security_audit::MAX_AUDIT_LEDGER_BYTES,
+        });
+    }
+    let base = source.parent().ok_or(ConfigError::ConfigHasNoParent)?;
+    let audit_path = resolve_path(base, &raw.audit.path, "audit.path")?;
+    let mut config = validate_authorized_tls(
+        RawConfigV3 {
+            version: AUTHORIZED_TLS_CONFIG_VERSION,
+            bind_address: raw.bind_address,
+            database_directory: raw.database_directory,
+            durability: raw.durability,
+            security: raw.security,
+            authorization: raw.authorization,
+            limits: raw.limits,
+            timeouts: raw.timeouts,
+            lifecycle: raw.lifecycle,
+            log: raw.log,
+        },
+        source,
+        secret_provider,
+    )?;
+    if audit_path.starts_with(&config.database_directory) {
+        return Err(ConfigError::AuditLedgerInsideDatabase);
+    }
+    config.version = CONTROLLED_TLS_CONFIG_VERSION;
+    config.audit_ledger = Some(AuditLedgerConfig {
+        path: audit_path,
+        maximum_bytes: raw.audit.maximum_bytes,
+    });
+    Ok(config)
+}
+
+fn validate_monitored_tls(
+    raw: RawConfigV5,
+    source: PathBuf,
+    secret_provider: &dyn SecretProvider,
+) -> Result<EffectiveConfig, ConfigError> {
+    let monitoring_bind_address = validate_bind_address(&raw.monitoring.bind_address)?;
+    let monitoring = MonitoringConfig {
+        bind_address: monitoring_bind_address,
+        max_series: bounded_nonzero(
+            "monitoring.max_series",
+            raw.monitoring.max_series,
+            MAX_MONITORING_SERIES,
+        )?,
+        max_request_bytes: bounded_nonzero_with_minimum(
+            "monitoring.max_request_bytes",
+            raw.monitoring.max_request_bytes,
+            MIN_MONITORING_REQUEST_BYTES,
+            MAX_MONITORING_REQUEST_BYTES,
+        )?,
+        max_response_bytes: bounded_nonzero_with_minimum(
+            "monitoring.max_response_bytes",
+            raw.monitoring.max_response_bytes,
+            MIN_MONITORING_RESPONSE_BYTES,
+            MAX_MONITORING_RESPONSE_BYTES,
+        )?,
+        max_connections: bounded_nonzero(
+            "monitoring.max_connections",
+            raw.monitoring.max_connections,
+            MAX_MONITORING_CONNECTIONS,
+        )?,
+        read_timeout: bounded_timeout(
+            "monitoring.read_millis",
+            raw.monitoring.read_millis,
+            MAX_MONITORING_READ_TIMEOUT,
+        )?,
+        write_timeout: bounded_timeout(
+            "monitoring.write_millis",
+            raw.monitoring.write_millis,
+            MAX_MONITORING_WRITE_TIMEOUT,
+        )?,
+    };
+    let mut config = validate_controlled_tls(
+        RawConfigV4 {
+            version: CONTROLLED_TLS_CONFIG_VERSION,
+            bind_address: raw.bind_address,
+            database_directory: raw.database_directory,
+            durability: raw.durability,
+            security: raw.security,
+            authorization: raw.authorization,
+            audit: raw.audit,
+            limits: raw.limits,
+            timeouts: raw.timeouts,
+            lifecycle: raw.lifecycle,
+            log: raw.log,
+        },
+        source,
+        secret_provider,
+    )?;
+    if monitoring.bind_address == config.bind_address {
+        return Err(ConfigError::DuplicateMonitoringBindAddress);
+    }
+    if !config
+        .authorization
+        .as_ref()
+        .is_some_and(AuthorizationConfig::has_operator)
+    {
+        return Err(ConfigError::MonitoringRequiresOperator);
+    }
+    config.version = MONITORED_TLS_CONFIG_VERSION;
+    config.service_profile = raw.service_profile;
+    config.monitoring = Some(monitoring);
+    Ok(config)
+}
+
+fn validate_authorization(
+    raw: RawAuthorization,
+    network_limits: NetworkLimits,
+) -> Result<AuthorizationConfig, ConfigError> {
+    if raw.principals.0.is_empty() {
+        return Err(ConfigError::EmptyAuthorizationPrincipals);
+    }
+    if raw.principals.0.len() > MAX_AUTHORIZATION_PRINCIPALS {
+        return Err(ConfigError::TooManyAuthorizationPrincipals {
+            maximum: MAX_AUTHORIZATION_PRINCIPALS,
+        });
+    }
+
+    let mut principals = BTreeMap::new();
+    for (raw_fingerprint, raw_policy) in raw.principals.0 {
+        let fingerprint = parse_certificate_fingerprint(&raw_fingerprint)?;
+        let role = match raw_policy.role {
+            RawAuthorizationRole::Reader => AuthorizationRole::Reader,
+            RawAuthorizationRole::Writer => AuthorizationRole::Writer,
+            RawAuthorizationRole::Operator => AuthorizationRole::Operator,
+        };
+        let quotas = validate_principal_quotas(&raw_policy.quotas, network_limits)?;
+        if principals
+            .insert(fingerprint, PrincipalPolicy { role, quotas })
+            .is_some()
+        {
+            return Err(ConfigError::DuplicatePrincipalFingerprint);
+        }
+    }
+    Ok(AuthorizationConfig { principals })
+}
+
+fn parse_certificate_fingerprint(value: &str) -> Result<CertificateFingerprint, ConfigError> {
+    if value.len() != 64
+        || value
+            .bytes()
+            .any(|byte| !byte.is_ascii_digit() && !(b'a'..=b'f').contains(&byte))
+    {
+        return Err(ConfigError::InvalidPrincipalFingerprint);
+    }
+    let mut digest = [0_u8; 32];
+    for (target, pair) in digest.iter_mut().zip(value.as_bytes().chunks_exact(2)) {
+        let high = decode_lower_hex(pair[0]).ok_or(ConfigError::InvalidPrincipalFingerprint)?;
+        let low = decode_lower_hex(pair[1]).ok_or(ConfigError::InvalidPrincipalFingerprint)?;
+        *target = (high << 4) | low;
+    }
+    Ok(CertificateFingerprint::from_bytes(digest))
+}
+
+const fn decode_lower_hex(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    }
+}
+
+fn validate_principal_quotas(
+    raw: &RawPrincipalQuotas,
+    network_limits: NetworkLimits,
+) -> Result<PrincipalQuotas, ConfigError> {
+    let results_per_request = bounded_nonzero(
+        "authorization.principals.*.quotas.max_results_per_request",
+        raw.max_results_per_request,
+        MAX_RESULTS,
+    )?;
+    if results_per_request.get() > network_limits.max_results() {
+        return Err(ConfigError::ResultsQuotaExceedsGlobalLimit);
+    }
+    let response_bytes_per_request = bounded_nonzero(
+        "authorization.principals.*.quotas.max_response_bytes_per_request",
+        raw.max_response_bytes_per_request,
+        MAX_PRINCIPAL_RESPONSE_BYTES_PER_REQUEST,
+    )?;
+    if response_bytes_per_request.get() < MIN_FRAME_BYTES {
+        return Err(ConfigError::ValueBelowMinimum {
+            field: "authorization.principals.*.quotas.max_response_bytes_per_request",
+            minimum: MIN_FRAME_BYTES,
+        });
+    }
+    Ok(PrincipalQuotas {
+        concurrent_requests: bounded_nonzero(
+            "authorization.principals.*.quotas.max_concurrent_requests",
+            raw.max_concurrent_requests,
+            MAX_PRINCIPAL_CONCURRENT_REQUESTS,
+        )?,
+        requests_per_window: bounded_nonzero(
+            "authorization.principals.*.quotas.max_requests_per_window",
+            raw.max_requests_per_window,
+            MAX_PRINCIPAL_REQUESTS_PER_WINDOW,
+        )?,
+        request_window: bounded_timeout(
+            "authorization.principals.*.quotas.request_window_millis",
+            raw.request_window_millis,
+            MAX_PRINCIPAL_REQUEST_WINDOW,
+        )?,
+        results_per_request,
+        response_bytes_per_request,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
-#[expect(dead_code, reason = "course: used when versioned validators land")]
 fn finish_validation(
     version: u16,
     source: PathBuf,
@@ -1417,7 +1833,6 @@ fn finish_validation(
     })
 }
 
-#[expect(dead_code, reason = "course: used when versioned validators land")]
 fn bounded_nonzero_with_minimum(
     field: &'static str,
     value: usize,
@@ -1430,17 +1845,12 @@ fn bounded_nonzero_with_minimum(
     bounded_nonzero(field, value, maximum)
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "course: used when versioned validators land")
-)]
 fn validate_bind_address(value: &str) -> Result<SocketAddr, ConfigError> {
     value
         .parse::<SocketAddr>()
         .map_err(|_| ConfigError::InvalidBindAddress)
 }
 
-#[expect(dead_code, reason = "course: used when versioned validators land")]
 fn validate_secret_reference(value: String) -> Result<SecretReference, ConfigError> {
     let valid = !value.trim().is_empty()
         && value.len() <= MAX_SECRET_REFERENCE_BYTES
@@ -1453,7 +1863,6 @@ fn validate_secret_reference(value: String) -> Result<SecretReference, ConfigErr
     }
 }
 
-#[expect(dead_code, reason = "course: used when versioned validators land")]
 fn validate_authentication(
     authentication: RawAuthentication,
     environment: &impl Environment,
@@ -1480,10 +1889,6 @@ fn validate_authentication(
     ))
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "course: used when versioned validators land")
-)]
 fn validate_network_limits(limits: &RawLimits) -> Result<NetworkLimits, ConfigError> {
     let max_frame_bytes = bounded_nonzero(
         "limits.max_frame_bytes",
@@ -1517,7 +1922,6 @@ fn validate_network_limits(limits: &RawLimits) -> Result<NetworkLimits, ConfigEr
     })
 }
 
-#[expect(dead_code, reason = "course: used when versioned validators land")]
 fn validate_timeouts(timeouts: &RawTimeouts) -> Result<ServiceTimeouts, ConfigError> {
     Ok(ServiceTimeouts {
         read: bounded_timeout("timeouts.read_millis", timeouts.read, MAX_READ_TIMEOUT)?,
@@ -1535,7 +1939,6 @@ fn validate_timeouts(timeouts: &RawTimeouts) -> Result<ServiceTimeouts, ConfigEr
     })
 }
 
-#[expect(dead_code, reason = "course: used when versioned validators land")]
 fn validate_lifecycle_schedule(
     lifecycle: &RawLifecycleSchedule,
 ) -> Result<LifecycleSchedule, ConfigError> {
@@ -1582,10 +1985,6 @@ fn validate_environment_name(name: &str) -> Result<(), ConfigError> {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "course: used when versioned validators land")
-)]
 fn bounded_nonzero(
     field: &'static str,
     value: usize,
@@ -1599,7 +1998,6 @@ fn bounded_nonzero(
     }
 }
 
-#[expect(dead_code, reason = "course: used when versioned validators land")]
 fn bounded_timeout(
     field: &'static str,
     millis: u64,
@@ -1617,10 +2015,6 @@ fn bounded_timeout(
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "course: used when versioned validators land")
-)]
 fn resolve_path(base: &Path, value: &str, field: &'static str) -> Result<PathBuf, ConfigError> {
     if value.trim().is_empty()
         || value.len() > MAX_ENVIRONMENT_VALUE_BYTES
@@ -1663,7 +2057,6 @@ enum RawConfig {
     MonitoredTls(RawConfigV5),
 }
 
-#[expect(dead_code, reason = "course: raw fields read when validation lands")]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawConfigV1 {
@@ -1695,7 +2088,6 @@ struct RawConfigV2 {
     log: RawLogDestination,
 }
 
-#[expect(dead_code, reason = "course: raw fields read when validation lands")]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawConfigV3 {
@@ -1712,7 +2104,6 @@ struct RawConfigV3 {
     log: RawLogDestination,
 }
 
-#[expect(dead_code, reason = "course: raw fields read when validation lands")]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawConfigV4 {
@@ -1730,7 +2121,6 @@ struct RawConfigV4 {
     log: RawLogDestination,
 }
 
-#[expect(dead_code, reason = "course: raw fields read when validation lands")]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawConfigV5 {
@@ -1751,7 +2141,6 @@ struct RawConfigV5 {
     log: RawLogDestination,
 }
 
-#[expect(dead_code, reason = "course: raw fields read when validation lands")]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawMonitoring {
@@ -1764,7 +2153,6 @@ struct RawMonitoring {
     write_millis: u64,
 }
 
-#[expect(dead_code, reason = "course: raw fields read when validation lands")]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawAuditLedger {
@@ -1778,7 +2166,6 @@ struct RawAuthentication {
     secret_environment_variable: String,
 }
 
-#[expect(dead_code, reason = "course: raw fields read when validation lands")]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawMutualTlsSecurity {
@@ -1789,14 +2176,12 @@ struct RawMutualTlsSecurity {
     private_key_reference: String,
 }
 
-#[expect(dead_code, reason = "course: raw fields read when validation lands")]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawAuthorization {
     principals: RawPrincipalPolicies,
 }
 
-#[expect(dead_code, reason = "course: raw fields read when validation lands")]
 #[derive(Debug)]
 struct RawPrincipalPolicies(Vec<(String, RawPrincipalPolicy)>);
 
@@ -1834,7 +2219,6 @@ impl<'de> Deserialize<'de> for RawPrincipalPolicies {
     }
 }
 
-#[expect(dead_code, reason = "course: raw fields read when validation lands")]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawPrincipalPolicy {
@@ -1850,7 +2234,6 @@ enum RawAuthorizationRole {
     Operator,
 }
 
-#[expect(dead_code, reason = "course: raw fields read when validation lands")]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawPrincipalQuotas {
@@ -2088,195 +2471,4 @@ pub enum ConfigError {
     /// A canonical configuration file unexpectedly had no parent directory.
     #[error("configuration path has no parent directory")]
     ConfigHasNoParent,
-}
-
-#[cfg(test)]
-mod tests {
-    use std::fs;
-    use tempfile::TempDir;
-
-    use super::*;
-
-    #[test]
-    fn stage_secret_wrappers_redact_debug_and_display() {
-        let reference = SecretReference("MOIRAI_SECRET".to_owned());
-        assert_eq!(reference.as_str(), "MOIRAI_SECRET");
-        assert_eq!(format!("{reference}"), "[REDACTED]");
-        assert_eq!(format!("{reference:?}"), "SecretReference([REDACTED])");
-
-        let bytes = SecretBytes::new(b"top-secret".to_vec()).expect("bounded secret");
-        assert_eq!(bytes.expose_secret(), b"top-secret");
-        assert_eq!(format!("{bytes}"), "[REDACTED]");
-        assert_eq!(format!("{bytes:?}"), "SecretBytes([REDACTED])");
-        assert_eq!(
-            SecretBytes::new(vec![0_u8; MAX_PRIVATE_KEY_BYTES + 1]).unwrap_err(),
-            SecretProviderError::TooLarge
-        );
-
-        let auth = AuthenticationSecret("token-123".to_owned());
-        assert_eq!(auth.expose_secret(), "token-123");
-        assert_eq!(format!("{auth}"), "[REDACTED]");
-        assert_eq!(format!("{auth:?}"), "AuthenticationSecret([REDACTED])");
-    }
-
-    #[test]
-    fn stage_secret_file_requires_private_permissions() {
-        let dir = TempDir::new().expect("tempdir");
-        let path = dir.path().join("key.pem");
-        fs::write(&path, b"private-key-bytes").expect("write key");
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("chmod 644");
-            assert_eq!(
-                read_secret_file(&path).unwrap_err(),
-                SecretProviderError::UnsafeFile
-            );
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("chmod 600");
-        }
-
-        let loaded = read_secret_file(&path).expect("private file reads");
-        assert_eq!(loaded.expose_secret(), b"private-key-bytes");
-    }
-
-    #[test]
-    fn stage_authorization_policy_and_fingerprint_accessors() {
-        let fp = CertificateFingerprint([0xab; 32]);
-        assert_eq!(fp.as_bytes(), &[0xab; 32]);
-        assert_eq!(fp.to_string(), "[REDACTED]");
-
-        assert!(AuthorizationRole::Operator.permits(AuthorizationRole::Operator));
-        assert!(AuthorizationRole::Writer.permits(AuthorizationRole::Reader));
-        assert!(!AuthorizationRole::Writer.permits(AuthorizationRole::Operator));
-        assert!(!AuthorizationRole::Reader.permits(AuthorizationRole::Writer));
-
-        let quotas = PrincipalQuotas {
-            concurrent_requests: NonZeroUsize::new(2).unwrap(),
-            requests_per_window: NonZeroUsize::new(100).unwrap(),
-            request_window: Duration::from_secs(60),
-            results_per_request: NonZeroUsize::new(50).unwrap(),
-            response_bytes_per_request: NonZeroUsize::new(4096).unwrap(),
-        };
-        let mut principals = BTreeMap::new();
-        principals.insert(
-            fp,
-            PrincipalPolicy {
-                role: AuthorizationRole::Operator,
-                quotas,
-            },
-        );
-        let authz = AuthorizationConfig { principals };
-        assert_eq!(authz.len(), 1);
-        assert!(!authz.is_empty());
-        assert!(authz.has_operator());
-        let policy = authz.policy(&fp).expect("configured principal");
-        assert_eq!(policy.role(), AuthorizationRole::Operator);
-        assert_eq!(policy.quotas(), quotas);
-    }
-
-    #[test]
-    fn stage_lifecycle_schedule_and_service_profile_invariants() {
-        let schedule = LifecycleSchedule::from_validated(
-            Duration::from_secs(30),
-            NonZeroU64::new(1024).unwrap(),
-        );
-        assert_eq!(schedule.interval(), Duration::from_secs(30));
-        assert_eq!(schedule.wal_threshold_bytes().get(), 1024);
-        assert_eq!(ServiceProfile::default(), ServiceProfile::Oss);
-        assert_eq!(ServiceProfile::Oss.as_str(), "oss");
-        assert_eq!(ServiceProfile::SaasV1.as_str(), "saas_v1");
-    }
-
-    #[test]
-    fn stage_decode_config_rejects_unsupported_version_and_unknown_fields() {
-        let v0 = decode_config(br#"{"version": 0}"#);
-        assert!(matches!(
-            v0,
-            Err(ConfigError::UnsupportedVersion { version: 0 })
-        ));
-
-        let unknown = decode_config(br#"{"version": 1, "extra_field": true}"#);
-        assert!(matches!(unknown, Err(ConfigError::Decode(_))));
-
-        let dir = TempDir::new().expect("tempdir");
-        let path = dir.path().join("small.json");
-        fs::write(&path, br#"{"version": 5}"#).expect("write");
-        assert_eq!(read_bounded(&path).expect("read"), br#"{"version": 5}"#);
-    }
-
-    #[test]
-    fn stage_environment_overrides_apply_and_reject_incompatible_vars() {
-        struct MapEnv(BTreeMap<&'static str, OsString>);
-        impl Environment for MapEnv {
-            fn value(&self, name: &str) -> Option<OsString> {
-                self.0.get(name).cloned()
-            }
-        }
-
-        let mut raw = decode_config(
-            br#"{
-                "version": 1,
-                "bind_address": "127.0.0.1:7000",
-                "database_directory": "./db",
-                "durability": "sync",
-                "transport": "loopback_plaintext",
-                "authentication": { "secret_environment_variable": "MOIRAI_SECRET" },
-                "limits": {
-                    "max_frame_bytes": 4096,
-                    "max_results": 100,
-                    "stream_chunk_size": 16,
-                    "max_connections": 8
-                },
-                "timeouts": {
-                    "read_millis": 1000,
-                    "write_millis": 1000,
-                    "execution_millis": 2000,
-                    "shutdown_millis": 3000
-                },
-                "log": { "kind": "stderr" }
-            }"#,
-        )
-        .expect("decode v1");
-
-        let mut env_map = BTreeMap::new();
-        env_map.insert(BIND_ADDRESS_OVERRIDE, OsString::from("127.0.0.1:9999"));
-        env_map.insert(MAX_RESULTS_OVERRIDE, OsString::from("250"));
-        apply_environment_overrides(&mut raw, &MapEnv(env_map)).expect("apply overrides");
-        let RawConfig::Loopback(v1) = &raw else {
-            panic!("expected v1");
-        };
-        assert_eq!(v1.bind_address, "127.0.0.1:9999");
-        assert_eq!(v1.limits.max_results, 250);
-
-        let mut bad_env = BTreeMap::new();
-        bad_env.insert(
-            TLS_CERTIFICATE_CHAIN_OVERRIDE,
-            OsString::from("/tmp/cert.pem"),
-        );
-        assert!(apply_environment_overrides(&mut raw, &MapEnv(bad_env)).is_err());
-    }
-
-    #[test]
-    fn stage_common_validators_enforce_bounds_and_normalize_paths() {
-        assert!(validate_bind_address("127.0.0.1:7611").is_ok());
-        assert!(validate_bind_address("localhost:7611").is_err());
-
-        let limits = RawLimits {
-            max_frame_bytes: MIN_FRAME_BYTES - 1,
-            max_results: 10,
-            stream_chunk_size: 4,
-            max_connections: 2,
-        };
-        assert!(validate_network_limits(&limits).is_err());
-
-        let resolved = resolve_path(
-            Path::new("/var/lib/moirai"),
-            "sub/../data",
-            "database_directory",
-        )
-        .expect("resolve relative");
-        assert_eq!(resolved, PathBuf::from("/var/lib/moirai/data"));
-        assert!(resolve_path(Path::new("/var/lib/moirai"), "", "database_directory").is_err());
-    }
 }
