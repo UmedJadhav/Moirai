@@ -13,7 +13,7 @@ use std::{
     io::{self, Read},
     net::SocketAddr,
     num::{NonZeroU64, NonZeroUsize},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     time::Duration,
 };
 
@@ -137,18 +137,10 @@ pub const TLS_CLIENT_TRUST_ROOT_OVERRIDE: &str = "MOIRAI_TLS_CLIENT_TRUST_ROOT";
 pub const TLS_PRIVATE_KEY_REFERENCE_OVERRIDE: &str = "MOIRAI_TLS_PRIVATE_KEY_REFERENCE";
 
 const MAX_ENVIRONMENT_VALUE_BYTES: usize = 4 * 1024;
-#[expect(
-    dead_code,
-    reason = "course: used when v1 authentication validation lands"
-)]
 const MAX_SECRET_BYTES: usize = 4 * 1024;
 const MAX_PRIVATE_KEY_BYTES: usize = 64 * 1024;
 const MAX_ENVIRONMENT_NAME_BYTES: usize = 128;
 const MAX_SECRET_REFERENCE_BYTES: usize = 4 * 1024;
-#[expect(
-    dead_code,
-    reason = "course: used when v1 authentication validation lands"
-)]
 const DEVELOPMENT_AUTHENTICATION_SECRET: &str = "local-development";
 
 /// Read-only environment lookup used while loading configuration.
@@ -710,7 +702,7 @@ pub struct LifecycleSchedule {
 impl LifecycleSchedule {
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "course: used when lifecycle validation lands")
+        expect(dead_code, reason = "course: used when versioned validators land")
     )]
     pub(crate) const fn from_validated(
         interval: Duration,
@@ -1380,6 +1372,288 @@ fn parse_log_override(value: &str) -> Result<RawLogDestination, ConfigError> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+#[expect(dead_code, reason = "course: used when versioned validators land")]
+fn finish_validation(
+    version: u16,
+    source: PathBuf,
+    bind_address: SocketAddr,
+    database_directory: &str,
+    durability: &str,
+    limits: &RawLimits,
+    timeouts: &RawTimeouts,
+    lifecycle: &RawLifecycleSchedule,
+    log: &RawLogDestination,
+    security: SecurityConfig,
+    authorization: Option<AuthorizationConfig>,
+) -> Result<EffectiveConfig, ConfigError> {
+    if durability != "sync" {
+        return Err(ConfigError::UnsupportedDurability);
+    }
+    let network_limits = validate_network_limits(limits)?;
+    let timeouts = validate_timeouts(timeouts)?;
+    let lifecycle = validate_lifecycle_schedule(lifecycle)?;
+    let base = source.parent().ok_or(ConfigError::ConfigHasNoParent)?;
+    let database_directory = resolve_path(base, database_directory, "database_directory")?;
+    let log_destination = match log {
+        RawLogDestination::Stderr => LogDestination::Stderr,
+        RawLogDestination::Stdout => LogDestination::Stdout,
+    };
+    Ok(EffectiveConfig {
+        version,
+        source,
+        bind_address,
+        database_directory,
+        durability: ConfiguredDurability::Sync,
+        security,
+        authorization,
+        network_limits,
+        timeouts,
+        lifecycle,
+        log_destination,
+        audit_ledger: None,
+        monitoring: None,
+        service_profile: ServiceProfile::Oss,
+    })
+}
+
+#[expect(dead_code, reason = "course: used when versioned validators land")]
+fn bounded_nonzero_with_minimum(
+    field: &'static str,
+    value: usize,
+    minimum: usize,
+    maximum: usize,
+) -> Result<NonZeroUsize, ConfigError> {
+    if value < minimum {
+        return Err(ConfigError::ValueBelowMinimum { field, minimum });
+    }
+    bounded_nonzero(field, value, maximum)
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "course: used when versioned validators land")
+)]
+fn validate_bind_address(value: &str) -> Result<SocketAddr, ConfigError> {
+    value
+        .parse::<SocketAddr>()
+        .map_err(|_| ConfigError::InvalidBindAddress)
+}
+
+#[expect(dead_code, reason = "course: used when versioned validators land")]
+fn validate_secret_reference(value: String) -> Result<SecretReference, ConfigError> {
+    let valid = !value.trim().is_empty()
+        && value.len() <= MAX_SECRET_REFERENCE_BYTES
+        && !value.contains('\0')
+        && !value.chars().any(char::is_control);
+    if valid {
+        Ok(SecretReference(value))
+    } else {
+        Err(ConfigError::InvalidPrivateKeyReference)
+    }
+}
+
+#[expect(dead_code, reason = "course: used when versioned validators land")]
+fn validate_authentication(
+    authentication: RawAuthentication,
+    environment: &impl Environment,
+) -> Result<(String, AuthenticationSecret), ConfigError> {
+    validate_environment_name(&authentication.secret_environment_variable)?;
+    let secret_value = environment
+        .value(&authentication.secret_environment_variable)
+        .ok_or(ConfigError::MissingAuthenticationSecret)?;
+    if secret_value.as_encoded_bytes().len() > MAX_SECRET_BYTES {
+        return Err(ConfigError::AuthenticationSecretTooLarge);
+    }
+    let secret_value = secret_value
+        .into_string()
+        .map_err(|_| ConfigError::NonUnicodeAuthenticationSecret)?;
+    if secret_value.trim().is_empty() {
+        return Err(ConfigError::EmptyAuthenticationSecret);
+    }
+    if secret_value == DEVELOPMENT_AUTHENTICATION_SECRET {
+        return Err(ConfigError::DevelopmentAuthenticationSecret);
+    }
+    Ok((
+        authentication.secret_environment_variable,
+        AuthenticationSecret(secret_value),
+    ))
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "course: used when versioned validators land")
+)]
+fn validate_network_limits(limits: &RawLimits) -> Result<NetworkLimits, ConfigError> {
+    let max_frame_bytes = bounded_nonzero(
+        "limits.max_frame_bytes",
+        limits.max_frame_bytes,
+        MAX_FRAME_BYTES,
+    )?;
+    if max_frame_bytes.get() < MIN_FRAME_BYTES {
+        return Err(ConfigError::ValueBelowMinimum {
+            field: "limits.max_frame_bytes",
+            minimum: MIN_FRAME_BYTES,
+        });
+    }
+    let max_results = bounded_nonzero("limits.max_results", limits.max_results, MAX_RESULTS)?;
+    let stream_chunk_size = bounded_nonzero(
+        "limits.stream_chunk_size",
+        limits.stream_chunk_size,
+        MAX_STREAM_CHUNK_SIZE,
+    )?;
+    if stream_chunk_size > max_results {
+        return Err(ConfigError::ChunkExceedsResultLimit);
+    }
+    Ok(NetworkLimits {
+        max_frame_bytes,
+        max_results,
+        stream_chunk_size,
+        max_connections: bounded_nonzero(
+            "limits.max_connections",
+            limits.max_connections,
+            MAX_CONNECTIONS,
+        )?,
+    })
+}
+
+#[expect(dead_code, reason = "course: used when versioned validators land")]
+fn validate_timeouts(timeouts: &RawTimeouts) -> Result<ServiceTimeouts, ConfigError> {
+    Ok(ServiceTimeouts {
+        read: bounded_timeout("timeouts.read_millis", timeouts.read, MAX_READ_TIMEOUT)?,
+        write: bounded_timeout("timeouts.write_millis", timeouts.write, MAX_WRITE_TIMEOUT)?,
+        execution: bounded_timeout(
+            "timeouts.execution_millis",
+            timeouts.execution,
+            MAX_EXECUTION_TIMEOUT,
+        )?,
+        shutdown: bounded_timeout(
+            "timeouts.shutdown_millis",
+            timeouts.shutdown,
+            MAX_SHUTDOWN_TIMEOUT,
+        )?,
+    })
+}
+
+#[expect(dead_code, reason = "course: used when versioned validators land")]
+fn validate_lifecycle_schedule(
+    lifecycle: &RawLifecycleSchedule,
+) -> Result<LifecycleSchedule, ConfigError> {
+    let interval = Duration::from_millis(lifecycle.interval_millis);
+    if interval < MIN_LIFECYCLE_INTERVAL {
+        return Err(ConfigError::LifecycleIntervalBelowMinimum {
+            minimum_millis: u64::try_from(MIN_LIFECYCLE_INTERVAL.as_millis())
+                .expect("the fixed minimum interval fits in u64 milliseconds"),
+        });
+    }
+    if interval > MAX_LIFECYCLE_INTERVAL {
+        return Err(ConfigError::LifecycleIntervalExceedsMaximum {
+            maximum_millis: u64::try_from(MAX_LIFECYCLE_INTERVAL.as_millis())
+                .expect("the fixed maximum interval fits in u64 milliseconds"),
+        });
+    }
+    let wal_threshold_bytes =
+        NonZeroU64::new(lifecycle.wal_threshold_bytes).ok_or(ConfigError::ZeroValue {
+            field: "lifecycle.wal_threshold_bytes",
+        })?;
+    if wal_threshold_bytes.get() > MAX_LIFECYCLE_WAL_THRESHOLD_BYTES {
+        return Err(ConfigError::LifecycleWalThresholdExceedsMaximum {
+            maximum: MAX_LIFECYCLE_WAL_THRESHOLD_BYTES,
+        });
+    }
+    Ok(LifecycleSchedule::from_validated(
+        interval,
+        wal_threshold_bytes,
+    ))
+}
+
+fn validate_environment_name(name: &str) -> Result<(), ConfigError> {
+    let valid_length = !name.is_empty() && name.len() <= MAX_ENVIRONMENT_NAME_BYTES;
+    let mut characters = name.bytes();
+    let valid_first = characters
+        .next()
+        .is_some_and(|byte| byte == b'_' || byte.is_ascii_uppercase());
+    let valid_rest =
+        characters.all(|byte| byte == b'_' || byte.is_ascii_uppercase() || byte.is_ascii_digit());
+    if valid_length && valid_first && valid_rest {
+        Ok(())
+    } else {
+        Err(ConfigError::InvalidAuthenticationSecretEnvironment)
+    }
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "course: used when versioned validators land")
+)]
+fn bounded_nonzero(
+    field: &'static str,
+    value: usize,
+    maximum: usize,
+) -> Result<NonZeroUsize, ConfigError> {
+    let value = NonZeroUsize::new(value).ok_or(ConfigError::ZeroValue { field })?;
+    if value.get() > maximum {
+        Err(ConfigError::ValueExceedsMaximum { field, maximum })
+    } else {
+        Ok(value)
+    }
+}
+
+#[expect(dead_code, reason = "course: used when versioned validators land")]
+fn bounded_timeout(
+    field: &'static str,
+    millis: u64,
+    maximum: Duration,
+) -> Result<Duration, ConfigError> {
+    if millis == 0 {
+        return Err(ConfigError::ZeroValue { field });
+    }
+    let value = Duration::from_millis(millis);
+    if value > maximum {
+        let maximum = usize::try_from(maximum.as_millis()).unwrap_or(usize::MAX);
+        Err(ConfigError::ValueExceedsMaximum { field, maximum })
+    } else {
+        Ok(value)
+    }
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "course: used when versioned validators land")
+)]
+fn resolve_path(base: &Path, value: &str, field: &'static str) -> Result<PathBuf, ConfigError> {
+    if value.trim().is_empty()
+        || value.len() > MAX_ENVIRONMENT_VALUE_BYTES
+        || value.contains('\0')
+        || value.chars().any(char::is_control)
+    {
+        return Err(ConfigError::InvalidPath { field });
+    }
+    let value = Path::new(value);
+    let joined = if value.is_absolute() {
+        value.to_path_buf()
+    } else {
+        base.join(value)
+    };
+    Ok(lexically_normalize(&joined))
+}
+
+fn lexically_normalize(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let _ = normalized.pop();
+            }
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+                normalized.push(component.as_os_str());
+            }
+        }
+    }
+    normalized
+}
+
 #[derive(Debug)]
 enum RawConfig {
     Loopback(RawConfigV1),
@@ -1981,5 +2255,28 @@ mod tests {
             OsString::from("/tmp/cert.pem"),
         );
         assert!(apply_environment_overrides(&mut raw, &MapEnv(bad_env)).is_err());
+    }
+
+    #[test]
+    fn stage_common_validators_enforce_bounds_and_normalize_paths() {
+        assert!(validate_bind_address("127.0.0.1:7611").is_ok());
+        assert!(validate_bind_address("localhost:7611").is_err());
+
+        let limits = RawLimits {
+            max_frame_bytes: MIN_FRAME_BYTES - 1,
+            max_results: 10,
+            stream_chunk_size: 4,
+            max_connections: 2,
+        };
+        assert!(validate_network_limits(&limits).is_err());
+
+        let resolved = resolve_path(
+            Path::new("/var/lib/moirai"),
+            "sub/../data",
+            "database_directory",
+        )
+        .expect("resolve relative");
+        assert_eq!(resolved, PathBuf::from("/var/lib/moirai/data"));
+        assert!(resolve_path(Path::new("/var/lib/moirai"), "", "database_directory").is_err());
     }
 }
