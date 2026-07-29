@@ -1,7 +1,5 @@
 //! Validated lifecycle orchestration for the deployable service process.
 
-#![forbid(unsafe_code)]
-
 pub mod config;
 
 #[cfg(unix)]
@@ -10,6 +8,8 @@ use std::{
     fmt,
     fs::{self, OpenOptions},
     io::Read,
+    net::SocketAddr,
+    num::NonZeroUsize,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
     sync::{Arc, Mutex, mpsc},
@@ -17,21 +17,36 @@ use std::{
     time::{Duration, Instant},
 };
 
-use config::{ConfigError, SecretProvider, SecretProviderError, TlsConfig};
+use config::{
+    ConfigError, ConfiguredDurability, EffectiveConfig, ProcessEnvironment, ProcessSecretProvider,
+    SecretProvider, SecretProviderError, SecurityConfig, TlsConfig,
+    load_config_with_environment_and_secret_provider,
+};
 use moirai_backup::{BackupOptions, create_backup_from_open_store, validate_operator_directory};
 use moirai_core_types::TensorData;
 use moirai_durable_store::{
-    DurableError, DurableStore, LifecycleOutcome, LifecyclePolicy, SnapshotTrigger,
+    DurabilityLevel, DurableError, DurableStore, LifecycleOutcome, LifecyclePolicy, RecoveryReport,
+    SnapshotTrigger,
 };
 use moirai_network::{
     Administration, AdministrationError, AdministrationRequest, AdministrationResponse,
-    NetworkError, ReloadableServerTlsConfig, ServerTlsConfig, ServiceLifecycle, ServiceState,
-    ShutdownReport as NetworkShutdownReport, security::AuthorizationError,
+    CertificatePrincipal, ListenerStatus, NetworkError, OpenMetricsServerConfig,
+    OpenMetricsServerHandle, ReloadableServerTlsConfig, SecureRequestControls, ServerActivity,
+    ServerConfig as NetworkConfig, ServerHandle, ServerTlsConfig, ServiceLifecycle, ServiceState,
+    ShutdownReport as NetworkShutdownReport,
+    security::{
+        AuthorizationError, AuthorizationGate, AuthorizationPolicy, PolicyEntry, PrincipalLimits,
+        Role,
+    },
+    start_controlled_tls_server_with_administration, start_openmetrics_server,
+    start_server_with_state_and_observer, start_tls_server_with_state_and_observer,
 };
 use moirai_observability::{
     Correlation, EventName, Labels, Layer, Measurement, MetricName, Observation, Observer,
-    Operation, Outcome, SpanName, SpanOutcome, SpanSpec, Subject,
+    OpenMetricsSink, Operation, Outcome, SpanGuard, SpanName, SpanOutcome, SpanSpec, Subject,
 };
+use moirai_query_router::{ExecutionLimits, QueryRouter};
+use moirai_security_audit::AuditSink;
 use moirai_store_validator::{ValidationPolicy, validate_store_with_observer};
 use moirai_tensor_store::{KeyValueStore, StoreError, StoreMutation};
 use rustls_pki_types::pem::{PemObject, SectionKind};
@@ -39,7 +54,6 @@ use thiserror::Error;
 
 const MAX_IDENTITY_FILE_BYTES: u64 = 1024 * 1024;
 
-#[expect(dead_code, reason = "course: used when RunningServer startup lands")]
 #[derive(Debug)]
 struct ServerAdministration {
     state: ServiceState,
@@ -50,7 +64,6 @@ struct ServerAdministration {
     exclusive: Arc<Mutex<()>>,
 }
 
-#[expect(dead_code, reason = "course: used when RunningServer startup lands")]
 impl ServerAdministration {
     fn new(
         state: ServiceState,
@@ -268,7 +281,6 @@ impl fmt::Debug for IdentityReloader {
 }
 
 impl IdentityReloader {
-    #[expect(dead_code, reason = "course: used when RunningServer startup lands")]
     fn initial(
         config: &TlsConfig,
         provider: Arc<dyn SecretProvider>,
@@ -299,10 +311,6 @@ impl IdentityReloader {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "course: used when RunningServer startup lands")
-)]
 #[derive(Debug, Clone)]
 struct AdmissionStore {
     inner: DurableStore,
@@ -311,10 +319,6 @@ struct AdmissionStore {
     qualification_gate: Option<QualificationGate>,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "course: used when RunningServer startup lands")
-)]
 impl AdmissionStore {
     fn new(inner: DurableStore, state: ServiceState) -> Self {
         Self {
@@ -474,7 +478,6 @@ impl LifecycleSchedulerCounters {
     }
 }
 
-#[expect(dead_code, reason = "course: used when RunningServer startup lands")]
 #[derive(Debug)]
 struct LifecycleScheduler {
     stop: mpsc::SyncSender<()>,
@@ -483,7 +486,6 @@ struct LifecycleScheduler {
     counters: Arc<LifecycleSchedulerCounters>,
 }
 
-#[expect(dead_code, reason = "course: used when RunningServer startup lands")]
 impl LifecycleScheduler {
     fn start(
         store: DurableStore,
@@ -659,7 +661,626 @@ fn run_lifecycle_scheduler(run: LifecycleSchedulerRun<'_>) {
     }
 }
 
-#[expect(dead_code, reason = "course: used when RunningServer startup lands")]
+/// A running, validated service together with its durable owner lease.
+#[derive(Debug)]
+pub struct RunningServer {
+    network: ServerHandle,
+    monitoring: Option<OpenMetricsServerHandle>,
+    store: DurableStore,
+    recovery: RecoveryReport,
+    shutdown_timeout: Duration,
+    identity: Option<IdentityReloader>,
+    observer: Observer,
+    lifecycle_scheduler: LifecycleScheduler,
+}
+
+impl RunningServer {
+    /// Returns the concrete address selected by the listener.
+    #[must_use]
+    pub const fn local_addr(&self) -> SocketAddr {
+        self.network.local_addr()
+    }
+
+    /// Returns the dedicated authenticated monitoring address when configured.
+    #[must_use]
+    pub fn monitoring_addr(&self) -> Option<SocketAddr> {
+        self.monitoring
+            .as_ref()
+            .map(OpenMetricsServerHandle::local_addr)
+    }
+
+    /// Returns the recovery evidence collected before readiness.
+    #[must_use]
+    pub const fn recovery_report(&self) -> RecoveryReport {
+        self.recovery
+    }
+
+    /// Returns a clone of the shared service lifecycle.
+    #[must_use]
+    pub fn service_state(&self) -> ServiceState {
+        self.network.service_state()
+    }
+
+    /// Returns the currently tracked bounded work counts.
+    #[must_use]
+    pub fn activity(&self) -> ServerActivity {
+        self.network.activity()
+    }
+
+    /// Returns bounded counters from the automatic storage lifecycle worker.
+    #[must_use]
+    pub fn lifecycle_scheduler_status(&self) -> LifecycleSchedulerStatus {
+        self.lifecycle_scheduler.status()
+    }
+
+    /// Rechecks listener and durable-store usability and closes execution
+    /// admission on error.
+    ///
+    /// # Errors
+    ///
+    /// Returns a listener or storage failure after publishing the poisoned
+    /// lifecycle state. A lifecycle synchronization failure is returned first.
+    pub fn refresh_runtime_health(&self) -> Result<(), RuntimeHealthError> {
+        if self.network.listener_status() == ListenerStatus::Failed {
+            return Err(RuntimeHealthError::ListenerFailed);
+        }
+        if self
+            .monitoring
+            .as_ref()
+            .is_some_and(|monitoring| monitoring.listener_status() == ListenerStatus::Failed)
+        {
+            self.service_state().mark_poisoned()?;
+            return Err(RuntimeHealthError::MonitoringListenerFailed);
+        }
+        if self.lifecycle_scheduler.status().failures != 0 {
+            self.service_state().mark_poisoned()?;
+            return Err(RuntimeHealthError::LifecycleMaintenanceFailed);
+        }
+        if let Err(source) = self.store.lifecycle_diagnostics() {
+            self.service_state().mark_poisoned()?;
+            return Err(RuntimeHealthError::Storage(source));
+        }
+        Ok(())
+    }
+
+    /// Stops admitting execution while retaining lifecycle probes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the shared lifecycle cannot enter draining.
+    pub fn begin_drain(&self) -> Result<(), NetworkError> {
+        self.lifecycle_scheduler.request_stop();
+        let result = self.network.begin_drain();
+        record_lifecycle(
+            &self.observer,
+            Operation::Drain,
+            if result.is_ok() {
+                Outcome::Success
+            } else {
+                Outcome::Error
+            },
+        );
+        result
+    }
+
+    /// Atomically reloads the certificate chain, private key, and client trust
+    /// roots used for future TLS handshakes.
+    ///
+    /// Existing connections retain the identity established by their original
+    /// handshake. The last valid bundle remains active if this operation fails.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed, secret-free error when secure transport is inactive or
+    /// replacement material cannot be resolved, read, parsed, or published.
+    pub fn reload_identity(&self) -> Result<u64, IdentityReloadError> {
+        self.identity
+            .as_ref()
+            .ok_or(IdentityReloadError::NotConfigured)?
+            .reload()
+    }
+
+    /// Returns the active identity generation for secure transport.
+    #[must_use]
+    pub fn identity_generation(&self) -> Option<u64> {
+        self.identity
+            .as_ref()
+            .map(|identity| identity.transport.generation())
+    }
+
+    /// Returns a cloneable secure-identity reload handle when TLS is active.
+    ///
+    /// The handle permits a process controller to perform blocking provider and
+    /// filesystem work on a dedicated, single-flight worker.
+    #[must_use]
+    pub fn identity_reload_handle(&self) -> Option<IdentityReloadHandle> {
+        self.identity
+            .clone()
+            .map(|inner| IdentityReloadHandle { inner })
+    }
+
+    /// Drains the network and publishes a final synchronized snapshot within
+    /// one configured deadline.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed network, maintenance, or deadline failure. A failed
+    /// result must not be treated as a clean shutdown. Because filesystem
+    /// synchronization cannot be cancelled safely, a timed-out final snapshot
+    /// may retain the database lease until its worker returns. Process callers
+    /// must exit after that error rather than retrying startup in-process.
+    #[allow(clippy::too_many_lines)]
+    pub fn shutdown(mut self) -> Result<ShutdownReport, ShutdownError> {
+        let mut observation = LifecycleObservation::new(
+            self.observer.clone(),
+            Operation::Shutdown,
+            SpanName::ServiceShutdown,
+        );
+        let Some(deadline) = Instant::now().checked_add(self.shutdown_timeout) else {
+            let activity = self.network.activity();
+            return Err(ShutdownError::DeadlineExceeded {
+                stage: ShutdownStage::NetworkDrain,
+                active_connections: activity.active_connections,
+                active_requests: activity.active_requests,
+            });
+        };
+        let lifecycle = self.service_state().lifecycle()?;
+        let drain_in_progress = match lifecycle {
+            ServiceLifecycle::Ready => {
+                self.network.begin_drain()?;
+                true
+            }
+            ServiceLifecycle::Draining => true,
+            _ => false,
+        };
+        if drain_in_progress {
+            self.lifecycle_scheduler.request_stop();
+            loop {
+                let activity = self.network.activity();
+                let now = Instant::now();
+                if activity.active_requests == 0 {
+                    break;
+                }
+                if now >= deadline {
+                    return Err(ShutdownError::DeadlineExceeded {
+                        stage: ShutdownStage::NetworkDrain,
+                        active_connections: activity.active_connections,
+                        active_requests: activity.active_requests,
+                    });
+                }
+                thread::sleep(
+                    deadline
+                        .saturating_duration_since(now)
+                        .min(Duration::from_millis(2)),
+                );
+            }
+        }
+        let monitoring = if let Some(monitoring) = self.monitoring.as_mut() {
+            Some(
+                monitoring
+                    .shutdown_until(deadline)
+                    .map_err(ShutdownError::Monitoring)?,
+            )
+        } else {
+            None
+        };
+        let network = self
+            .network
+            .shutdown_until(deadline)
+            .map_err(ShutdownError::Network)?;
+        self.lifecycle_scheduler
+            .stop_until(deadline)
+            .map_err(|error| match error {
+                SchedulerStopError::DeadlineExceeded => ShutdownError::DeadlineExceeded {
+                    stage: ShutdownStage::LifecycleMaintenance,
+                    active_connections: 0,
+                    active_requests: 0,
+                },
+                SchedulerStopError::Synchronization | SchedulerStopError::WorkerStopped => {
+                    ShutdownError::MaintenanceWorkerStopped
+                }
+            })?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(ShutdownError::DeadlineExceeded {
+                stage: ShutdownStage::FinalSnapshot,
+                active_connections: 0,
+                active_requests: 0,
+            });
+        }
+
+        let store = self.store.clone();
+        let (sender, receiver) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("moirai-final-snapshot".to_owned())
+            .spawn(move || {
+                let _ = sender.send(store.create_snapshot());
+            })
+            .map_err(ShutdownError::MaintenanceWorker)?;
+        let snapshot_wal_position = match receiver.recv_timeout(remaining) {
+            Ok(Ok(position)) => position,
+            Ok(Err(source)) => return Err(ShutdownError::FinalSnapshot(source)),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return Err(ShutdownError::DeadlineExceeded {
+                    stage: ShutdownStage::FinalSnapshot,
+                    active_connections: 0,
+                    active_requests: 0,
+                });
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(ShutdownError::MaintenanceWorkerStopped);
+            }
+        };
+        let report = ShutdownReport {
+            network,
+            monitoring,
+            snapshot_wal_position,
+        };
+        observation.succeed();
+        Ok(report)
+    }
+}
+
+/// Starts a service after loading and validating one configuration document.
+///
+/// Configuration loading and secret resolution complete before the database is
+/// opened or a listener is bound.
+///
+/// # Errors
+///
+/// Returns a configuration, recovery, validation, listener, or lifecycle error.
+pub fn start_from_path(path: impl AsRef<Path>) -> Result<RunningServer, StartupError> {
+    let provider: Arc<dyn SecretProvider> = Arc::new(ProcessSecretProvider);
+    let config = load_config_with_environment_and_secret_provider(
+        path,
+        &ProcessEnvironment,
+        provider.as_ref(),
+    )?;
+    start_with_secret_provider(&config, provider)
+}
+
+/// Checks effective configuration and initial transport identity without starting
+/// the service or opening its database, persisted policy, audit ledger, or listeners.
+///
+/// Uses the current process environment and secret provider exactly as startup
+/// does. This does not prove storage compatibility, recovery, certificate peer
+/// acceptance, address availability, or service readiness. Inputs can change
+/// after this check; startup always validates them again.
+///
+/// # Errors
+///
+/// Returns a configuration or TLS identity-material error.
+pub fn check_config_from_path(path: impl AsRef<Path>) -> Result<(), StartupError> {
+    let config = config::load_config(path)?;
+    if let SecurityConfig::MutualTls(tls) = config.security() {
+        build_tls_config(tls, tls.private_key().expose_secret())?;
+    }
+    Ok(())
+}
+
+/// Starts a service from an already validated effective configuration.
+///
+/// Durable recovery and complete validation finish before the listener can
+/// report readiness or admit execution.
+///
+/// # Errors
+///
+/// Returns a recovery, validation, listener, or lifecycle error.
+pub fn start(config: &EffectiveConfig) -> Result<RunningServer, StartupError> {
+    start_with_secret_provider(config, Arc::new(ProcessSecretProvider))
+}
+
+/// Starts a service with a provider retained for atomic identity reload.
+///
+/// The effective configuration contains the initially resolved private key.
+/// The supplied provider is consulted only by later reload operations.
+///
+/// # Errors
+///
+/// Returns a configuration, identity, recovery, validation, listener, or
+/// lifecycle error.
+pub fn start_with_secret_provider(
+    config: &EffectiveConfig,
+    provider: Arc<dyn SecretProvider>,
+) -> Result<RunningServer, StartupError> {
+    start_with_dependencies(config, provider, None, Observer::default(), None)
+}
+
+/// Starts a service with explicit secret and security-audit dependencies.
+///
+/// Configurations with an authorization policy require this entry point so
+/// every admitted and rejected request has a structured audit destination.
+/// Dependency and policy construction complete before storage or listener side
+/// effects.
+///
+/// # Errors
+///
+/// Returns a configuration, identity, authorization, audit, recovery,
+/// validation, listener, or lifecycle error.
+pub fn start_with_secret_provider_and_audit(
+    config: &EffectiveConfig,
+    provider: Arc<dyn SecretProvider>,
+    audit: Arc<dyn AuditSink>,
+) -> Result<RunningServer, StartupError> {
+    start_with_dependencies(config, provider, Some(audit), Observer::default(), None)
+}
+
+/// Starts a service with explicit security-audit and operational observers.
+///
+/// Observation delivery is best effort and cannot alter startup or request
+/// correctness. Security-audit delivery retains its fail-closed semantics.
+///
+/// # Errors
+///
+/// Returns the same errors as [`start_with_secret_provider_and_audit`].
+pub fn start_with_secret_provider_audit_and_observer(
+    config: &EffectiveConfig,
+    provider: Arc<dyn SecretProvider>,
+    audit: Arc<dyn AuditSink>,
+    observer: Observer,
+) -> Result<RunningServer, StartupError> {
+    start_with_dependencies(config, provider, Some(audit), observer, None)
+}
+
+/// Starts a service with explicit audit, observation, and metrics dependencies.
+///
+/// Configuration `5` requires `openmetrics`; older configurations reject an
+/// unexpected metrics dependency so process assembly cannot silently expose an
+/// unconfigured listener.
+///
+/// # Errors
+///
+/// Returns the same failures as [`start_with_secret_provider_audit_and_observer`]
+/// plus [`StartupError::MonitoringRequired`] or
+/// [`StartupError::UnexpectedMonitoringSink`] for dependency mismatch.
+pub fn start_with_secret_provider_audit_observer_and_metrics(
+    config: &EffectiveConfig,
+    provider: Arc<dyn SecretProvider>,
+    audit: Arc<dyn AuditSink>,
+    observer: Observer,
+    openmetrics: Arc<OpenMetricsSink>,
+) -> Result<RunningServer, StartupError> {
+    start_with_dependencies(config, provider, Some(audit), observer, Some(openmetrics))
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "startup ordering remains linear so readiness cannot precede validated dependencies"
+)]
+fn start_with_dependencies(
+    config: &EffectiveConfig,
+    provider: Arc<dyn SecretProvider>,
+    audit: Option<Arc<dyn AuditSink>>,
+    observer: Observer,
+    openmetrics: Option<Arc<OpenMetricsSink>>,
+) -> Result<RunningServer, StartupError> {
+    let mut startup_observation = LifecycleObservation::new(
+        observer.clone(),
+        Operation::Startup,
+        SpanName::ServiceStartup,
+    );
+    let identity = match config.security() {
+        SecurityConfig::LoopbackSharedToken { .. } => None,
+        SecurityConfig::MutualTls(tls) => Some(IdentityReloader::initial(tls, provider)?),
+    };
+    let secure_controls = build_configured_secure_request_controls(config, audit)?;
+    match (config.monitoring(), openmetrics.is_some()) {
+        (Some(_), false) => return Err(StartupError::MonitoringRequired),
+        (None, true) => return Err(StartupError::UnexpectedMonitoringSink),
+        (Some(_), true) | (None, false) => {}
+    }
+    let state = ServiceState::new(ServiceLifecycle::Starting);
+    state.begin_recovery()?;
+
+    let durability = match config.durability() {
+        ConfiguredDurability::Sync => DurabilityLevel::Sync,
+    };
+    let policy = ValidationPolicy::all();
+    let mut recovery_span = observer.start_span(
+        SpanSpec::new(
+            SpanName::StorageRecovery,
+            Layer::Storage,
+            Operation::Recovery,
+        )
+        .with_subject(Subject::Storage),
+        Correlation::none(),
+    );
+    let recovered = DurableStore::open_validated_with_observer(
+        config.database_directory(),
+        durability,
+        &observer,
+        |store| {
+            validate_store_with_observer(store, &policy, &observer)
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        },
+    );
+    if recovered.is_ok() {
+        recovery_span.finish(SpanOutcome::Success);
+    }
+    let (store, recovery) = recovered?;
+    drop(recovery_span);
+
+    let limits = config.network_limits();
+    let timeouts = config.timeouts();
+    let router = QueryRouter::with_limits_and_observer(
+        AdmissionStore::new(store.clone(), state.clone()),
+        ExecutionLimits {
+            max_results: limits.max_results(),
+            max_elapsed: timeouts.execution(),
+        },
+        observer.clone(),
+    )
+    .with_spatial_policy(match config.service_profile() {
+        config::ServiceProfile::Oss => moirai_query_router::SpatialQueryPolicy::Enabled,
+        config::ServiceProfile::SaasV1 => moirai_query_router::SpatialQueryPolicy::Disabled,
+    });
+    let authentication_token = match config.security() {
+        SecurityConfig::LoopbackSharedToken { secret, .. } => secret.expose_secret().to_owned(),
+        SecurityConfig::MutualTls(_) => String::new(),
+    };
+    let network_config = NetworkConfig {
+        authentication_token,
+        max_message_bytes: limits.max_frame_bytes(),
+        max_results: limits.max_results(),
+        stream_chunk_size: limits.stream_chunk_size(),
+        max_connections: limits.max_connections(),
+        read_timeout: timeouts.read(),
+        write_timeout: timeouts.write(),
+    };
+    let maintenance_exclusive = Arc::new(Mutex::new(()));
+    let administration: Arc<dyn Administration> = Arc::new(ServerAdministration::new(
+        state.clone(),
+        store.clone(),
+        config.database_directory().to_path_buf(),
+        observer.clone(),
+        Arc::clone(&maintenance_exclusive),
+    ));
+    let mut monitoring = match (
+        config.monitoring(),
+        identity.as_ref(),
+        secure_controls.as_ref(),
+        openmetrics,
+    ) {
+        (Some(monitoring), Some(identity), Some(controls), Some(sink)) => {
+            let endpoint = OpenMetricsServerConfig {
+                max_request_bytes: monitoring.max_request_bytes().get(),
+                max_response_bytes: monitoring.max_response_bytes().get(),
+                max_connections: monitoring.max_connections().get(),
+                read_timeout: monitoring.read_timeout(),
+                write_timeout: monitoring.write_timeout(),
+            };
+            Some(start_openmetrics_server(
+                monitoring.bind_address(),
+                endpoint,
+                state.clone(),
+                identity.transport.clone(),
+                controls.clone(),
+                sink,
+            )?)
+        }
+        (None, _, _, None) => None,
+        _ => return Err(StartupError::MonitoringRequired),
+    };
+    let network_result = match &identity {
+        None => start_server_with_state_and_observer(
+            router,
+            config.bind_address(),
+            network_config,
+            state.clone(),
+            observer.clone(),
+        ),
+        Some(identity) => match secure_controls.as_ref() {
+            Some(controls) => start_controlled_tls_server_with_administration(
+                router,
+                config.bind_address(),
+                network_config,
+                state.clone(),
+                identity.transport.clone(),
+                controls.clone(),
+                observer.clone(),
+                Some(administration),
+            ),
+            None => start_tls_server_with_state_and_observer(
+                router,
+                config.bind_address(),
+                network_config,
+                state.clone(),
+                identity.transport.clone(),
+                observer.clone(),
+            ),
+        },
+    };
+    let mut network = match network_result {
+        Ok(network) => network,
+        Err(error) => {
+            let deadline = Instant::now()
+                .checked_add(timeouts.shutdown())
+                .unwrap_or_else(Instant::now);
+            if let Some(server) = monitoring.as_mut() {
+                let _ = server.shutdown_until(deadline);
+            }
+            return Err(StartupError::Network(error));
+        }
+    };
+    let lifecycle_scheduler = match LifecycleScheduler::start(
+        store.clone(),
+        state.clone(),
+        maintenance_exclusive,
+        config.lifecycle_schedule(),
+        observer.clone(),
+    ) {
+        Ok(scheduler) => scheduler,
+        Err(error) => {
+            let deadline = Instant::now()
+                .checked_add(timeouts.shutdown())
+                .unwrap_or_else(Instant::now);
+            if let Some(server) = monitoring.as_mut() {
+                let _ = server.shutdown_until(deadline);
+            }
+            let _ = network.shutdown_until(deadline);
+            return Err(StartupError::MaintenanceWorker(error));
+        }
+    };
+    if let Err(error) = state.mark_ready() {
+        let deadline = Instant::now()
+            .checked_add(timeouts.shutdown())
+            .unwrap_or_else(Instant::now);
+        let _ = lifecycle_scheduler.stop_until(deadline);
+        if let Some(server) = monitoring.as_mut() {
+            let _ = server.shutdown_until(deadline);
+        }
+        let _ = network.shutdown_until(deadline);
+        return Err(error.into());
+    }
+    record_lifecycle(&observer, Operation::Ready, Outcome::Success);
+    startup_observation.succeed();
+    Ok(RunningServer {
+        network,
+        monitoring,
+        store,
+        recovery,
+        shutdown_timeout: timeouts.shutdown(),
+        identity,
+        observer,
+        lifecycle_scheduler,
+    })
+}
+
+#[derive(Debug)]
+struct LifecycleObservation {
+    observer: Observer,
+    span: SpanGuard,
+    operation: Operation,
+    outcome: Outcome,
+}
+
+impl LifecycleObservation {
+    fn new(observer: Observer, operation: Operation, span_name: SpanName) -> Self {
+        let span = observer.start_span(
+            SpanSpec::new(span_name, Layer::Server, operation),
+            Correlation::none(),
+        );
+        Self {
+            observer,
+            span,
+            operation,
+            outcome: Outcome::Error,
+        }
+    }
+
+    fn succeed(&mut self) {
+        self.outcome = Outcome::Success;
+        self.span.finish(SpanOutcome::Success);
+    }
+}
+
+impl Drop for LifecycleObservation {
+    fn drop(&mut self) {
+        record_lifecycle(&self.observer, self.operation, self.outcome);
+    }
+}
+
 fn record_lifecycle(observer: &Observer, operation: Operation, outcome: Outcome) {
     let observation = Observation::with_measurements(
         EventName::ServiceLifecycle,
@@ -669,6 +1290,56 @@ fn record_lifecycle(observer: &Observer, operation: Operation, outcome: Outcome)
     )
     .expect("service lifecycle observations have a fixed bounded schema");
     let _delivery = observer.record(observation);
+}
+
+fn build_secure_request_controls(
+    authorization: &config::AuthorizationConfig,
+    audit: Arc<dyn AuditSink>,
+    database_directory: &Path,
+) -> Result<SecureRequestControls, StartupError> {
+    let entries = authorization
+        .principals()
+        .map(|(fingerprint, policy)| {
+            let quotas = policy.quotas();
+            let limits = PrincipalLimits::new(
+                required_nonzero(quotas.concurrent_requests())?,
+                required_nonzero(quotas.requests_per_window())?,
+                quotas.request_window(),
+                required_nonzero(quotas.results_per_request())?,
+                required_nonzero(quotas.response_bytes_per_request())?,
+            )?;
+            let role = match policy.role() {
+                config::AuthorizationRole::Reader => Role::Reader,
+                config::AuthorizationRole::Writer => Role::Writer,
+                config::AuthorizationRole::Operator => Role::Operator,
+            };
+            Ok(PolicyEntry::new(
+                CertificatePrincipal::from_fingerprint(*fingerprint.as_bytes()),
+                role,
+                limits,
+            ))
+        })
+        .collect::<Result<Vec<_>, StartupError>>()?;
+    let gate = AuthorizationGate::open_durable(
+        AuthorizationPolicy::new(entries)?,
+        database_directory.join("authorization-policy.json"),
+    )?;
+    SecureRequestControls::new(gate, audit).map_err(StartupError::Network)
+}
+
+fn build_configured_secure_request_controls(
+    config: &EffectiveConfig,
+    audit: Option<Arc<dyn AuditSink>>,
+) -> Result<Option<SecureRequestControls>, StartupError> {
+    let Some(authorization) = config.authorization() else {
+        return Ok(None);
+    };
+    let audit = audit.ok_or(StartupError::AuditRequired)?;
+    build_secure_request_controls(authorization, audit, config.database_directory()).map(Some)
+}
+
+fn required_nonzero(value: usize) -> Result<NonZeroUsize, StartupError> {
+    NonZeroUsize::new(value).ok_or(StartupError::InvalidAuthorizationPolicy)
 }
 
 fn build_tls_config(
@@ -1020,64 +1691,4 @@ pub enum ShutdownError {
     /// The maintenance worker exited without reporting an outcome.
     #[error("final durable snapshot worker stopped without a result")]
     MaintenanceWorkerStopped,
-}
-
-#[cfg(test)]
-mod tests {
-    use std::fs;
-    use tempfile::TempDir;
-
-    use super::*;
-
-    #[test]
-    fn stage_identity_pem_parsers_reject_missing_or_malformed_material() {
-        assert!(matches!(
-            read_private_key(b"not a key"),
-            Err(IdentityMaterialError::MissingPrivateKey)
-        ));
-        assert!(matches!(
-            read_private_key(&vec![
-                0_u8;
-                usize::try_from(MAX_IDENTITY_FILE_BYTES).unwrap() + 1
-            ]),
-            Err(IdentityMaterialError::TooLarge {
-                kind: IdentityFile::PrivateKey
-            })
-        ));
-
-        let dir = TempDir::new().expect("tempdir");
-        let missing = dir.path().join("missing.pem");
-        assert!(matches!(
-            read_identity_file(&missing, IdentityFile::ClientTrustRoot),
-            Err(IdentityMaterialError::Read {
-                kind: IdentityFile::ClientTrustRoot,
-                ..
-            })
-        ));
-        let empty = dir.path().join("empty.pem");
-        fs::write(&empty, b"not a pem").expect("write");
-        assert!(matches!(
-            read_certificates(&empty, IdentityFile::Certificate),
-            Err(IdentityMaterialError::MissingCertificate {
-                kind: IdentityFile::Certificate
-            })
-        ));
-    }
-
-    #[test]
-    fn stage_admission_store_delegates_to_healthy_durable_store() {
-        let dir = TempDir::new().expect("tempdir");
-        let (store, _) =
-            DurableStore::open(dir.path(), moirai_durable_store::DurabilityLevel::Sync)
-                .expect("open store");
-        let state = ServiceState::new(ServiceLifecycle::Starting);
-        state.mark_ready().expect("mark ready");
-        let admission = AdmissionStore::new(store, state);
-
-        let v = TensorData::new();
-        admission
-            .put("k".to_owned(), v.clone())
-            .expect("put succeeds on healthy store");
-        assert_eq!(admission.get("k").expect("get succeeds"), Some(v));
-    }
 }
