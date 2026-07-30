@@ -560,6 +560,8 @@ dependencies = [
  "moirai-security-audit",
  "moirai-store-validator",
  "moirai-tensor-store",
+ "rustix",
+ "rustls",
  "rustls-pki-types",
  "serde",
  "serde_json",

@@ -28,7 +28,10 @@ thiserror.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+moirai-durable-store = { workspace = true, features = ["durability-qualification"] }
+rustix = { workspace = true, features = ["fs", "process"] }
 tempfile.workspace = true
+rustls = { version = "0.23.45", default-features = false, features = ["ring", "std"] }
 
 [lints]
 workspace = true

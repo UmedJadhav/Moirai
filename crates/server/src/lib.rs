@@ -1692,3 +1692,533 @@ pub enum ShutdownError {
     #[error("final durable snapshot worker stopped without a result")]
     MaintenanceWorkerStopped,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use moirai_durable_store::{
+        StorageFailure, StorageFaultEffect, StorageFaultPlan, StorageFaultPoint, StorageOperation,
+        StorageTarget,
+    };
+    use moirai_observability::{InMemorySink, SpanBoundary};
+    use tempfile::TempDir;
+
+    const CERTIFICATE_PEM: &[u8] =
+        b"-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n";
+    const PRIVATE_KEY_PEM: &[u8] =
+        b"-----BEGIN PRIVATE KEY-----\nBAUG\n-----END PRIVATE KEY-----\n";
+
+    #[cfg(unix)]
+    const PERMISSIVE_UMASK_TEST_ROOT: &str = "MOIRAI_PERMISSIVE_UMASK_TEST_ROOT";
+
+    fn wait_for_scheduler(
+        scheduler: &LifecycleScheduler,
+        predicate: impl Fn(LifecycleSchedulerStatus) -> bool,
+    ) -> LifecycleSchedulerStatus {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let status = scheduler.status();
+            if predicate(status) {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "scheduler did not make progress");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn lifecycle_scheduler_reclaims_wal_and_stops_cleanly() {
+        let directory = TempDir::new().expect("temporary directory");
+        let (store, _) = DurableStore::open(directory.path(), DurabilityLevel::Sync)
+            .expect("open durable store");
+        store
+            .put("record".to_owned(), TensorData::new())
+            .expect("write record");
+        let state = ServiceState::new(ServiceLifecycle::Ready);
+        let schedule = config::LifecycleSchedule::from_validated(
+            Duration::from_millis(10),
+            std::num::NonZeroU64::new(1).expect("one is nonzero"),
+        );
+        let sink = Arc::new(InMemorySink::new(
+            NonZeroUsize::new(32).expect("non-zero capacity"),
+        ));
+        let observer = Observer::new(sink.clone()).expect("observer namespace");
+        let scheduler = LifecycleScheduler::start(
+            store.clone(),
+            state.clone(),
+            Arc::new(Mutex::new(())),
+            schedule,
+            observer,
+        )
+        .expect("start scheduler");
+
+        let status = wait_for_scheduler(&scheduler, |status| status.snapshots == 1);
+        assert_eq!(status.failures, 0);
+        assert_eq!(
+            store
+                .lifecycle_diagnostics()
+                .expect("diagnostics")
+                .wal_bytes,
+            0
+        );
+        scheduler
+            .stop_until(Instant::now() + Duration::from_secs(1))
+            .expect("stop scheduler");
+        assert!(!scheduler.status().running);
+        assert!(
+            sink.observations()
+                .expect("span snapshot")
+                .iter()
+                .any(|observation| {
+                    observation.labels().outcome() == Outcome::Success
+                        && observation.span().is_some_and(|span| {
+                            span.name() == SpanName::StorageMaintenance
+                                && span.boundary() == SpanBoundary::Finished
+                        })
+                })
+        );
+        assert_eq!(
+            state.lifecycle().expect("service state"),
+            ServiceLifecycle::Ready
+        );
+    }
+
+    #[test]
+    fn lifecycle_scheduler_counters_saturate() {
+        let counters = LifecycleSchedulerCounters::default();
+        counters.attempts.store(u64::MAX, Ordering::Relaxed);
+        LifecycleSchedulerCounters::increment(&counters.attempts);
+        assert_eq!(counters.status().attempts, u64::MAX);
+    }
+
+    #[test]
+    fn terminal_scheduler_failure_publishes_accounting_after_admission_closes() {
+        for initial in [
+            ServiceLifecycle::Ready,
+            ServiceLifecycle::Draining,
+            ServiceLifecycle::Stopping,
+        ] {
+            let state = ServiceState::new(initial);
+            let counters = LifecycleSchedulerCounters::default();
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    LifecycleSchedulerCounters::increment(&counters.attempts);
+                    counters.publish_failure(&state);
+                });
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    let status = counters.status();
+                    if status.failures != 0 {
+                        assert_eq!(status.attempts, 1);
+                        assert!(matches!(
+                            state.lifecycle().unwrap(),
+                            ServiceLifecycle::Poisoned | ServiceLifecycle::Stopping
+                        ));
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "failure was not published");
+                    thread::yield_now();
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn lifecycle_scheduler_failure_closes_admission_and_is_observable() {
+        let directory = TempDir::new().expect("temporary directory");
+        let plan = StorageFaultPlan::new().once(
+            StorageFaultPoint::new(StorageOperation::Write, StorageTarget::SnapshotTemporary),
+            StorageFaultEffect::Error(StorageFailure::InputOutput),
+        );
+        let (store, _) =
+            DurableStore::open_with_faults(directory.path(), DurabilityLevel::Sync, plan)
+                .expect("open durable store");
+        store
+            .put("record".to_owned(), TensorData::new())
+            .expect("write record");
+        let state = ServiceState::new(ServiceLifecycle::Ready);
+        let schedule = config::LifecycleSchedule::from_validated(
+            Duration::from_millis(10),
+            std::num::NonZeroU64::new(1).expect("one is nonzero"),
+        );
+        let scheduler = LifecycleScheduler::start(
+            store,
+            state.clone(),
+            Arc::new(Mutex::new(())),
+            schedule,
+            Observer::default(),
+        )
+        .expect("start scheduler");
+
+        let status = wait_for_scheduler(&scheduler, |status| status.failures == 1);
+        assert_eq!(status.attempts, 1);
+        assert_eq!(status.snapshots, 0);
+        assert_eq!(
+            state.lifecycle().expect("service state"),
+            ServiceLifecycle::Poisoned
+        );
+        scheduler
+            .stop_until(Instant::now() + Duration::from_secs(1))
+            .expect("join failed scheduler");
+    }
+
+    #[test]
+    fn certificate_parser_accepts_only_certificate_sections() {
+        let directory = TempDir::new().expect("temporary directory");
+        let path = directory.path().join("certificate.pem");
+        std::fs::write(&path, [CERTIFICATE_PEM, CERTIFICATE_PEM].concat())
+            .expect("write certificate chain");
+
+        assert_eq!(
+            read_certificates(&path, IdentityFile::Certificate).expect("parse certificate chain"),
+            vec![vec![1, 2, 3], vec![1, 2, 3]]
+        );
+
+        std::fs::write(&path, [CERTIFICATE_PEM, PRIVATE_KEY_PEM].concat())
+            .expect("write mixed PEM material");
+        assert!(matches!(
+            read_certificates(&path, IdentityFile::Certificate),
+            Err(IdentityMaterialError::UnexpectedPemItem {
+                kind: IdentityFile::Certificate
+            })
+        ));
+    }
+
+    #[test]
+    fn private_key_parser_requires_exactly_one_key_section() {
+        assert_eq!(
+            read_private_key(PRIVATE_KEY_PEM).expect("parse private key"),
+            vec![4, 5, 6]
+        );
+
+        assert!(matches!(
+            read_private_key(&[PRIVATE_KEY_PEM, PRIVATE_KEY_PEM].concat()),
+            Err(IdentityMaterialError::UnexpectedPemItem {
+                kind: IdentityFile::PrivateKey
+            })
+        ));
+        assert!(matches!(
+            read_private_key(&[PRIVATE_KEY_PEM, CERTIFICATE_PEM].concat()),
+            Err(IdentityMaterialError::UnexpectedPemItem {
+                kind: IdentityFile::PrivateKey
+            })
+        ));
+        assert!(matches!(
+            read_private_key(b"not PEM"),
+            Err(IdentityMaterialError::MissingPrivateKey)
+        ));
+    }
+
+    #[test]
+    fn pem_parser_rejects_malformed_sections() {
+        let malformed = b"-----BEGIN PRIVATE KEY-----\nBAUG\n";
+
+        assert!(matches!(
+            read_private_key(malformed),
+            Err(IdentityMaterialError::InvalidPem {
+                kind: IdentityFile::PrivateKey
+            })
+        ));
+    }
+
+    #[test]
+    fn administration_enforces_lifecycle_success_and_non_destructive_rejection() {
+        let directory = TempDir::new().expect("temporary directory");
+        let database = directory.path().join("database");
+        let (store, _) = DurableStore::open(&database, DurabilityLevel::Sync).expect("open store");
+        store
+            .put("record".to_owned(), TensorData::new())
+            .expect("seed record");
+        let state = ServiceState::new(ServiceLifecycle::Ready);
+        let administration = ServerAdministration::new(
+            state.clone(),
+            store,
+            database,
+            Observer::default(),
+            Arc::new(Mutex::new(())),
+        );
+
+        assert!(matches!(
+            administration.execute(AdministrationRequest::Status {}),
+            Ok(AdministrationResponse::Status {
+                lifecycle: ServiceLifecycle::Ready,
+                active_requests: 0,
+                storage_poisoned: false,
+            })
+        ));
+        assert!(matches!(
+            administration.execute(AdministrationRequest::Snapshot {}),
+            Ok(AdministrationResponse::Snapshot { .. })
+        ));
+
+        let rejected_destination = directory.path().join("moirai-backups").join("rejected");
+        assert_eq!(
+            administration.execute(AdministrationRequest::Validate {}),
+            Err(AdministrationError::NotQuiescent)
+        );
+        assert_eq!(
+            administration.execute(AdministrationRequest::Backup {
+                name: moirai_network::BackupName::new("rejected").expect("backup name"),
+            }),
+            Err(AdministrationError::NotQuiescent)
+        );
+        assert!(!rejected_destination.exists());
+
+        assert_eq!(
+            administration.execute(AdministrationRequest::Drain {}),
+            Ok(AdministrationResponse::Drain {
+                lifecycle: ServiceLifecycle::Draining,
+            })
+        );
+        assert!(matches!(
+            administration.execute(AdministrationRequest::Validate {}),
+            Ok(AdministrationResponse::Validate {
+                issues: 0,
+                issues_truncated: false,
+            })
+        ));
+        let destination = directory.path().join("moirai-backups").join("complete");
+        let backup = administration
+            .execute(AdministrationRequest::Backup {
+                name: moirai_network::BackupName::new("complete").expect("backup name"),
+            })
+            .expect("backup");
+        assert!(matches!(
+            backup,
+            AdministrationResponse::Backup {
+                records: 1,
+                operation_id: None,
+                artifact_id: Some(_),
+                ..
+            }
+        ));
+        assert!(destination.join("manifest.json").is_file());
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(directory.path().join("moirai-backups"))
+                .expect("inspect created backup root")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn permissive_umask_store_creation_supports_backup() {
+        let directory = TempDir::new().expect("temporary directory");
+        let status = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .arg("--exact")
+            .arg("tests::permissive_umask_store_creation_supports_backup_child")
+            .arg("--nocapture")
+            .env(PERMISSIVE_UMASK_TEST_ROOT, directory.path())
+            .status()
+            .expect("run isolated umask test");
+        assert!(status.success(), "isolated umask test failed: {status}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn permissive_umask_store_creation_supports_backup_child() {
+        use rustix::fs::Mode;
+
+        let Some(root) = std::env::var_os(PERMISSIVE_UMASK_TEST_ROOT) else {
+            return;
+        };
+        let _previous = rustix::process::umask(Mode::from_bits_retain(0o002));
+        let root = PathBuf::from(root);
+        let database = root.join("database");
+        let (store, _) =
+            DurableStore::open(&database, DurabilityLevel::Sync).expect("create store");
+        store
+            .put("record".to_owned(), TensorData::new())
+            .expect("seed record");
+        assert_eq!(
+            fs::metadata(&database)
+                .expect("inspect database")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+
+        let administration = ServerAdministration::new(
+            ServiceState::new(ServiceLifecycle::Draining),
+            store,
+            database,
+            Observer::default(),
+            Arc::new(Mutex::new(())),
+        );
+        let response = administration
+            .execute(AdministrationRequest::Backup {
+                name: moirai_network::BackupName::new("umask-backup").expect("backup name"),
+            })
+            .expect("create backup");
+        assert!(matches!(response, AdministrationResponse::Backup { .. }));
+        let backup_root = root.join("moirai-backups");
+        assert_eq!(
+            fs::metadata(&backup_root)
+                .expect("inspect backup root")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert!(backup_root.join("umask-backup/manifest.json").is_file());
+    }
+
+    #[test]
+    fn administration_rejects_conflicting_work_before_side_effects() {
+        let directory = TempDir::new().expect("temporary directory");
+        let database = directory.path().join("database");
+        let (store, _) = DurableStore::open(&database, DurabilityLevel::Sync).expect("open store");
+        let state = ServiceState::new(ServiceLifecycle::Ready);
+        let administration = ServerAdministration::new(
+            state.clone(),
+            store,
+            database,
+            Observer::default(),
+            Arc::new(Mutex::new(())),
+        );
+        let _active = administration
+            .exclusive
+            .lock()
+            .expect("exclusive test lock");
+
+        assert_eq!(
+            administration.execute(AdministrationRequest::Drain {}),
+            Err(AdministrationError::Busy)
+        );
+        assert_eq!(
+            state.lifecycle().expect("lifecycle"),
+            ServiceLifecycle::Ready
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn administration_rejects_symlinked_backup_root() {
+        use std::os::unix::fs::symlink;
+
+        let directory = TempDir::new().expect("temporary directory");
+        let database = directory.path().join("database");
+        let outside = directory.path().join("outside");
+        std::fs::create_dir(&outside).expect("outside directory");
+        symlink(&outside, directory.path().join("moirai-backups")).expect("backup-root symlink");
+        let (store, _) = DurableStore::open(&database, DurabilityLevel::Sync).expect("open store");
+        let state = ServiceState::new(ServiceLifecycle::Draining);
+        let administration = ServerAdministration::new(
+            state,
+            store,
+            database,
+            Observer::default(),
+            Arc::new(Mutex::new(())),
+        );
+
+        assert_eq!(
+            administration.execute(AdministrationRequest::Backup {
+                name: moirai_network::BackupName::new("escaped").expect("backup name"),
+            }),
+            Err(AdministrationError::Failed)
+        );
+        assert!(!outside.join("escaped").exists());
+    }
+
+    #[test]
+    fn administration_rejects_nondirectory_backup_root_before_snapshot() {
+        let directory = TempDir::new().expect("temporary directory");
+        let database = directory.path().join("database");
+        let backup_root = directory.path().join("moirai-backups");
+        fs::write(&backup_root, b"not a directory").expect("write backup-root file");
+        let (store, _) = DurableStore::open(&database, DurabilityLevel::Sync).expect("open store");
+        let administration = ServerAdministration::new(
+            ServiceState::new(ServiceLifecycle::Draining),
+            store,
+            database.clone(),
+            Observer::default(),
+            Arc::new(Mutex::new(())),
+        );
+
+        assert_eq!(
+            administration.execute(AdministrationRequest::Backup {
+                name: moirai_network::BackupName::new("rejected").expect("backup name"),
+            }),
+            Err(AdministrationError::Failed)
+        );
+        assert!(!database.join("snapshot.bin").exists());
+        assert_eq!(
+            fs::read(&backup_root).expect("read unchanged root"),
+            b"not a directory"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn administration_rejects_publicly_writable_backup_root_before_snapshot() {
+        let directory = TempDir::new().expect("temporary directory");
+        let database = directory.path().join("database");
+        let backup_root = directory.path().join("moirai-backups");
+        fs::create_dir(&backup_root).expect("create backup root");
+        fs::set_permissions(&backup_root, fs::Permissions::from_mode(0o777))
+            .expect("expose backup root");
+        let (store, _) = DurableStore::open(&database, DurabilityLevel::Sync).expect("open store");
+        let administration = ServerAdministration::new(
+            ServiceState::new(ServiceLifecycle::Draining),
+            store,
+            database.clone(),
+            Observer::default(),
+            Arc::new(Mutex::new(())),
+        );
+
+        assert_eq!(
+            administration.execute(AdministrationRequest::Backup {
+                name: moirai_network::BackupName::new("rejected").expect("backup name"),
+            }),
+            Err(AdministrationError::Failed)
+        );
+        assert!(!database.join("snapshot.bin").exists());
+        assert!(
+            fs::read_dir(&backup_root)
+                .expect("read unchanged backup root")
+                .next()
+                .is_none()
+        );
+        assert_eq!(
+            fs::metadata(&backup_root)
+                .expect("inspect unchanged backup root")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o777
+        );
+    }
+
+    #[test]
+    fn poisoned_storage_closes_readiness_and_rejects_follow_up_work() {
+        let directory = TempDir::new().expect("temporary directory");
+        let plan = StorageFaultPlan::new().once(
+            StorageFaultPoint::new(StorageOperation::Write, StorageTarget::Wal),
+            StorageFaultEffect::PartialWrite {
+                bytes: 1,
+                failure: StorageFailure::DiskFull,
+            },
+        );
+        let inner = DurableStore::open_with_faults(directory.path(), DurabilityLevel::Sync, plan)
+            .expect("open fault-injected store")
+            .0;
+        let state = ServiceState::new(ServiceLifecycle::Ready);
+        let store = AdmissionStore::new(inner, state.clone());
+
+        assert_eq!(
+            store.put("poison".to_owned(), TensorData::new()),
+            Err(StoreError::DurabilityFailure)
+        );
+        assert_eq!(
+            state.lifecycle().expect("read lifecycle"),
+            ServiceLifecycle::Poisoned
+        );
+        assert!(!state.is_ready().expect("read readiness"));
+        assert_eq!(store.scan_prefix(""), Err(StoreError::DurabilityFailure));
+    }
+}
