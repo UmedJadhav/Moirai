@@ -1,8 +1,0 @@
-{"protocol_version":4,"response":{"kind":"administration","request_id":"status-v4","result":{"operation":"status","lifecycle":"starting","active_requests":2,"storage_poisoned":false}}}
-{"protocol_version":4,"response":{"kind":"administration","request_id":"drain-v4","result":{"operation":"drain","lifecycle":"draining"}}}
-{"protocol_version":4,"response":{"kind":"administration","request_id":"snapshot-v4","result":{"operation":"snapshot","wal_position":42}}}
-{"protocol_version":4,"response":{"kind":"administration","request_id":"validate-v4","result":{"operation":"validate","issues":3,"issues_truncated":true}}}
-{"protocol_version":4,"response":{"kind":"administration","request_id":"backup-v4","result":{"operation":"backup","records":11,"payload_files":4,"payload_bytes":4096,"operation_id":"01010101010101010101010101010101","artifact_id":"abababababababababababababababab"}}}
-{"protocol_version":4,"response":{"kind":"administration","request_id":"policy-status-v4","result":{"operation":"authorization_policy_status","generation":7,"principals":3}}}
-{"protocol_version":4,"response":{"kind":"administration","request_id":"replace-policy-v4","result":{"operation":"replace_authorization_policy","generation":8,"principals":3}}}
-{"protocol_version":4,"response":{"kind":"administration","request_id":"revoke-principal-v4","result":{"operation":"revoke_principal","generation":9,"principals":2}}}

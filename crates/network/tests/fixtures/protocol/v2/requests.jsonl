@@ -1,5 +1,0 @@
-{"protocol_version":2,"authentication_token":"fixture-token","request":{"kind":"health","request_id":"health-v2"}}
-{"protocol_version":2,"authentication_token":"fixture-token","request":{"kind":"liveness","request_id":"liveness-v2"}}
-{"protocol_version":2,"authentication_token":"fixture-token","request":{"kind":"readiness","request_id":"readiness-v2"}}
-{"protocol_version":2,"authentication_token":"fixture-token","request":{"kind":"execute","request_id":"execute-v2","query":"SELECT value FROM records"}}
-{"protocol_version":2,"authentication_token":"fixture-token","request":{"kind":"cancel","request_id":"execute-v2"}}

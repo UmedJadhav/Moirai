@@ -1,4 +1,0 @@
-{"protocol_version":2,"response":{"kind":"health","request_id":"health-v2","healthy":true}}
-{"protocol_version":2,"response":{"kind":"liveness","request_id":"liveness-v2","live":true,"lifecycle":"stopping"}}
-{"protocol_version":2,"response":{"kind":"readiness","request_id":"readiness-v2","ready":false,"lifecycle":"recovering"}}
-{"protocol_version":2,"response":{"kind":"cancelled","request_id":"execute-v2"}}
