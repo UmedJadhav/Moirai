@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh Moirai backup freshness every minute
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+AccuracySec=5s
+Unit=moirai-backup-metrics.service
+
+[Install]
+WantedBy=timers.target

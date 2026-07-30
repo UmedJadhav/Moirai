@@ -1,0 +1,5 @@
+FIND NODE person
+  WHERE role = 'engineer'
+  SIMILAR TO 'user:alice'
+  CONNECTED TO 'user:bob'
+  LIMIT 5

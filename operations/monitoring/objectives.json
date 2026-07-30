@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "source": "docs/production/objectives.md",
+  "objectives": [
+    {"id": "request_availability", "section": "Availability and correctness", "target": "At least 99.90%", "panel_ids": ["service-health", "rollback"], "alert_ids": ["availability-page", "authentication-outage-page", "rollback-failure-page"]},
+    {"id": "server_error_rate", "section": "Availability and correctness", "target": "At most 0.10%", "panel_ids": ["service-health"], "alert_ids": ["availability-page", "overload-page"]},
+    {"id": "acknowledged_write_loss", "section": "Availability and correctness", "target": "0", "panel_ids": ["integrity", "recovery", "rollback"], "alert_ids": ["integrity-page", "recovery-failure-page", "rollback-failure-page"]},
+    {"id": "partial_transaction_visibility", "section": "Availability and correctness", "target": "0", "panel_ids": ["integrity", "indexes"], "alert_ids": ["integrity-page", "index-rebuild-page"]},
+    {"id": "silent_result_truncation", "section": "Availability and correctness", "target": "0", "panel_ids": ["integrity"], "alert_ids": ["integrity-page"]},
+
+    {"id": "health_request_latency", "section": "Latency targets", "target": "p50 2 ms; p95 10 ms; p99 25 ms", "panel_ids": ["request-latency"], "alert_ids": ["health-latency-page"]},
+    {"id": "point_read_latency", "section": "Latency targets", "target": "p50 5 ms; p95 20 ms; p99 50 ms", "panel_ids": ["request-latency"], "alert_ids": ["read-latency-page"]},
+    {"id": "bounded_graph_spatial_latency", "section": "Latency targets", "target": "p50 15 ms; p95 75 ms; p99 200 ms", "panel_ids": ["request-latency", "indexes"], "alert_ids": ["graph-spatial-latency-page"]},
+    {"id": "exact_vector_latency", "section": "Latency targets", "target": "p50 150 ms; p95 750 ms; p99 2 s", "panel_ids": ["request-latency", "indexes"], "alert_ids": ["vector-latency-page"]},
+    {"id": "sync_write_latency", "section": "Latency targets", "target": "p50 10 ms; p95 50 ms; p99 150 ms", "panel_ids": ["storage", "request-latency"], "alert_ids": ["sync-latency-page"]},
+    {"id": "mixed_request_latency", "section": "Latency targets", "target": "p50 25 ms; p95 150 ms; p99 500 ms", "panel_ids": ["request-latency", "capacity-overload"], "alert_ids": ["mixed-latency-page", "overload-page"]},
+
+    {"id": "point_read_throughput", "section": "Throughput and overload", "target": "500 requests per second for one hour", "panel_ids": ["capacity-overload"], "alert_ids": ["overload-page"]},
+    {"id": "sync_write_throughput", "section": "Throughput and overload", "target": "100 transactions per second for one hour", "panel_ids": ["capacity-overload", "storage"], "alert_ids": ["overload-page", "sync-latency-page"]},
+    {"id": "mixed_throughput", "section": "Throughput and overload", "target": "400 requests per second for one hour", "panel_ids": ["capacity-overload"], "alert_ids": ["overload-page"]},
+    {"id": "overload_stability", "section": "Throughput and overload", "target": "Ten minutes at twice supported arrival rate without recovery", "panel_ids": ["capacity-overload", "service-health"], "alert_ids": ["overload-page", "storage-capacity-page"]},
+
+    {"id": "sync_commit_recovery_point", "section": "Recovery objectives", "target": "0 lost commits", "panel_ids": ["recovery", "integrity"], "alert_ids": ["recovery-failure-page", "integrity-page"]},
+    {"id": "process_crash_recovery_time", "section": "Recovery objectives", "target": "At most 2 minutes", "panel_ids": ["recovery"], "alert_ids": ["recovery-duration-page", "recovery-failure-page"]},
+    {"id": "host_restart_recovery_time", "section": "Recovery objectives", "target": "At most 5 minutes", "panel_ids": ["recovery"], "alert_ids": ["recovery-duration-page", "recovery-failure-page"]},
+    {"id": "recovery_validation", "section": "Recovery objectives", "target": "100% of starts", "panel_ids": ["recovery", "indexes", "rollback"], "alert_ids": ["recovery-failure-page", "index-rebuild-page", "rollback-failure-page"]},
+    {"id": "repeated_recovery_stability", "section": "Recovery objectives", "target": "Identical state after 10 consecutive opens", "panel_ids": ["recovery", "integrity"], "alert_ids": ["recovery-failure-page", "storage-corruption-page"]},
+
+    {"id": "backup_schedule", "section": "Backup and restore objectives", "target": "One verified backup every 24 hours", "panel_ids": ["backup-restore"], "alert_ids": ["backup-freshness-warn", "backup-stale-page"]},
+    {"id": "backup_operation_success", "section": "Backup and restore objectives", "target": "At least 99.0%", "panel_ids": ["backup-restore"], "alert_ids": ["backup-failure-page"]},
+    {"id": "backup_recovery_point", "section": "Backup and restore objectives", "target": "At most 24 hours", "panel_ids": ["backup-restore"], "alert_ids": ["backup-freshness-warn", "backup-stale-page"]},
+    {"id": "backup_completion", "section": "Backup and restore objectives", "target": "At most 10 minutes", "panel_ids": ["backup-restore"], "alert_ids": ["backup-duration-page"]},
+    {"id": "restore_completion", "section": "Backup and restore objectives", "target": "At most 30 minutes", "panel_ids": ["backup-restore"], "alert_ids": ["backup-duration-page"]},
+    {"id": "restore_drill", "section": "Backup and restore objectives", "target": "One successful isolated restore every 30 days", "panel_ids": ["backup-restore"], "alert_ids": ["backup-failure-page"]},
+    {"id": "corrupt_backup_acceptance", "section": "Backup and restore objectives", "target": "0", "panel_ids": ["backup-restore", "integrity"], "alert_ids": ["backup-failure-page", "integrity-page"]},
+
+    {"id": "security_critical_response", "section": "Security response objectives", "target": "Triage 4 hours; mitigation 24 hours; corrected release 72 hours", "panel_ids": ["security-response", "authentication", "telemetry-audit"], "alert_ids": ["security-response-page", "authentication-outage-page", "audit-export-page"]},
+    {"id": "security_high_response", "section": "Security response objectives", "target": "Triage 1 business day; mitigation 3 calendar days; corrected release 7 calendar days", "panel_ids": ["security-response"], "alert_ids": ["security-response-page"]},
+    {"id": "security_medium_response", "section": "Security response objectives", "target": "Triage 5 business days; mitigation 14 calendar days; corrected release 30 calendar days", "panel_ids": ["security-response"], "alert_ids": ["security-response-page"]},
+    {"id": "security_low_response", "section": "Security response objectives", "target": "Triage 10 business days; mitigation 30 calendar days; corrected release 90 calendar days", "panel_ids": ["security-response"], "alert_ids": ["security-response-page"]},
+    {"id": "credential_revocation", "section": "Security response objectives", "target": "Within 15 minutes of operator action", "panel_ids": ["authentication", "security-response"], "alert_ids": ["credential-revocation-page", "authentication-outage-page"]},
+    {"id": "credential_rotation", "section": "Security response objectives", "target": "Without downtime at least once every 90 days", "panel_ids": ["authentication", "security-response"], "alert_ids": ["credential-rotation-warn"]}
+  ]
+}

@@ -1,0 +1,243 @@
+rule_files:
+  - ../moirai-alerts.yml
+evaluation_interval: 1m
+tests:
+  - name: successful scrape cannot hide missing or failed monitoring health
+    interval: 1m
+    input_series:
+      - {series: 'up{job="moirai",instance="healthy"}', values: '1x5'}
+      - {series: 'moirai_openmetrics_healthy{job="moirai",instance="healthy"}', values: '1x5'}
+      - {series: 'moirai_exporter_healthy{job="moirai",instance="healthy"}', values: '1x5'}
+      - {series: 'up{job="moirai",instance="missing"}', values: '1x5'}
+      - {series: 'moirai_openmetrics_healthy{job="moirai",instance="missing"}', values: 'stale stale 1x3'}
+      - {series: 'moirai_exporter_healthy{job="moirai",instance="missing"}', values: 'stale stale 1x3'}
+      - {series: 'up{job="moirai",instance="failed"}', values: '1x5'}
+      - {series: 'moirai_openmetrics_healthy{job="moirai",instance="failed"}', values: '0x1 1x3'}
+      - {series: 'moirai_exporter_healthy{job="moirai",instance="failed"}', values: '0x1 1x3'}
+    alert_rule_test:
+      - {eval_time: 0m, alertname: MoiraiMetricsAdapterDegraded, exp_alerts: []}
+      - {eval_time: 0m, alertname: MoiraiExporterDegraded, exp_alerts: []}
+      - eval_time: 1m
+        alertname: MoiraiMetricsAdapterDegraded
+        exp_alerts:
+          - exp_labels: {job: moirai, instance: missing, severity: critical}
+            exp_annotations: &adapter_annotations
+              summary: Moirai pull metrics are incomplete or degraded
+              description: Inspect adapter loss, contention, series capacity, saturation and snapshot failures; a successful scrape does not establish measurement integrity.
+          - exp_labels: {job: moirai, instance: failed, severity: critical}
+            exp_annotations: *adapter_annotations
+      - eval_time: 1m
+        alertname: MoiraiExporterDegraded
+        exp_alerts:
+          - exp_labels: {job: moirai, instance: missing, severity: critical}
+            exp_annotations: &exporter_annotations
+              summary: Moirai observation delivery is degraded
+          - exp_labels: {job: moirai, instance: failed, severity: critical}
+            exp_annotations: *exporter_annotations
+      - {eval_time: 2m, alertname: MoiraiMetricsAdapterDegraded, exp_alerts: []}
+      - {eval_time: 2m, alertname: MoiraiExporterDegraded, exp_alerts: []}
+  - name: health paths are independent and invalid booleans fail closed
+    interval: 1m
+    input_series:
+      - {series: 'up{job="moirai",instance="no_pull"}', values: '1x3'}
+      - {series: 'moirai_exporter_healthy{job="moirai",instance="no_pull"}', values: '1x3'}
+      - {series: 'up{job="moirai",instance="no_exporter"}', values: '1x3'}
+      - {series: 'moirai_openmetrics_healthy{job="moirai",instance="no_exporter"}', values: '1x3'}
+      - {series: 'moirai_openmetrics_healthy{job="moirai",instance="invalid"}', values: '2x3'}
+      - {series: 'moirai_exporter_healthy{job="moirai",instance="invalid"}', values: '-1x3'}
+      - {series: 'up{job="moirai",instance="down"}', values: '0x3'}
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: MoiraiMetricsAdapterDegraded
+        exp_alerts:
+          - exp_labels: {job: moirai, instance: no_pull, severity: critical}
+            exp_annotations: *adapter_annotations
+          - exp_labels: {job: moirai, instance: invalid, severity: critical}
+            exp_annotations: *adapter_annotations
+      - eval_time: 1m
+        alertname: MoiraiExporterDegraded
+        exp_alerts:
+          - exp_labels: {job: moirai, instance: no_exporter, severity: critical}
+            exp_annotations: *exporter_annotations
+          - exp_labels: {job: moirai, instance: invalid, severity: critical}
+            exp_annotations: *exporter_annotations
+  - name: healthy signals do not alert
+    interval: 1m
+    input_series:
+      - series: 'up{job="node",instance="host"}'
+        values: '1x10'
+      - series: 'up{job="moirai",instance="service"}'
+        values: '1x10'
+      - series: 'moirai_exporter_healthy{job="moirai",instance="service"}'
+        values: '1x10'
+      - series: 'moirai_openmetrics_healthy{job="moirai",instance="service"}'
+        values: '1x10'
+      - series: 'moirai_custody_collection_success{job="node",instance="host"}'
+        values: '1x10'
+      - series: 'moirai_custody_collected_timestamp_seconds{job="node",instance="host"}'
+        values: '0+60x10'
+      - series: 'moirai_custody_backup_created_timestamp_seconds{job="node",instance="host"}'
+        values: '0x10'
+      - series: 'moirai_custody_last_upload_succeeded{job="node",instance="host"}'
+        values: '1x10'
+      - series: 'node_filesystem_avail_bytes{job="node",instance="host",fstype="ext4"}'
+        values: '20x10'
+      - series: 'node_filesystem_size_bytes{job="node",instance="host",fstype="ext4"}'
+        values: '100x10'
+      - series: 'prometheus_notifications_errors_total{instance="prometheus"}'
+        values: '0x10'
+    alert_rule_test:
+      - {eval_time: 5m, alertname: MoiraiBackupMetricsUnavailable, exp_alerts: []}
+      - {eval_time: 5m, alertname: MoiraiBackupFreshnessWarning, exp_alerts: []}
+      - {eval_time: 5m, alertname: MoiraiBackupStale, exp_alerts: []}
+      - {eval_time: 5m, alertname: MoiraiBackupUploadFailed, exp_alerts: []}
+      - {eval_time: 5m, alertname: MoiraiScrapeUnavailable, exp_alerts: []}
+      - {eval_time: 5m, alertname: MoiraiExporterDegraded, exp_alerts: []}
+      - {eval_time: 5m, alertname: MoiraiMetricsAdapterDegraded, exp_alerts: []}
+      - {eval_time: 5m, alertname: MoiraiHostMetricsUnavailable, exp_alerts: []}
+      - {eval_time: 5m, alertname: MoiraiFilesystemHeadroomLow, exp_alerts: []}
+      - {eval_time: 5m, alertname: MoiraiAlertDeliveryFailure, exp_alerts: []}
+  - name: backup age boundaries and recovery
+    interval: 1m
+    input_series:
+      - series: 'moirai_custody_backup_created_timestamp_seconds{job="node",instance="host"}'
+        values: '0x1445 86760x5'
+    alert_rule_test:
+      - {eval_time: 18h5m, alertname: MoiraiBackupFreshnessWarning, exp_alerts: []}
+      - eval_time: 18h6m
+        alertname: MoiraiBackupFreshnessWarning
+        exp_alerts:
+          - exp_labels: {job: node, instance: host, severity: warning}
+            exp_annotations:
+              summary: The newest verified off-host backup is older than eighteen hours
+      - {eval_time: 24h4m, alertname: MoiraiBackupStale, exp_alerts: []}
+      - eval_time: 24h5m
+        alertname: MoiraiBackupStale
+        exp_alerts:
+          - exp_labels: {job: node, instance: host, severity: critical}
+            exp_annotations:
+              summary: No verified off-host backup exists within the twenty-four-hour recovery point target
+      - {eval_time: 24h6m, alertname: MoiraiBackupStale, exp_alerts: []}
+      - {eval_time: 24h6m, alertname: MoiraiBackupFreshnessWarning, exp_alerts: []}
+  - name: healthy host cannot hide a missing collector on another host
+    interval: 1m
+    input_series:
+      - {series: 'up{job="node",instance="healthy"}', values: '1x5'}
+      - {series: 'up{job="node",instance="missing"}', values: '1x5'}
+      - {series: 'moirai_custody_collection_success{job="node",instance="healthy"}', values: '1x5'}
+      - {series: 'moirai_custody_collected_timestamp_seconds{job="node",instance="healthy"}', values: '0+60x5'}
+      - {series: 'moirai_custody_backup_created_timestamp_seconds{job="node",instance="healthy"}', values: '0x5'}
+      - {series: 'moirai_custody_last_upload_succeeded{job="node",instance="healthy"}', values: '1x5'}
+    alert_rule_test:
+      - {eval_time: 1m, alertname: MoiraiBackupMetricsUnavailable, exp_alerts: []}
+      - eval_time: 2m
+        alertname: MoiraiBackupMetricsUnavailable
+        exp_alerts:
+          - exp_labels: {job: node, instance: missing, severity: critical}
+            exp_annotations: &collector_annotations
+              summary: Backup custody monitoring is unavailable or invalid
+              description: Inspect the collector timer, private custody records, store identity and clock; stale metrics do not establish backup protection.
+  - name: heartbeat cannot hide missing required backup gauges
+    interval: 1m
+    input_series:
+      - {series: 'up{job="node",instance="no_success"}', values: '1x5'}
+      - {series: 'up{job="node",instance="no_backup"}', values: '1x5'}
+      - {series: 'up{job="node",instance="no_upload"}', values: '1x5'}
+      - {series: 'moirai_custody_collected_timestamp_seconds{job="node",instance="no_success"}', values: '0+60x5'}
+      - {series: 'moirai_custody_collected_timestamp_seconds{job="node",instance="no_backup"}', values: '0+60x5'}
+      - {series: 'moirai_custody_collected_timestamp_seconds{job="node",instance="no_upload"}', values: '0+60x5'}
+      - {series: 'moirai_custody_collection_success{job="node",instance="no_backup"}', values: '1x5'}
+      - {series: 'moirai_custody_collection_success{job="node",instance="no_upload"}', values: '1x5'}
+      - {series: 'moirai_custody_backup_created_timestamp_seconds{job="node",instance="no_success"}', values: '0x5'}
+      - {series: 'moirai_custody_backup_created_timestamp_seconds{job="node",instance="no_upload"}', values: '0x5'}
+      - {series: 'moirai_custody_last_upload_succeeded{job="node",instance="no_success"}', values: '1x5'}
+      - {series: 'moirai_custody_last_upload_succeeded{job="node",instance="no_backup"}', values: '1x5'}
+    alert_rule_test:
+      - {eval_time: 1m, alertname: MoiraiBackupMetricsUnavailable, exp_alerts: []}
+      - eval_time: 2m
+        alertname: MoiraiBackupMetricsUnavailable
+        exp_alerts:
+          - exp_labels: {job: node, instance: no_success, severity: critical}
+            exp_annotations: *collector_annotations
+          - exp_labels: {job: node, instance: no_backup, severity: critical}
+            exp_annotations: *collector_annotations
+          - exp_labels: {job: node, instance: no_upload, severity: critical}
+            exp_annotations: *collector_annotations
+  - name: stopped collector does not remain healthy through repeated scrapes
+    interval: 1m
+    input_series:
+      - {series: 'up{job="node",instance="host"}', values: '1x10'}
+      - {series: 'moirai_custody_collection_success{job="node",instance="host"}', values: '1x10'}
+      - {series: 'moirai_custody_collected_timestamp_seconds{job="node",instance="host"}', values: '0x10'}
+      - {series: 'moirai_custody_backup_created_timestamp_seconds{job="node",instance="host"}', values: '0x10'}
+      - {series: 'moirai_custody_last_upload_succeeded{job="node",instance="host"}', values: '1x10'}
+    alert_rule_test:
+      - {eval_time: 7m, alertname: MoiraiBackupMetricsUnavailable, exp_alerts: []}
+      - eval_time: 8m
+        alertname: MoiraiBackupMetricsUnavailable
+        exp_alerts:
+          - exp_labels: {job: node, instance: host, severity: critical}
+            exp_annotations: *collector_annotations
+  - name: future timestamps and failed collections are not healthy
+    interval: 1m
+    input_series:
+      - {series: 'moirai_custody_collection_success{job="node",instance="failed"}', values: '0x5'}
+      - {series: 'moirai_custody_collected_timestamp_seconds{job="node",instance="future"}', values: '10000x5'}
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: MoiraiBackupMetricsUnavailable
+        exp_alerts:
+          - exp_labels: {job: node, instance: failed, severity: critical}
+            exp_annotations: *collector_annotations
+          - exp_labels: {job: node, instance: future, severity: critical}
+            exp_annotations: *collector_annotations
+  - name: missing jobs are visible
+    interval: 1m
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: MoiraiScrapeUnavailable
+        exp_alerts:
+          - exp_labels: {job: moirai, severity: critical}
+            exp_annotations:
+              summary: Moirai authenticated metrics are unavailable
+              description: Check service, certificates, audit capacity and scrape limits; scrape success alone is not query readiness.
+      - eval_time: 2m
+        alertname: MoiraiHostMetricsUnavailable
+        exp_alerts:
+          - exp_labels: {job: node, severity: warning}
+            exp_annotations:
+              summary: Host monitoring is unavailable
+  - name: operation and infrastructure failures fire after persistence
+    interval: 1m
+    input_series:
+      - {series: 'moirai_custody_last_upload_succeeded{job="node",instance="host"}', values: '0x10'}
+      - {series: 'moirai_exporter_healthy{job="moirai",instance="service"}', values: '0x10'}
+      - {series: 'node_filesystem_avail_bytes{job="node",instance="host",fstype="ext4"}', values: '19x10'}
+      - {series: 'node_filesystem_size_bytes{job="node",instance="host",fstype="ext4"}', values: '100x10'}
+      - {series: 'prometheus_notifications_errors_total{instance="prometheus"}', values: '0+1x10'}
+    alert_rule_test:
+      - {eval_time: 4m, alertname: MoiraiBackupUploadFailed, exp_alerts: []}
+      - eval_time: 5m
+        alertname: MoiraiBackupUploadFailed
+        exp_alerts:
+          - exp_labels: {job: node, instance: host, severity: warning}
+            exp_annotations:
+              summary: The latest upload failed or no completed upload is recorded
+      - eval_time: 1m
+        alertname: MoiraiExporterDegraded
+        exp_alerts:
+          - exp_labels: {job: moirai, instance: service, severity: critical}
+            exp_annotations:
+              summary: Moirai observation delivery is degraded
+      - eval_time: 5m
+        alertname: MoiraiFilesystemHeadroomLow
+        exp_alerts:
+          - exp_labels: {job: node, instance: host, fstype: ext4, severity: warning}
+            exp_annotations:
+              summary: Less than twenty percent filesystem headroom remains
+      - eval_time: 3m
+        alertname: MoiraiAlertDeliveryFailure
+        exp_alerts:
+          - exp_labels: {instance: prometheus, severity: warning}
+            exp_annotations:
+              summary: Prometheus cannot deliver some notifications

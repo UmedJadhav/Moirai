@@ -1,0 +1,78 @@
+{
+  "schema_version": 1,
+  "dashboard": {"id": "production-operations", "title": "Production operations"},
+  "panels": [
+    {
+      "id": "service-health",
+      "title": "Availability, errors, and readiness",
+      "signal_ids": ["event.service.lifecycle", "event.network.request", "event.work.activity", "metric.network.requests", "metric.network.cancellations", "metric.work.active", "metric.workers.active", "evidence.eligible_request_availability", "evidence.server_error_rate"],
+      "objective_ids": ["request_availability", "server_error_rate", "overload_stability"]
+    },
+    {
+      "id": "request-latency",
+      "title": "Request latency by documented workload class",
+      "signal_ids": ["metric.network.request.duration", "metric.router.execution.duration", "metric.network.requests"],
+      "objective_ids": ["health_request_latency", "point_read_latency", "bounded_graph_spatial_latency", "exact_vector_latency", "sync_write_latency", "mixed_request_latency"]
+    },
+    {
+      "id": "storage",
+      "title": "Durable writes and synchronization",
+      "signal_ids": ["event.storage.transaction", "event.storage.snapshot", "event.storage.snapshot.status", "event.storage.synchronization", "metric.storage.transactions", "metric.storage.transaction.duration", "metric.storage.wal.bytes", "metric.storage.snapshots", "metric.storage.snapshot.duration", "metric.storage.snapshot.present", "metric.storage.snapshot.age", "metric.storage.synchronizations", "metric.storage.synchronization.duration"],
+      "objective_ids": ["sync_write_latency", "sync_write_throughput"]
+    },
+    {
+      "id": "recovery",
+      "title": "Recovery duration, replay, and validation",
+      "signal_ids": ["event.storage.recovery", "metric.storage.recoveries", "metric.storage.recovery.duration", "metric.storage.replayed.transactions", "evidence.commit_reconciliation", "evidence.transaction_validation"],
+      "objective_ids": ["acknowledged_write_loss", "sync_commit_recovery_point", "process_crash_recovery_time", "host_restart_recovery_time", "recovery_validation", "repeated_recovery_stability"]
+    },
+    {
+      "id": "integrity",
+      "title": "Transaction, response, and backup integrity",
+      "signal_ids": ["evidence.commit_reconciliation", "evidence.transaction_validation", "evidence.response_accounting", "evidence.restore_validation"],
+      "objective_ids": ["acknowledged_write_loss", "partial_transaction_visibility", "silent_result_truncation", "sync_commit_recovery_point", "repeated_recovery_stability", "corrupt_backup_acceptance"]
+    },
+    {
+      "id": "capacity-overload",
+      "title": "Capacity and overload behavior",
+      "signal_ids": ["metric.network.requests", "metric.network.request.duration", "metric.storage.wal.bytes", "health.exporter.queue_overflow", "evidence.host_capacity"],
+      "objective_ids": ["mixed_request_latency", "point_read_throughput", "sync_write_throughput", "mixed_throughput", "overload_stability"]
+    },
+    {
+      "id": "indexes",
+      "title": "Derived-index readiness",
+      "signal_ids": ["event.service.lifecycle", "event.storage.recovery", "event.router.execution", "event.engine.validation", "event.store.validation", "event.index.rebuild", "event.index.approximate-search", "metric.engine.validations", "metric.validation.issues", "metric.store.validations", "metric.index.rebuilds", "metric.index.rebuild.duration", "metric.index.approximate-searches", "metric.index.approximate-search.recall-samples", "metric.index.approximate-search.recall", "evidence.transaction_validation"],
+      "objective_ids": ["partial_transaction_visibility", "bounded_graph_spatial_latency", "exact_vector_latency", "recovery_validation"]
+    },
+    {
+      "id": "authentication",
+      "title": "Authentication and credential operations",
+      "signal_ids": ["event.network.request", "metric.network.requests", "event.service.lifecycle", "evidence.security_audit_rotation"],
+      "objective_ids": ["security_critical_response", "credential_revocation", "credential_rotation"]
+    },
+    {
+      "id": "telemetry-audit",
+      "title": "Operational export and security audit delivery",
+      "signal_ids": ["health.exporter.dropped", "health.exporter.queue_overflow", "health.exporter.destination_failures", "health.exporter.shutdown_timeouts", "health.exporter.pending", "health.exporter.destination_healthy", "health.exporter.worker_running", "evidence.security_audit_rotation"],
+      "objective_ids": ["security_critical_response"]
+    },
+    {
+      "id": "backup-restore",
+      "title": "Backup freshness, completion, and restore evidence",
+      "signal_ids": ["evidence.backup_scheduler", "evidence.backup_operations", "evidence.restore_validation", "evidence.restore_drill"],
+      "objective_ids": ["backup_schedule", "backup_operation_success", "backup_recovery_point", "backup_completion", "restore_completion", "restore_drill", "corrupt_backup_acceptance"]
+    },
+    {
+      "id": "rollback",
+      "title": "Rollback readiness and validation",
+      "signal_ids": ["event.service.lifecycle", "event.storage.recovery", "metric.service.lifecycle.transitions", "evidence.transaction_validation"],
+      "objective_ids": ["request_availability", "acknowledged_write_loss", "recovery_validation"]
+    },
+    {
+      "id": "security-response",
+      "title": "Security response clocks",
+      "signal_ids": ["evidence.security_response", "evidence.security_audit_rotation"],
+      "objective_ids": ["security_critical_response", "security_high_response", "security_medium_response", "security_low_response", "credential_revocation", "credential_rotation"]
+    }
+  ]
+}

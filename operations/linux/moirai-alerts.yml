@@ -1,0 +1,89 @@
+groups:
+  - name: moirai-backup-custody
+    rules:
+      - alert: MoiraiBackupMetricsUnavailable
+        expr: >-
+          moirai_custody_collection_success{job="node"} == 0
+          or time() - moirai_custody_collected_timestamp_seconds{job="node"} > 300
+          or moirai_custody_collected_timestamp_seconds{job="node"} > time() + 30
+          or (up{job="node"} unless on(job,instance) moirai_custody_collected_timestamp_seconds{job="node"})
+          or (up{job="node"} unless on(job,instance) moirai_custody_collection_success{job="node"})
+          or (up{job="node"} unless on(job,instance) moirai_custody_backup_created_timestamp_seconds{job="node"})
+          or (up{job="node"} unless on(job,instance) moirai_custody_last_upload_succeeded{job="node"})
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: Backup custody monitoring is unavailable or invalid
+          description: Inspect the collector timer, private custody records, store identity and clock; stale metrics do not establish backup protection.
+      - alert: MoiraiBackupFreshnessWarning
+        expr: time() - moirai_custody_backup_created_timestamp_seconds{job="node"} > 64800
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: The newest verified off-host backup is older than eighteen hours
+      - alert: MoiraiBackupStale
+        expr: time() - moirai_custody_backup_created_timestamp_seconds{job="node"} >= 86400
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: No verified off-host backup exists within the twenty-four-hour recovery point target
+      - alert: MoiraiBackupUploadFailed
+        expr: moirai_custody_last_upload_succeeded{job="node"} == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: The latest upload failed or no completed upload is recorded
+  - name: moirai-infrastructure
+    rules:
+      - alert: MoiraiScrapeUnavailable
+        expr: up{job="moirai"} == 0 or absent(up{job="moirai"})
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: Moirai authenticated metrics are unavailable
+          description: Check service, certificates, audit capacity and scrape limits; scrape success alone is not query readiness.
+      - alert: MoiraiExporterDegraded
+        expr: >-
+          moirai_exporter_healthy{job="moirai"} != 1
+          or ((up{job="moirai"} == 1) unless on(job,instance) moirai_exporter_healthy{job="moirai"})
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: Moirai observation delivery is degraded
+      - alert: MoiraiMetricsAdapterDegraded
+        expr: >-
+          moirai_openmetrics_healthy{job="moirai"} != 1
+          or ((up{job="moirai"} == 1) unless on(job,instance) moirai_openmetrics_healthy{job="moirai"})
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: Moirai pull metrics are incomplete or degraded
+          description: Inspect adapter loss, contention, series capacity, saturation and snapshot failures; a successful scrape does not establish measurement integrity.
+      - alert: MoiraiHostMetricsUnavailable
+        expr: up{job="node"} == 0 or absent(up{job="node"})
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: Host monitoring is unavailable
+      - alert: MoiraiFilesystemHeadroomLow
+        expr: node_filesystem_avail_bytes{job="node",fstype="ext4"} / node_filesystem_size_bytes{job="node",fstype="ext4"} < 0.20
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Less than twenty percent filesystem headroom remains
+      - alert: MoiraiAlertDeliveryFailure
+        expr: increase(prometheus_notifications_errors_total[5m]) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: Prometheus cannot deliver some notifications

@@ -1,0 +1,11 @@
+{
+  "ordering": "similarity_descending_then_entity_id_ascending",
+  "plan": [
+    "scan_label",
+    "filter",
+    "vector_rank",
+    "graph_connected_to",
+    "limit"
+  ],
+  "status": "executable"
+}

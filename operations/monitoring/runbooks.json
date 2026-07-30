@@ -1,0 +1,116 @@
+{
+  "schema_version": 1,
+  "document": "docs/production/incident-response.md",
+  "runbooks": [
+    {
+      "id": "service-availability", "scenario": "availability", "owner": "service-on-call",
+      "detection": ["Confirm the alert window and eligible-request denominator; compare lifecycle readiness and request outcomes."],
+      "immediate_safety_action": ["Stop rollout changes and preserve current telemetry; shed only traffic above documented admission limits."],
+      "diagnosis": ["Separate internal errors, latency, authentication rejection, and client cancellation using closed outcome labels."],
+      "recovery": ["Restore the last known-good configuration or capacity while keeping durability and audit requirements enabled."],
+      "validation": ["Require readiness plus availability and error measurements below paging thresholds for one complete window."],
+      "escalation": ["Escalate to storage, security, or release ownership when their correlated signal is causal."],
+      "evidence_capture": ["Retain alert evaluation, lifecycle/request observations, configuration digest, change record, and validation window."]
+    },
+    {
+      "id": "storage-exhaustion", "scenario": "storage_exhaustion", "owner": "storage-on-call",
+      "detection": ["Confirm WAL-after-floor bytes or qualified host storage reached the configured threshold."],
+      "immediate_safety_action": ["Stop new write admission before the hard ceiling; do not delete WAL, snapshots, audit ledgers, or backups."],
+      "diagnosis": ["Measure database, WAL, snapshot, audit, backup, and filesystem extents separately and identify the current recovery floor."],
+      "recovery": ["Use the documented synchronized snapshot and WAL reclamation path, or provision qualified storage before reopening admission."],
+      "validation": ["Open through normal recovery, run whole-store validation, verify free-space headroom, and confirm the capacity signal falls below warning."],
+      "escalation": ["Page storage ownership immediately if reclamation fails, metadata is inconsistent, or free space cannot cover one recovery set."],
+      "evidence_capture": ["Retain before/after filesystem metrics, lifecycle result, snapshot metadata, validation report, and operator actions."]
+    },
+    {
+      "id": "storage-corruption", "scenario": "storage_corruption", "owner": "storage-on-call",
+      "detection": ["Treat any recovery corruption, validator violation, reconciliation mismatch, partial visibility, truncation, or corrupt-backup acceptance as confirmed."],
+      "immediate_safety_action": ["Remove the instance from traffic and make the affected recovery set read-only; do not retry writes or edit files."],
+      "diagnosis": ["Copy evidence without changing authority, identify the first invalid format/checksum/offset, and compare the commit ledger and state digest."],
+      "recovery": ["Restore only from an independently verified immutable backup into a new destination, or use an approved forward repair."],
+      "validation": ["Require format verification, normal recovery, whole-store validation, identity and state-digest agreement, and commit reconciliation."],
+      "escalation": ["Engage incident command and security ownership for suspected tampering; block release on any acknowledged loss or partial transaction."],
+      "evidence_capture": ["Retain immutable file digests, error category and offset, manifests, commit reconciliation, validator output, host details, and custody record."]
+    },
+    {
+      "id": "recovery-failure", "scenario": "recovery_failure", "owner": "storage-on-call",
+      "detection": ["Confirm storage recovery outcome error, missing readiness, duration breach, or recovery validation failure."],
+      "immediate_safety_action": ["Keep the service not-ready and prevent automated restart loops from rewriting or flooding the same evidence."],
+      "diagnosis": ["Classify lease, filesystem, version, checksum, WAL extent, snapshot position, validator, and timeout failures without exposing record contents."],
+      "recovery": ["Correct environmental failures or restore a verified recovery set into a new destination; never bypass validation."],
+      "validation": ["Require readiness, a successful recovery event, whole-store validation, commit reconciliation, and stable repeated reopen results."],
+      "escalation": ["Escalate immediately on format incompatibility, corruption, acknowledged-write mismatch, or failure near the recovery objective."],
+      "evidence_capture": ["Retain recovery observations, duration, replay count, WAL byte extent, fixed-category diagnostics, validation, and artifact digests."]
+    },
+    {
+      "id": "slow-synchronization", "scenario": "slow_synchronization", "owner": "storage-on-call",
+      "detection": ["Confirm Sync durability and a ten-minute p99 above 300000 microseconds; rule out mixed durability aggregation."],
+      "immediate_safety_action": ["Freeze deployment and reduce write admission without changing durability mode or acknowledging unsynchronized work."],
+      "diagnosis": ["Compare transaction duration, request duration, WAL growth, device latency, queue depth, filesystem health, and concurrent maintenance."],
+      "recovery": ["Remove the verified I/O bottleneck or fail over only through an approved durable recovery procedure."],
+      "validation": ["Run representative Sync writes and require p99 below threshold for a complete window with zero durability errors."],
+      "escalation": ["Escalate to platform ownership for device or filesystem latency and to storage ownership for WAL or snapshot contention."],
+      "evidence_capture": ["Retain percentile inputs, durability labels, device/filesystem metrics, maintenance timeline, and post-recovery measurements."]
+    },
+    {
+      "id": "index-rebuild-failure", "scenario": "failed_index_rebuild", "owner": "query-on-call",
+      "detection": ["Confirm startup or recovery completed without the required ready transition, or validation and indexed-query behavior disagree."],
+      "immediate_safety_action": ["Keep the instance not-ready; do not expose partially rebuilt or unvalidated derived indexes."],
+      "diagnosis": ["Run whole-store validation and identify the affected graph, vector, spatial, or relational invariant from retained diagnostics."],
+      "recovery": ["Rebuild derived state from the authoritative store using the supported startup path; restore only if authoritative validation fails."],
+      "validation": ["Require whole-store validation, successful ready transition, and bounded representative indexed queries before traffic."],
+      "escalation": ["Escalate to storage ownership if authoritative records fail validation and to the owning engine when only derived state fails."],
+      "evidence_capture": ["Retain lifecycle/recovery observations, validator findings, affected index type, rebuild timing, and query validation results."]
+    },
+    {
+      "id": "authentication-outage", "scenario": "authentication_outage", "owner": "security-on-call",
+      "detection": ["Confirm near-total request rejection, TLS or identity reload failure, or missed revocation/rotation objective without recording credentials."],
+      "immediate_safety_action": ["Keep mutual TLS and authorization fail-closed; do not enable plaintext, anonymous access, or shared bypass credentials."],
+      "diagnosis": ["Check certificate validity windows, trust roots, policy digest, listener configuration, reload outcome, and known-principal audit evidence."],
+      "recovery": ["Publish a validated identity/trust bundle or restart with reviewed policy; account for established sessions during revocation."],
+      "validation": ["Test trusted and rejected clients, required roles, readiness, audit delivery, and the fifteen-minute revocation bound."],
+      "escalation": ["Start the critical security-response clock for credential exposure or trust compromise and notify incident command."],
+      "evidence_capture": ["Retain secret-free certificate/trust digests, policy/configuration digests, rejection ratios, audit sequence range, and validation results."]
+    },
+    {
+      "id": "overload", "scenario": "overload", "owner": "service-on-call",
+      "detection": ["Confirm arrival rate, admission results, latency, error rate, memory, workers, descriptors, and exporter queue health over the bounded window."],
+      "immediate_safety_action": ["Hold the documented connection and work limits; reject excess work promptly instead of creating an application backlog."],
+      "diagnosis": ["Separate accepted work from rejected excess, locate the saturated resource, and check whether admitted traffic still meets the error objective."],
+      "recovery": ["Reduce offered load or add previously qualified capacity; do not raise limits beyond measured host evidence during the incident."],
+      "validation": ["Require resource return to baseline, no recovery requirement, healthy exporter delivery, and admitted-request objectives for one window."],
+      "escalation": ["Escalate when memory grows, workers/descriptors do not return, storage is saturated, or overload persists after traffic control."],
+      "evidence_capture": ["Retain arrival/admission series, request outcomes and latency, host resources, configured limits, and recovery timeline."]
+    },
+    {
+      "id": "audit-export-failure", "scenario": "audit_export_failure", "owner": "security-on-call",
+      "detection": ["Confirm exporter drops, overflow, destination failure, stopped worker, shutdown timeout, or required security-audit delivery failure."],
+      "immediate_safety_action": ["Distinguish best-effort operational export from fail-closed security audit; stop covered admission when required audit delivery is unavailable."],
+      "diagnosis": ["Inspect destination health, queue state, worker state, filesystem capacity, audit ledger ownership/integrity, and sequence continuity."],
+      "recovery": ["Restore the protected destination; archive and verify a full audit ledger before controlled rotation; reconcile uncertain side effects before retry."],
+      "validation": ["Require zero pending loss, healthy exporter flush, audit chain verification, monotonic sequence continuity, and a controlled test event."],
+      "escalation": ["Escalate any audit gap, tamper indication, uncertain administrative outcome, or inability to preserve the closed ledger."],
+      "evidence_capture": ["Retain health snapshots, drop/failure deltas, ledger digests and sequence range, filesystem metrics, reconciliation, and custody evidence."]
+    },
+    {
+      "id": "backup-failure", "scenario": "backup_failure", "owner": "storage-on-call",
+      "detection": ["Confirm failed scheduled operation, stale verified backup, duration breach, failed isolated restore, or corrupt-backup acceptance."],
+      "immediate_safety_action": ["Preserve immutable backups and failed-operation evidence; do not overwrite a destination or retry an uncertain publication blindly."],
+      "diagnosis": ["Verify manifest syntax, membership, sizes, checksums, formats, identity, state digest, scratch capacity, permissions, and audit result."],
+      "recovery": ["Correct the environmental cause and create a new immutable backup, or restore a different independently verified backup to a new destination."],
+      "validation": ["Run read-only verification and an isolated restore with whole-store validation, identity/state-digest agreement, and objective timing."],
+      "escalation": ["Escalate immediately on corrupt-backup acceptance, missing recovery point, uncertain publication, or absence of a verified restore source."],
+      "evidence_capture": ["Retain manifest and artifact digests, operation correlation, scheduler record, audit result, timing, validator report, and environment details."]
+    },
+    {
+      "id": "rollback-failure", "scenario": "rollback", "owner": "release-on-call",
+      "detection": ["Confirm rollback result failure, absent readiness, failed smoke check, audit degradation, or post-rollback validation mismatch."],
+      "immediate_safety_action": ["Disable traffic, preserve both release directories and durable storage, and do not manually copy binaries or rewrite the current link."],
+      "diagnosis": ["Verify release manifest and binary digests, stored-format compatibility, hook results, current-link target, recovery, and validator output."],
+      "recovery": ["Use the coordinator's documented recovery result or an approved forward deployment; restore data only from a verified backup."],
+      "validation": ["Require exact requested version, readiness, smoke success, healthy telemetry/audit, whole-store validation, and traffic-hook evidence."],
+      "escalation": ["Establish incident command for recovery_failed status, incompatible stored formats, integrity mismatch, or inability to restore a ready release."],
+      "evidence_capture": ["Retain dry-run and result files, release/artifact digests, operator and incident references, hook evidence, validation, and observations."]
+    }
+  ]
+}

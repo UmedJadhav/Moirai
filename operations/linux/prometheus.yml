@@ -1,0 +1,27 @@
+global:
+  scrape_interval: 30s
+  evaluation_interval: 30s
+rule_files:
+  - /etc/prometheus/moirai-alerts.yml
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ['127.0.0.1:9093']
+scrape_configs:
+  - job_name: moirai
+    scheme: https
+    metrics_path: /metrics
+    tls_config:
+      ca_file: /etc/prometheus/moirai-tls/ca.pem
+      cert_file: /etc/prometheus/moirai-tls/client.pem
+      key_file: /etc/prometheus/moirai-tls/client-key.pem
+      server_name: moirai.internal
+      min_version: TLS13
+    static_configs:
+      - targets: ['127.0.0.1:9444']
+  - job_name: node
+    static_configs:
+      - targets: ['127.0.0.1:9100']
+  - job_name: prometheus
+    static_configs:
+      - targets: ['127.0.0.1:9090']

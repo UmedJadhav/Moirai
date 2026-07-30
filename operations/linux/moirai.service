@@ -1,0 +1,44 @@
+[Unit]
+Description=Moirai database server
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+Type=simple
+User=moirai
+Group=moirai
+UMask=0077
+ExecStart=/opt/moirai/current/bin/moirai-server /etc/moirai/server.json
+Restart=on-failure
+RestartSec=10s
+# Must exceed the configured graceful shutdown deadline and snapshot allowance.
+TimeoutStopSec=120s
+KillSignal=SIGTERM
+KillMode=control-group
+SendSIGKILL=yes
+StateDirectory=moirai
+StateDirectoryMode=0700
+ReadWritePaths=/var/lib/moirai
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+AmbientCapabilities=
+LimitCORE=0
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=moirai
+
+[Install]
+WantedBy=multi-user.target
