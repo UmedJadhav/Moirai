@@ -1,0 +1,84 @@
+[workspace]
+members = [
+    "crates/core-types",
+    "crates/tensor-store",
+    "crates/relational-engine",
+    "crates/graph-engine",
+    "crates/vector-engine",
+    "crates/unified-engine",
+    "crates/query-language",
+    "crates/query-router",
+    "crates/durable-store",
+    "crates/performance-index",
+    "crates/network",
+    "crates/spatial-index",
+    "crates/store-validator",
+    "crates/backup",
+    "crates/server",
+    "crates/security-audit",
+    "crates/observability",
+]
+exclude = ["fuzz"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+criterion = "0.7"
+getrandom = "0.3"
+moirai-backup = { path = "crates/backup" }
+moirai-core-types = { path = "crates/core-types" }
+moirai-durable-store = { path = "crates/durable-store" }
+moirai-graph-engine = { path = "crates/graph-engine" }
+moirai-network = { path = "crates/network" }
+moirai-observability = { path = "crates/observability" }
+moirai-performance-index = { path = "crates/performance-index" }
+moirai-query-language = { path = "crates/query-language" }
+moirai-query-router = { path = "crates/query-router" }
+moirai-relational-engine = { path = "crates/relational-engine" }
+moirai-security-audit = { path = "crates/security-audit" }
+moirai-spatial-index = { path = "crates/spatial-index" }
+moirai-store-validator = { path = "crates/store-validator" }
+moirai-tensor-store = { path = "crates/tensor-store" }
+moirai-unified-engine = { path = "crates/unified-engine" }
+moirai-vector-engine = { path = "crates/vector-engine" }
+proptest = "1.7"
+rustix = "1.1"
+rustls-pki-types = "1.15"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tempfile = "3.20"
+thiserror = "2.0"
+zeroize = "1.8"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+correctness = "deny"
+suspicious = "warn"
+style = "warn"
+complexity = "warn"
+perf = "warn"
+pedantic = "warn"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.bench]
+inherits = "release"
+debug = true
+strip = false
+
+[profile.dev.package."*"]
+opt-level = 3

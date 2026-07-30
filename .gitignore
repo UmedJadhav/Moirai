@@ -1,0 +1,6 @@
+/target/
+/fuzz/artifacts/
+/fuzz/corpus/
+/fuzz/coverage/
+/fuzz/target/
+proptest-regressions/

@@ -1,0 +1,5 @@
+{"protocol_version":4,"authentication_token":"","request":{"kind":"health","request_id":"health-v4"}}
+{"protocol_version":4,"authentication_token":"","request":{"kind":"liveness","request_id":"liveness-v4"}}
+{"protocol_version":4,"authentication_token":"","request":{"kind":"readiness","request_id":"readiness-v4"}}
+{"protocol_version":4,"authentication_token":"","request":{"kind":"execute","request_id":"execute-v4","query":"SELECT value FROM records"}}
+{"protocol_version":4,"authentication_token":"","request":{"kind":"cancel","request_id":"execute-v4"}}
