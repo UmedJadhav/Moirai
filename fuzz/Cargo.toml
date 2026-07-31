@@ -1,0 +1,87 @@
+[package]
+name = "moirai-fuzz"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.7"
+moirai-backup = { path = "../crates/backup" }
+moirai-core-types = { path = "../crates/core-types" }
+moirai-durable-store = { path = "../crates/durable-store" }
+moirai-network = { path = "../crates/network" }
+moirai-query-language = { path = "../crates/query-language" }
+moirai-store-validator = { path = "../crates/store-validator" }
+moirai-tensor-store = { path = "../crates/tensor-store" }
+serde_json = "1.0"
+tempfile = "3.20"
+
+[[bin]]
+name = "wal_decode"
+path = "fuzz_targets/wal_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "snapshot_decode"
+path = "fuzz_targets/snapshot_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "store_state_decode"
+path = "fuzz_targets/store_state_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "identity_decode"
+path = "fuzz_targets/identity_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "backup_manifest_decode"
+path = "fuzz_targets/backup_manifest_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "query_parser"
+path = "fuzz_targets/query_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "protocol_frame"
+path = "fuzz_targets/protocol_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "transport_length"
+path = "fuzz_targets/transport_length.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "engine_records"
+path = "fuzz_targets/engine_records.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]
