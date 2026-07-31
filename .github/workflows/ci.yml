@@ -1,0 +1,299 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "17 3 * * 1"
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  console-preview:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Verify browser sample model
+        run: |
+          node --version
+          node --test console/model.test.mjs
+          python3 console/build_demo.py --check
+
+  monitoring-rules:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Verify monitoring rules with pinned Prometheus test tool
+        shell: bash
+        run: |
+          set -euo pipefail
+          tool_dir="$(mktemp -d "${RUNNER_TEMP}/moirai-promtool.XXXXXX")"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 180 \
+            https://github.com/prometheus/prometheus/releases/download/v3.5.0/prometheus-3.5.0.linux-amd64.tar.gz \
+            --output "${tool_dir}/prometheus.tar.gz"
+          echo "e811827af26d822afb09a4f28314f61b618b12cff5369835a67f674d8b46f39a  ${tool_dir}/prometheus.tar.gz" | sha256sum --check --strict
+          tar -xzf "${tool_dir}/prometheus.tar.gz" -C "${tool_dir}" prometheus-3.5.0.linux-amd64/promtool
+          "${tool_dir}/prometheus-3.5.0.linux-amd64/promtool" check rules operations/linux/moirai-alerts.yml
+          "${tool_dir}/prometheus-3.5.0.linux-amd64/promtool" test rules operations/linux/tests/alerts.test.yml
+          "${tool_dir}/prometheus-3.5.0.linux-amd64/promtool" test rules operations/linux/tests/histograms.test.yml
+          rustup toolchain install stable --profile minimal --no-self-update
+          cargo +stable run --locked --quiet -p moirai-observability --example openmetrics_fixture -- "${tool_dir}/catalog.om"
+          "${tool_dir}/prometheus-3.5.0.linux-amd64/promtool" tsdb create-blocks-from openmetrics "${tool_dir}/catalog.om" "${tool_dir}/tsdb"
+
+  formatting:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install current Rust formatter
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup component add rustfmt --toolchain stable
+      - run: cargo +stable fmt --check
+
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install current Rust linter
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup component add clippy --toolchain stable
+      - name: Lint release binaries without qualification features
+        run: >-
+          cargo +stable clippy --locked --release --target x86_64-unknown-linux-gnu
+          -p moirai-server --bin moirai-server
+          -p moirai-backup --bin moirai-admin -- -D warnings
+      - run: cargo +stable clippy --locked --workspace --all-targets --all-features -- -D warnings
+
+  test:
+    name: test (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: minimum
+            toolchain: 1.85.0
+          - name: current
+            toolchain: stable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust ${{ matrix.toolchain }}
+        run: rustup toolchain install "${{ matrix.toolchain }}" --profile minimal --no-self-update
+      - name: Run complete workspace tests
+        run: cargo +${{ matrix.toolchain }} test --locked --workspace --all-targets --all-features
+      - name: Test backup without qualification features
+        run: cargo +${{ matrix.toolchain }} test --locked -p moirai-backup
+
+  documentation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install current Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update
+      - run: cargo +stable doc --locked --workspace --all-features --no-deps
+
+  compatibility-fixtures:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install current Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update
+      - name: Verify immutable and versioned fixtures
+        run: bash scripts/ci/verify-fixtures.sh
+
+  deployment-automation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Verify deployment and rollback coordinator
+        run: python3 -m unittest discover -s scripts/deployment/tests -v
+
+  workload-tooling:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      PYTHONPYCACHEPREFIX: ${{ runner.temp }}/moirai-python-cache
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Compile workload tooling
+        run: |
+          python3 -m py_compile \
+            scripts/load/run.py \
+            scripts/load/linux_resource_sample.py \
+            scripts/load/normal_runner.py \
+            scripts/load/snapshot_runner.py \
+            scripts/load/connection_churn_runner.py \
+            scripts/load/tests/test_connection_churn_runner.py \
+            scripts/load/tests/real_server_churn.py \
+            scripts/load/slow_peer_runner.py \
+            scripts/load/tests/test_slow_peer_runner.py \
+            scripts/load/tests/real_server_slow_peer.py \
+            scripts/load/saturation_runner.py \
+            scripts/load/tests/test_saturation_runner.py \
+            scripts/load/tests/real_server_saturation.py \
+            scripts/load/linux_orphan_check.py \
+            scripts/load/tests/test_linux_orphan_check.py \
+            scripts/load/tests/real_server_cleanup.py \
+            scripts/load/tests/test_snapshot_runner.py \
+            scripts/load/tests/test_normal_runner.py \
+            scripts/load/tests/test_linux_resource_sample.py \
+            scripts/load/tests/test_load_harness.py \
+            scripts/capacity/run.py \
+            scripts/capacity/tests/test_capacity_harness.py \
+            scripts/benchmarks/benchmark_evidence.py \
+            scripts/benchmarks/tests/test_benchmark_evidence.py \
+            scripts/evidence/evidence.py \
+            scripts/evidence/promotion.py \
+            scripts/evidence/tests/test_evidence.py \
+            scripts/evidence/tests/test_promotion.py \
+            scripts/release/compare_bundles.py \
+            scripts/release/tests/test_compare_bundles.py \
+            operations/monitoring/validate.py \
+            operations/monitoring/tests/test_validate.py \
+            scripts/ci/verify-tooling-fixtures.py \
+            scripts/ci/verify-production-docs.py \
+            scripts/ci/tests/test_verify_production_docs.py
+      - name: Check workload shell entry points
+        run: bash -n scripts/load/run.sh
+      - name: Test Linux backup custody adapter
+        run: python3 -m unittest discover -s operations/linux/tests -v
+      - name: Test load coordinator
+        run: python3 -m unittest discover -s scripts/load/tests -v
+      - name: Test capacity qualification tooling
+        run: |
+          python3 -m unittest discover -s scripts/capacity/tests -v
+          python3 scripts/capacity/run.py validate --catalog scripts/capacity/qualification-catalog.json
+      - name: Test benchmark evidence tooling
+        run: python3 -m unittest discover -s scripts/benchmarks/tests -v
+      - name: Test release evidence tooling
+        run: python3 -m unittest discover -s scripts/evidence/tests -v
+      - name: Test clean-build comparison tooling
+        run: python3 -m unittest discover -s scripts/release/tests -v
+      - name: Test monitoring contract validator
+        run: python3 -m unittest discover -s operations/monitoring/tests -v
+      - name: Validate canonical monitoring contract
+        run: python3 operations/monitoring/validate.py --root operations/monitoring
+      - name: Validate canonical fixtures and declared targets
+        run: python3 scripts/ci/verify-tooling-fixtures.py
+      - name: Test and validate production documentation
+        run: |
+          python3 -m unittest discover -s scripts/ci/tests -v
+          python3 scripts/ci/verify-production-docs.py
+      - name: Check command interfaces
+        run: |
+          python3 scripts/load/run.py --help >/dev/null
+          bash scripts/load/run.sh --help >/dev/null
+          python3 scripts/capacity/run.py --help >/dev/null
+          python3 scripts/capacity/run.py run --help >/dev/null
+          python3 scripts/capacity/run.py validate --help >/dev/null
+          python3 scripts/capacity/run.py verify --help >/dev/null
+          python3 scripts/benchmarks/benchmark_evidence.py --help >/dev/null
+          python3 scripts/benchmarks/benchmark_evidence.py criterion --help >/dev/null
+          python3 scripts/benchmarks/benchmark_evidence.py process --help >/dev/null
+          python3 scripts/benchmarks/benchmark_evidence.py compare --help >/dev/null
+          python3 scripts/benchmarks/benchmark_evidence.py verify --help >/dev/null
+          python3 scripts/evidence/evidence.py --help >/dev/null
+          python3 scripts/evidence/evidence.py generate --help >/dev/null
+          python3 scripts/evidence/evidence.py validate --help >/dev/null
+          python3 scripts/evidence/promotion.py --help >/dev/null
+          python3 scripts/evidence/promotion.py generate --help >/dev/null
+          python3 scripts/evidence/promotion.py validate --help >/dev/null
+
+  generated-state-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install current Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update
+      - name: Run fixed-seed state model
+        env:
+          MOIRAI_STATE_MODEL_SEED: "6840335614488843336"
+          MOIRAI_STATE_MODEL_COMMANDS: "512"
+        run: cargo +stable test --locked -p moirai-store-validator --test state_machine fixed_seed_command_trace_matches_authoritative_model -- --exact --nocapture
+
+  dependency-policy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check advisories, licenses, sources, and duplicate versions
+        uses: EmbarkStudios/cargo-deny-action@c3bbe7e4e3f7baeee1a3dd9aec0a3b2aded580fb # v2.1.1, cargo-deny 0.20.2
+        with:
+          command: check advisories bans licenses sources
+          arguments: --all-features
+
+  release-artifact:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install current Rust and release target
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup target add x86_64-unknown-linux-gnu --toolchain stable
+      - name: Install pinned SBOM generator
+        run: cargo +stable install --locked --version 0.5.9 cargo-cyclonedx
+      - name: Test release archive verifier
+        run: python3 scripts/release/test_verify_archive.py
+      - name: Build and verify release bundle
+        env:
+          EXPECTED_GIT_COMMIT: ${{ github.sha }}
+        run: |
+          bash scripts/release/build-bundle.sh dist
+          bash scripts/release/verify-bundle.sh dist
+      - name: Retain verified release bundle
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: release-bundle-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  state-model-extended:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install current Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update
+      - name: Run extended generated state model
+        id: state-model
+        continue-on-error: true
+        env:
+          MOIRAI_STATE_MODEL_SEED: "6840335614488843336"
+          MOIRAI_STATE_MODEL_COMMANDS: "4096"
+        run: |
+          set -o pipefail
+          cargo +stable test --locked -p moirai-store-validator --test state_machine fixed_seed_command_trace_matches_authoritative_model -- --exact --nocapture 2>&1 | tee state-model-trace.log
+      - name: Retain generated trace
+        if: always()
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: state-model-trace-${{ github.run_id }}
+          path: state-model-trace.log
+          if-no-files-found: error
+          retention-days: 30
+      - name: Enforce generated result
+        if: steps.state-model.outcome == 'failure'
+        run: exit 1

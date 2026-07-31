@@ -1,0 +1,61 @@
+name: Release evidence
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release-evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install current Rust and release target
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup target add x86_64-unknown-linux-gnu --toolchain stable
+      - name: Validate release tag
+        if: github.event_name == 'push'
+        run: |
+          version="$(cargo +stable metadata --locked --no-deps --format-version 1 | jq -r '.packages[0].version')"
+          test "$GITHUB_REF_NAME" = "v$version"
+      - name: Install pinned SBOM generator
+        run: cargo +stable install --locked --version 0.5.9 cargo-cyclonedx
+      - name: Test release archive verifier
+        run: python3 scripts/release/test_verify_archive.py
+      - name: Build and verify release bundle
+        env:
+          EXPECTED_GIT_COMMIT: ${{ github.sha }}
+        run: |
+          bash scripts/release/build-bundle.sh dist
+          bash scripts/release/verify-bundle.sh dist
+      - name: Create signed build attestation
+        uses: actions/attest@c32b4b8b198b65d0bd9d63490e847ff7b53989d4 # v4.0.0
+        with:
+          subject-checksums: dist/SHA256SUMS
+      - name: Retain release evidence
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: release-evidence-${{ github.sha }}
+          path: |
+            dist/
+            ${{ runner.temp }}/created_attestation_paths.txt
+          if-no-files-found: error
+          retention-days: 90

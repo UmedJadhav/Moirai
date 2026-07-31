@@ -1,0 +1,64 @@
+name: Fuzz robustness
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "41 4 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: fuzz-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  MOIRAI_FUZZ_TOOLCHAIN: nightly-2025-02-20
+
+jobs:
+  smoke:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install pinned nightly Rust
+        run: rustup toolchain install "$MOIRAI_FUZZ_TOOLCHAIN" --profile minimal --no-self-update
+      - name: Install pinned cargo-fuzz
+        run: cargo install --locked --version 0.12.0 cargo-fuzz
+      - name: Run deterministic bounded smoke suite
+        run: bash fuzz/run-smoke.sh
+
+  scheduled-campaign:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      MOIRAI_FUZZ_SECONDS: "120"
+      MOIRAI_FUZZ_SEED: ${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install pinned nightly Rust
+        run: rustup toolchain install "$MOIRAI_FUZZ_TOOLCHAIN" --profile minimal --no-self-update
+      - name: Install pinned cargo-fuzz
+        run: cargo install --locked --version 0.12.0 cargo-fuzz
+      - name: Run scheduled bounded campaign
+        id: campaign
+        continue-on-error: true
+        run: bash fuzz/run-campaign.sh
+      - name: Retain corpora and crash artifacts
+        if: always()
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: fuzz-campaign-${{ github.run_id }}
+          path: |
+            fuzz/corpus/
+            fuzz/artifacts/
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Enforce campaign result
+        if: steps.campaign.outcome == 'failure'
+        run: exit 1

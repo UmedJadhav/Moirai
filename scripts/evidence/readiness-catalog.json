@@ -1,0 +1,168 @@
+{
+  "schema_version": 2,
+  "promotion_item_id": "R8.3",
+  "required_categories": [
+    "correctness",
+    "recovery",
+    "security",
+    "endurance",
+    "performance",
+    "compatibility",
+    "supply_chain",
+    "exercise",
+    "documentation",
+    "approval"
+  ],
+  "work_items": [
+    {
+      "id": "R0.1",
+      "category": "performance",
+      "status": "active"
+    },
+    {
+      "id": "R0.2",
+      "category": "documentation",
+      "status": "active"
+    },
+    {
+      "id": "R0.3",
+      "category": "compatibility",
+      "status": "active"
+    },
+    {
+      "id": "R1.1",
+      "category": "correctness",
+      "status": "implemented"
+    },
+    {
+      "id": "R1.2",
+      "category": "correctness",
+      "status": "implemented"
+    },
+    {
+      "id": "R1.3",
+      "category": "correctness",
+      "status": "implemented"
+    },
+    {
+      "id": "R2.1",
+      "category": "recovery",
+      "status": "active"
+    },
+    {
+      "id": "R2.2",
+      "category": "recovery",
+      "status": "active"
+    },
+    {
+      "id": "R2.3",
+      "category": "recovery",
+      "status": "active"
+    },
+    {
+      "id": "R2.4",
+      "category": "recovery",
+      "status": "active"
+    },
+    {
+      "id": "R2.5",
+      "category": "compatibility",
+      "status": "active"
+    },
+    {
+      "id": "R3.1",
+      "category": "security",
+      "status": "active"
+    },
+    {
+      "id": "R3.2",
+      "category": "compatibility",
+      "status": "implemented"
+    },
+    {
+      "id": "R3.3",
+      "category": "security",
+      "status": "active"
+    },
+    {
+      "id": "R3.4",
+      "category": "security",
+      "status": "active"
+    },
+    {
+      "id": "R4.1",
+      "category": "documentation",
+      "status": "active"
+    },
+    {
+      "id": "R4.2",
+      "category": "exercise",
+      "status": "active"
+    },
+    {
+      "id": "R4.3",
+      "category": "exercise",
+      "status": "active"
+    },
+    {
+      "id": "R5.1",
+      "category": "endurance",
+      "status": "active"
+    },
+    {
+      "id": "R5.2",
+      "category": "endurance",
+      "status": "active"
+    },
+    {
+      "id": "R5.3",
+      "category": "endurance",
+      "status": "active"
+    },
+    {
+      "id": "R6.1",
+      "category": "performance",
+      "status": "active"
+    },
+    {
+      "id": "R6.2",
+      "category": "performance",
+      "status": "active"
+    },
+    {
+      "id": "R6.3",
+      "category": "correctness",
+      "status": "decision_required"
+    },
+    {
+      "id": "R7.1",
+      "category": "supply_chain",
+      "status": "active"
+    },
+    {
+      "id": "R7.2",
+      "category": "supply_chain",
+      "status": "active"
+    },
+    {
+      "id": "R7.3",
+      "category": "exercise",
+      "status": "active"
+    },
+    {
+      "id": "R8.1",
+      "category": "documentation",
+      "status": "active"
+    },
+    {
+      "id": "R8.2",
+      "category": "documentation",
+      "status": "active"
+    },
+    {
+      "id": "R8.3",
+      "category": "approval",
+      "status": "not_started"
+    }
+  ]
+}
