@@ -1,0 +1,270 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#193c36"><meta name="description" content="Try Moirai: a guided, no-install demo of relational, graph, and exact-vector queries with fictional data."><title>Moirai · Interactive demo</title><style>:root{font-family:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#283d39;background:#f7f8f5;font-synthesis:none;--green:#285b4f;--muted:#7b8781;--line:#e3e8e1;--ease:cubic-bezier(.2,.7,.2,1)}*{box-sizing:border-box}body{margin:0}button,a,textarea{touch-action:manipulation}button{font:inherit;cursor:pointer}button{border:0;background:none;color:inherit}button:disabled{opacity:.45;cursor:not-allowed}a{color:inherit;text-decoration:none}button:focus-visible,a:focus-visible,textarea:focus-visible,[tabindex]:focus-visible{outline:3px solid #8ab68e;outline-offset:4px}button{transition:background .18s,color .18s,transform .18s,box-shadow .18s}button:active:not(:disabled){transform:translateY(1px)}[hidden]{display:none!important}.sidebar{width:240px;position:fixed;inset:0 auto 0 0;background:#193c36;color:#d3dfd6;padding:34px 20px 20px;display:flex;flex-direction:column;z-index:5}.brand{display:flex;align-items:center;gap:10px;padding:0 12px;font-size:30px;font-weight:600;letter-spacing:-1.4px;color:#f5f7e9}.brand-mark{position:relative;font-family:Georgia,serif;font-style:italic;font-size:42px;line-height:40px;margin-right:1px}.brand-mark span{position:absolute;font-size:22px;left:21px;top:-9px;color:#bed3a5}.workspace-switch{display:flex;align-items:center;gap:11px;border:1px solid #466056;border-radius:9px;padding:12px;margin-top:34px;font-size:12px}.workspace-avatar,.profile-avatar{display:grid;place-items:center;width:31px;height:31px;background:#bacaac;color:#25463b;border-radius:7px;font-weight:600}.workspace-switch strong,.profile strong{display:block;font-size:12px;font-weight:500}.workspace-switch small,.profile small{display:block;color:#9fb4a8;font-size:10px;margin-top:4px}.preview-dot{width:6px;height:6px;background:#aac899;border-radius:50%;margin-left:auto}.nav-label{font-size:9px;letter-spacing:1.8px;margin:35px 14px 13px;color:#96ad9f}nav{display:grid;gap:6px}.nav-item{display:flex;align-items:center;text-align:left;padding:13px 14px;gap:12px;border-radius:7px;font-size:12px;color:#c0d0c3}.nav-item>span{font-size:19px;width:19px;text-align:center}.nav-item.active{background:#34584b;color:#f3f5e7}.nav-item:hover{background:#2c5045}.nav-item small{margin-left:auto;color:#b4cbb9;font-size:10px}.sidebar-guide{border:1px solid #3f5c4e;border-radius:10px;padding:18px 15px;margin-top:auto;background:linear-gradient(140deg,#294a3e,#203f37)}.guide-symbol{font-size:28px;color:#c5d4ad;margin-bottom:12px}.sidebar-guide strong{font-size:13px;line-height:1.6;display:block;font-weight:500;max-width:145px}.sidebar-guide p{font-size:11px;color:#9fb6a7;line-height:1.8;margin:9px 0 15px}.sidebar-guide button{font-size:11px;color:#d9e6c2;padding:0}.sidebar-guide button span{margin-left:18px}.sidebar-bottom{display:flex;align-items:center;font-size:11px;gap:10px;padding:24px 11px 21px}.sidebar-bottom>span{border:1px solid #869e8d;border-radius:50%;width:15px;height:15px;font-size:10px;line-height:14px}.sidebar-bottom kbd{margin-left:auto;color:#9fb6a7;border-color:#48634f;background:transparent}.profile{display:flex;align-items:center;gap:11px;border-top:1px solid #3c574b;padding:20px 10px 0}.profile-avatar{background:#385347;color:#d3dfc5;border-radius:50%;width:29px;height:29px;font-size:11px}.app-shell{margin-left:240px}.topbar{height:74px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;padding:0 42px;background:#fbfcf9;font-size:11px}.breadcrumb{color:#8a938d}.separator{margin:0 15px;color:#b9c1b8}.topbar strong{font-weight:500}.topbar-right{display:flex;align-items:center;gap:22px}.preview-badge{display:flex;align-items:center;gap:6px;font-size:10px;color:#667564}.preview-badge i,.small-dot{display:inline-block;width:5px;height:5px;border-radius:50%;background:#829b6d}.icon-button{border:1px solid var(--line);border-radius:6px;padding:6px 9px;font-size:12px;min-height:30px}.icon-button:hover{background:#edf0e8}main{max-width:1430px;margin:auto;padding:44px 42px 20px}.page-heading{display:flex;justify-content:space-between;align-items:center;gap:20px}.eyebrow{font-size:9px;letter-spacing:2px;color:#8b9784;font-weight:600}h1{font-size:32px;font-weight:500;letter-spacing:-1.25px;margin:11px 0 10px;color:#273e34}.page-heading p{font-size:12px;color:#7a857a;margin:0;line-height:1.7}.button{border-radius:7px;padding:10px 15px;display:inline-flex;align-items:center;justify-content:center;gap:10px;font-size:11px;font-weight:500;white-space:nowrap;min-height:38px}.button.primary{background:#2f5c49;color:#fff;box-shadow:0 2px 3px #1d392c15}.button.primary:hover{background:#1c4736;box-shadow:0 3px 8px #1d392c22}.button.secondary{background:#fff;border:1px solid #dce3d8}.button.secondary:hover{background:#edf2e8}.button>span{font-size:15px}.preview-note{margin:28px 0 30px;background:#eef2e7;border:1px solid #e2e8d7;border-radius:7px;display:flex;align-items:center;gap:10px;padding:10px 13px;color:#728066}.preview-note p{font-size:10px;line-height:1.6;margin:0}.note-icon{border:1px solid #9aa58a;border-radius:50%;font-size:9px;width:13px;height:13px;display:grid;place-items:center;flex-shrink:0}.preview-note button{font-size:10px;white-space:nowrap;margin-left:auto;color:#5c7054;padding:3px}.section-heading{display:flex;align-items:center;justify-content:space-between;margin-bottom:13px;gap:16px}h2{font-size:12px;font-weight:600;margin:0}.section-heading>span{font-size:10px;color:#90998d}.starter-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-bottom:24px}.starter{text-align:left;position:relative;border:1px solid var(--line);background:#fdfefb;border-radius:8px;padding:17px 16px 16px 53px;min-height:81px;transition:all .2s var(--ease)}.starter.selected{border-color:#92ab85;background:#f2f6eb;box-shadow:0 0 0 1px #92ab8512}.starter:hover{transform:translateY(-2px);border-color:#92ab85;box-shadow:0 5px 15px #253f3110}.starter-icon{position:absolute;left:15px;top:19px;background:#e8eedf;color:#69805b;border-radius:6px;width:27px;height:27px;display:grid;place-items:center;font-size:18px}.starter:nth-child(2) .starter-icon{background:#ebe9f1;color:#807398}.starter:nth-child(3) .starter-icon{background:#f4eade;color:#a88b60}.starter strong{display:block;font-size:11px;font-weight:550;margin:3px 0 8px}.starter>span:not(.starter-icon){display:block;font-size:9px;color:#8a9383;line-height:1.5}.starter i{position:absolute;right:12px;top:13px;font-style:normal;color:#9eaa94;font-size:13px}.editor-card,.results-card{border:1px solid #dfe5dc;border-radius:9px;background:#fff;overflow:hidden;box-shadow:0 2px 4px #29432e03}.editor-top{display:flex;align-items:center;justify-content:space-between;padding:14px 18px;border-bottom:1px solid #edf0e9;font-size:10px}.editor-top>div{display:flex;align-items:center;gap:10px}.editor-top strong{font-size:11px;font-weight:500}.tab-dot{width:6px;height:6px;background:#93a17e;border-radius:50%}.language-pill{font-size:8px;letter-spacing:.7px;background:#f0f3eb;color:#839171;padding:4px 6px;border-radius:4px;margin-left:7px}.text-button{font-size:10px;color:#69825e;padding:4px}.text-button:hover{color:#244e37;text-decoration:underline;text-underline-offset:4px}.editor-body{position:relative;display:flex;min-height:155px;padding:23px 20px}.line-numbers{font:11px/26px ui-monospace,SFMono-Regular,Consolas,monospace;color:#b4bdae;width:32px;user-select:none}textarea{resize:vertical;border:0;background:transparent;color:#476c53;font:12px/26px ui-monospace,SFMono-Regular,Consolas,monospace;min-height:106px;width:100%;position:relative;z-index:1;padding:0;max-height:380px}textarea:focus{outline:0}textarea:focus-visible{outline:1px solid #98b48e;outline-offset:7px;border-radius:2px}.editor-watermark{position:absolute;right:32px;bottom:23px;font-size:65px;color:#f3f5ef;pointer-events:none}.editor-footer{display:flex;justify-content:space-between;align-items:center;background:#fcfdfa;border-top:1px solid #edf0e9;padding:11px 16px;gap:10px}.editor-footer>span{color:#94a089;font-size:9px}.editor-footer .small-dot{margin-right:6px}.editor-footer>div{display:flex;align-items:center;gap:16px}.shortcut-hint{font-size:9px;color:#a5ad9d}kbd{border:1px solid #e4e8dc;padding:2px 4px;font:9px inherit;border-radius:3px;background:#fafbf7}.results-card{margin-top:21px}.results-toolbar{display:flex;justify-content:space-between;border-bottom:1px solid var(--line);padding:0 14px;height:49px;align-items:center}.result-tabs{display:flex;height:100%;gap:20px}.result-tab{font-size:10px;padding:0 3px;color:#94a089;position:relative}.result-tab.active{color:#315740}.result-tab.active:after{content:'';position:absolute;height:2px;background:#70945c;bottom:0;left:0;right:0}.result-actions{display:flex;align-items:center;gap:15px;color:#8b9784;font-size:9px}.result-actions button{border:0;font-size:18px}#results{min-height:250px;max-height:420px;overflow:auto}.empty-state{text-align:center;padding:30px 20px 25px}.empty-art{position:relative;margin:auto auto 18px;background:#f0f4e9;border:1px solid #e7edde;border-radius:15px;width:57px;height:53px;transform:rotate(-5deg);display:grid;place-items:center}.empty-art>span{font-size:27px;color:#99ac84}.empty-art i{position:absolute;right:-8px;top:-8px;background:#fafcf7;color:#7b9766;border-radius:50%;width:23px;height:23px;font-style:normal;font-size:21px}.empty-state h3{font-size:14px;font-weight:500;letter-spacing:-.2px;margin:0 0 9px}.empty-state p{font-size:10px;line-height:1.9;color:#909b89;margin:0 0 12px}.result-footer{border-top:1px solid #edf0e9;display:flex;justify-content:space-between;padding:12px 16px;font-size:9px;color:#9aa48f;background:#fcfdfa}.result-footer .small-dot{margin-right:6px}.workspace-bottom{display:flex;justify-content:space-between;align-items:center;margin:20px 0;font-size:10px;color:#a0ab95}.page-footer{margin-top:42px;border-top:1px solid var(--line);padding-top:20px;display:flex;gap:13px;font-size:9px;color:#a0a995}.page-footer span:first-child{font-size:8px;letter-spacing:1.4px;font-weight:600;color:#7f8f74}.page-footer span:last-child{margin-left:auto}.toast{position:fixed;bottom:25px;left:calc(50% + 120px);transform:translate(-50%,20px);opacity:0;pointer-events:none;background:#214635;color:#f6f8ef;border:1px solid #41634b;box-shadow:0 8px 30px #16342720;padding:12px 20px;border-radius:9px;font-size:12px;transition:.25s var(--ease);z-index:30}.toast.visible{opacity:1;transform:translate(-50%,0)}dialog{border:1px solid #dbe2d2;border-radius:14px;box-shadow:0 20px 100px #0d2d3333;padding:32px;width:min(520px,calc(100% - 32px));color:#304536;background:#fbfdf8}dialog::backdrop{background:#152f2d66;backdrop-filter:blur(3px)}dialog[open]{animation:dialog-in .22s var(--ease)}.dialog-close{position:absolute;right:14px;top:12px;border:0;font-size:23px}dialog h2{font-size:23px;font-weight:500;letter-spacing:-.6px;margin:4px 0 16px}dialog p,dialog li{font-size:12px;line-height:1.8;color:#71806b}dialog ol{padding-left:18px}dialog li{margin:12px 0}dialog code{font-size:11px;background:#edf2e7;padding:3px 6px;border-radius:4px}dialog label{font-size:12px;display:block;margin:16px 0 8px}dialog input{width:100%;padding:11px;border:1px solid #cdd9c3;border-radius:7px;font:inherit;margin-bottom:16px;background:#fff;color:#294332}.command-list{display:grid;gap:7px;margin-top:20px}.command-list button{text-align:left;padding:13px;background:#eef3e8;border-radius:7px;font-size:12px}.command-list button:hover{background:#e0ead8}.collection-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:17px}.collection-card,.saved-card{border:1px solid var(--line);border-radius:10px;padding:24px;background:#fff;animation:fade-up .3s var(--ease)}.collection-card h2{font-size:19px;margin:16px 0 8px}.collection-card p{font-size:12px;color:#829079;line-height:1.7}.collection-card .starter-icon{position:static;display:grid}.collection-meta{font-size:10px;color:#879c79;margin:22px 0}.collection-card .button{width:100%}.saved-card{display:flex;justify-content:space-between;align-items:center;gap:20px;margin-bottom:12px}.saved-card strong{font-size:13px}.saved-card p{font-size:11px;color:#829079;max-width:550px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.saved-actions{display:flex;gap:12px}table{width:100%;border-collapse:collapse;text-align:left;font-size:11px;white-space:nowrap}th{font-size:9px;font-weight:500;color:#7f8f74;background:#f8faf5;position:sticky;top:0;z-index:1}th,td{padding:13px 18px;border-bottom:1px solid #edf0e8}td{color:#607257}td:first-child{color:#9aa78b;font-family:ui-monospace,monospace;font-size:10px}tbody tr{animation:fade-up .25s var(--ease) both}tbody tr:hover{background:#f6f9f1}.cell-tag{display:inline-block;background:#edf2e7;padding:4px 7px;border-radius:4px;font-size:10px;color:#728367}.json-output{font:11px/1.8 ui-monospace,monospace;margin:0;padding:20px;color:#50724d;white-space:pre-wrap;overflow-wrap:anywhere}.error-state{padding:35px;text-align:center}.error-state h3{font-size:16px;font-weight:500;color:#866448}.error-state p{font-size:12px;color:#8e8776;line-height:1.8}.loading-state{height:250px;display:grid;place-content:center;gap:15px;color:#839877;text-align:center;font-size:12px}.spinner{width:25px;height:25px;border:2px solid #e3e9dc;border-top-color:#6e9360;border-radius:50%;margin:auto;animation:spin .8s linear infinite}.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}.skip-link{position:fixed;top:-60px;left:250px;padding:12px;background:#fff;z-index:50}.skip-link:focus{top:10px}@keyframes spin{to{transform:rotate(360deg)}}@keyframes fade-up{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:translateY(0)}}@keyframes dialog-in{from{opacity:0;transform:translateY(8px) scale(.98)}to{opacity:1;transform:none}}@media(min-width:1550px){main{padding-top:58px}.editor-body{min-height:185px}#results{min-height:290px}}@media(max-width:1100px){.sidebar{width:205px;padding-inline:14px}.app-shell{margin-left:205px}main{padding:30px 25px}.topbar{padding-inline:25px}.starter{padding:16px 10px 16px 43px}.starter-icon{left:10px;width:25px}.starter strong{font-size:10px}.starter>span:not(.starter-icon){font-size:9px}.starter i{display:none}.section-heading>span{display:none}.preview-note button{display:none}.toast{left:calc(50% + 100px)}h1{font-size:29px}.collection-grid{grid-template-columns:1fr}.sidebar-guide{margin-top:70px}}@media(max-width:760px){.sidebar{position:static;width:100%;padding:16px;display:block}.brand{font-size:25px}.brand-mark{font-size:32px}.workspace-switch,.nav-label,.sidebar-guide,.sidebar-bottom,.profile{display:none}nav{display:flex;margin-top:18px;gap:7px}.nav-item{font-size:10px;padding:10px;flex:1;justify-content:center}.nav-item>span{font-size:16px}.nav-item small{display:none}.app-shell{margin-left:0}.topbar{height:52px;padding:0 18px}.topbar-right{gap:10px}.topbar-right .icon-button{display:none}main{padding:26px 18px 16px}.page-heading{align-items:flex-start}.page-heading .button{font-size:0;width:36px;min-width:36px;padding:8px}.page-heading .button span{font-size:20px}h1{font-size:26px;line-height:1.2}.page-heading p{font-size:11px}.eyebrow{font-size:8px}.preview-note{margin:20px 0 25px}.starter-grid{gap:7px}.starter{padding:12px 10px;min-height:115px}.starter-icon{position:static;margin-bottom:10px}.starter strong{font-size:10px;line-height:1.5;margin-bottom:0}.starter>span:not(.starter-icon){display:none}.editor-top{padding:12px}.language-pill{display:none}.editor-footer{padding:10px}.shortcut-hint{display:none}.editor-footer>span{font-size:8px}.editor-footer .button{font-size:10px;padding:9px 11px}.editor-body{padding:20px 12px}.line-numbers{width:25px}textarea{font-size:11px}.result-footer{font-size:8px;padding:11px 10px}.result-footer>span:last-child{display:none}.workspace-bottom>span{display:none}.workspace-bottom{justify-content:flex-end}.toast{left:50%;max-width:90%;width:max-content}.saved-card{align-items:flex-start;flex-direction:column}.saved-card p{max-width:250px}.page-footer{font-size:8px}.skip-link{left:10px}.result-actions{gap:5px}.result-tabs{gap:14px}}@media(prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms!important;transition-duration:.01ms!important;scroll-behavior:auto!important}}
+
+/* Readable secondary text and comfortable controls at standard zoom. */
+.page-heading p{font-size:13px;color:#687761}.section-heading>span,.preview-note p,.preview-note button{font-size:11px}.starter strong{font-size:12px}.starter>span:not(.starter-icon){font-size:11px;color:#6f7d66}.editor-top strong{font-size:12px}.text-button{font-size:11px}.editor-footer>span,.result-footer,.result-actions,.workspace-bottom{font-size:10px;color:#697b5e}.empty-state p{font-size:12px;color:#6c7c61}.empty-state h3{font-size:16px}.result-tab{font-size:11px;color:#6c7c61}.shortcut-hint{color:#6c7c61}.language-pill{color:#5c7150}.page-footer{color:#6d7e63}.line-numbers{color:#77866d}.collection-card p,.saved-card p{color:#67795d}.toast{pointer-events:auto}.toast button{margin-left:16px;text-decoration:underline;font-size:12px;color:#e5f0d6}.icon-button,.text-button,.result-tab{min-height:32px}
+@media(max-width:760px){.starter strong{font-size:11px}.page-heading p{font-size:12px}.preview-note p{font-size:11px}.editor-footer>span{font-size:9px}.result-footer{font-size:9px}.workspace-bottom{font-size:10px}.nav-item{min-height:44px}.text-button{min-height:40px}}
+
+@media(max-width:760px){.topbar-right .icon-button{display:inline-flex;align-items:center;font-size:10px}.separator{margin-inline:8px}.topbar{font-size:10px}.preview-badge{font-size:9px}}
+
+.walkthrough{margin-bottom:30px;padding:26px;background:linear-gradient(115deg,#edf3e5,#f9fbf5);border:1px solid #d4dfc9;border-radius:12px;scroll-margin-top:20px}.walkthrough h2{font-size:24px;font-weight:500;letter-spacing:-.65px;line-height:1.3;margin:12px 0}.walkthrough p{font-size:13px;line-height:1.8;color:#63765a;max-width:750px;margin:10px 0}.tour-intro{display:flex;align-items:center;justify-content:space-between;gap:40px}.tour-intro-action{display:flex;flex-direction:column;align-items:center;flex-shrink:0;gap:15px}.tour-emblem{font-size:45px;color:#76965d;display:block}.tour-intro-action small,.tour-instruction{font-size:11px;color:#677b5c}.tour-tags{display:flex;gap:18px;margin-top:17px;font-size:10px;color:#668052}.tour-tags span:before{content:'✓ ';color:#587847}.tour-top{display:flex;justify-content:space-between;align-items:center;gap:16px}.tour-progress{display:flex;gap:6px;margin:10px 0 20px}.tour-progress span{height:3px;flex:1;background:#dce5d3;border-radius:4px}.tour-progress .reached{background:#75995e;transition:background .25s}.walkthrough .tour-question{font-size:15px;color:#344e2d;font-weight:500}.tour-actions{display:flex;gap:12px;margin-top:20px;flex-wrap:wrap}.tour-instruction{display:block;margin-top:13px}.tour-insight{background:#fff;border-left:3px solid #87a86b;border-radius:4px;padding:14px 18px;margin:20px 0;animation:fade-up .3s ease}.tour-insight strong{font-size:12px;color:#4b6b3d}.tour-insight p{margin-bottom:0}.tour-complete{display:flex;gap:24px}.walkthrough .tour-scope{font-size:11px;color:#718065}.tour-actions button:disabled{opacity:.45}.walkthrough .button{font-size:12px;min-height:42px}
+@media(max-width:760px){.walkthrough{padding:19px}.tour-intro{display:block}.tour-intro-action{margin-top:20px;align-items:flex-start;gap:10px}.tour-intro-action .tour-emblem{display:none}.walkthrough h2{font-size:22px}.tour-top .eyebrow{font-size:8px}.tour-actions{gap:7px}.walkthrough .button{font-size:11px;padding:10px}.tour-complete{gap:12px}.tour-complete .tour-emblem{font-size:28px}}
+.skip-link:not(:focus){clip-path:inset(50%)}
+</style></head>
+<body>
+<a class="skip-link" href="#main">Skip to workspace</a>
+<aside class="sidebar">
+  <a class="brand" href="#" aria-label="Moirai home"><span class="brand-mark">m<span>✳</span></span> moirai</a>
+  <div class="workspace-switch"><span class="workspace-avatar">A</span><div><strong>Atlas research</strong><small>Sample workspace</small></div><span class="preview-dot" aria-label="Preview"></span></div>
+  <div class="nav-label">WORKSPACE</div>
+  <nav aria-label="Main navigation"><button class="nav-item active" data-page="query"><span>⌘</span> Query workspace</button><button class="nav-item" data-page="collections"><span>▦</span> Collections <small>3</small></button><button class="nav-item" data-page="saved"><span>◇</span> Saved queries <small id="saved-count">0</small></button></nav>
+  <div class="sidebar-guide"><div class="guide-symbol">↗</div><strong>A little guidance goes a long way.</strong><p>Start with a question. We’ll help you find a path through your data.</p><button id="open-guide">Start guided demo <span>→</span></button></div>
+  <button class="sidebar-bottom" id="shortcuts"><span>?</span> Help & shortcuts <kbd>?</kbd></button>
+  <div class="profile"><span class="profile-avatar">Y</span><div><strong>Your workspace</strong><small>Local preview</small></div></div>
+</aside>
+<div class="app-shell">
+<header class="topbar"><div><span class="breadcrumb">Workspace</span><span class="separator">/</span><strong id="page-crumb">Query workspace</strong></div><div class="topbar-right"><span class="preview-badge"><i></i> Sample data</span><button class="icon-button" id="command-button" aria-label="Open command menu">⌘ K</button></div></header>
+<main id="main" tabindex="-1">
+<section class="page-heading"><div><div class="eyebrow">YOUR DATA, CONNECTED</div><h1 id="page-title">A question. A clearer picture.</h1><p id="page-description">Explore records, follow connections, and find what matters.</p></div><button class="button secondary" id="new-query"><span>＋</span> New query</button></section>
+<div class="preview-note"><span class="note-icon">i</span><p>You’re exploring a sample workspace. Queries here use sample data; no live instance is connected.</p><button id="about-preview">About this preview <span>↗</span></button></div>
+<section id="query-page">
+<section id="walkthrough" class="walkthrough" aria-label="Guided demo"></section>
+<div class="section-heading"><h2>Start with your question</h2><span>Choose a starting point, then make it yours.</span></div>
+<div class="starter-grid" role="group" aria-label="Query starting points">
+<button class="starter selected" data-starter="records" aria-pressed="true"><span class="starter-icon">▤</span><strong>Explore records</strong><span>Find the details in your data</span><i>↗</i></button>
+<button class="starter" data-starter="connections" aria-pressed="false"><span class="starter-icon">⌘</span><strong>Follow connections</strong><span>See how ideas come together</span><i>↗</i></button>
+<button class="starter" data-starter="similar" aria-pressed="false"><span class="starter-icon">✳</span><strong>Find similar ideas</strong><span>Explore an exact-vector example</span><i>↗</i></button>
+</div>
+<section class="editor-card" aria-labelledby="editor-title">
+<div class="editor-top"><div><span class="tab-dot"></span><strong id="editor-title">Untitled query</strong><span class="language-pill" id="query-kind">RELATIONAL</span></div><button class="text-button" id="save-query">◇ Save query</button></div>
+<div class="editor-body"><div class="line-numbers" aria-hidden="true">1<br>2<br>3<br>4</div><label class="sr-only" for="query">Query</label><textarea id="query" spellcheck="false" autocapitalize="off" autocomplete="off" aria-describedby="query-hint">SELECT * FROM notes
+LIMIT 6</textarea><div class="editor-watermark" aria-hidden="true">✳</div></div>
+<div class="editor-footer"><span id="query-hint"><span class="small-dot"></span> Read-only sample · Up to 50 results</span><div><span class="shortcut-hint"><kbd>⌘</kbd> <kbd>↵</kbd> to run</span><button class="button primary" id="run-query"><span>▶</span> Run query</button></div></div>
+</section>
+<section class="results-card" aria-label="Query results" aria-busy="false">
+<div class="results-toolbar"><div class="result-tabs" role="group" aria-label="Result format"><button class="result-tab active" data-view="table" aria-pressed="true">▦ &nbsp; Table</button><button class="result-tab" data-view="json" aria-pressed="false">{ } &nbsp; JSON</button></div><div class="result-actions"><span id="result-count">Ready when you are</span><button class="icon-button" id="export-results" aria-label="Download results as JSON" disabled>↓</button></div></div>
+<div id="results" tabindex="0"><div class="empty-state"><div class="empty-art"><span>▤</span><i>✳</i></div><h3 id="results-title">Your next insight starts here.</h3><p>Run the starter query to explore the sample dataset.<br>Nothing here changes your data.</p><button class="text-button" id="run-example">Run this example <span>→</span></button></div></div>
+<div class="result-footer"><span id="result-status"><span class="small-dot"></span> Results appear here after you run a query</span><span>Sample workspace</span></div>
+</section>
+<div class="workspace-bottom"><span>✧ &nbsp; One workspace. More ways to explore.</span><button class="text-button" id="query-reference">View sample query guide <span>↗</span></button></div>
+</section>
+<section id="collections-page" hidden><div class="collection-grid" id="collections"></div></section>
+<section id="saved-page" hidden><div id="saved-list"></div></section>
+<footer class="page-footer"><span>MOIRAI</span><span>Built for connected thinking.</span><span>Local console preview</span></footer>
+</main></div>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<dialog id="modal"><form method="dialog"><button class="dialog-close icon-button" aria-label="Close dialog">×</button></form><div id="modal-content"></div></dialog>
+<script type="module">
+// Browser-only sample data. This module does not connect to a Moirai instance.
+const notes = Object.freeze([
+  { id: 'note:001', title: 'Designing for connected knowledge', category: 'Research', author: 'Alex Morgan', connections: 3 },
+  { id: 'note:002', title: 'The shape of a useful question', category: 'Ideas', author: 'Sam Rivera', connections: 1 },
+  { id: 'note:003', title: 'A field guide to retrieval', category: 'Engineering', author: 'Jordan Lee', connections: 1 },
+  { id: 'note:004', title: 'Finding patterns in small datasets', category: 'Research', author: 'Alex Morgan', connections: 1 },
+  { id: 'note:005', title: 'When context changes the answer', category: 'Ideas', author: 'Taylor Chen', connections: 0 },
+  { id: 'note:006', title: 'Making relationships visible', category: 'Design', author: 'Sam Rivera', connections: 1 },
+  { id: 'note:007', title: 'Exact search, explained simply', category: 'Engineering', author: 'Jordan Lee', connections: 1 },
+  { id: 'note:008', title: 'A quieter workspace for thinking', category: 'Design', author: 'Taylor Chen', connections: 0 },
+].map(Object.freeze));
+const embeddings = [[1,.2,.1],[.8,.4,.2],[.5,.1,.9],[.9,.3,.1],[.6,.7,.2],[.7,.5,.3],[.4,.1,1],[.2,.9,.3]];
+const edges = [
+  { source: 'note:001', target: 'note:002', relationship: 'inspires' },
+  { source: 'note:001', target: 'note:004', relationship: 'references' },
+  { source: 'note:001', target: 'note:006', relationship: 'explores' },
+  { source: 'note:003', target: 'note:007', relationship: 'references' },
+];
+const starters = Object.freeze({
+  records: { title: 'Explore records', kind: 'Relational', query: 'SELECT * FROM notes\nLIMIT 6' },
+  connections: { title: 'Follow connections', kind: 'Graph', query: "NEIGHBORS 'note:001'" },
+  similar: { title: 'Find similar ideas', kind: 'Exact vector', query: "SIMILAR 'note:001' TOP 5" },
+});
+class QueryError extends Error {}
+function limit(value, fallback) {
+  const number = value === undefined ? fallback : Number(value);
+  if (!Number.isInteger(number) || number < 1 || number > 50) throw new QueryError('Choose a result limit between 1 and 50.');
+  return number;
+}
+function cosine(a, b) {
+  const norm = values => Math.sqrt(values.reduce((sum, v) => sum + v * v, 0));
+  return a.reduce((sum, value, i) => sum + value * b[i], 0) / (norm(a) * norm(b));
+}
+function executeSample(input) {
+  if (typeof input !== 'string' || input.length > 4096) throw new QueryError('Keep your sample query under 4,096 characters.');
+  const query = input.trim().replace(/;$/, '').trim();
+  if (!query) throw new QueryError('Add a query first, or choose one of the three starting points above.');
+  const select = /^SELECT\s+\*\s+FROM\s+notes(?:\s+WHERE\s+(category|author|id)\s*=\s*'([^']{0,100})')?(?:\s+LIMIT\s+(\d+))?$/i.exec(query);
+  if (select) {
+    const [, key, value, count] = select;
+    return notes.filter(row => !key || row[key.toLowerCase()] === value).slice(0, limit(count, 50)).map(row => ({...row}));
+  }
+  const graph = /^NEIGHBORS\s+'(note:\d{3})'$/i.exec(query);
+  if (graph) {
+    if (!notes.some(row => row.id === graph[1])) throw new QueryError('That sample note does not exist. Try note:001 through note:008.');
+    return edges.filter(edge => edge.source === graph[1]).map(edge => ({id: edge.target, title: notes.find(row => row.id === edge.target).title, relationship: edge.relationship}));
+  }
+  const vector = /^SIMILAR\s+'(note:\d{3})'\s+TOP\s+(\d+)$/i.exec(query);
+  if (vector) {
+    const index = notes.findIndex(row => row.id === vector[1]);
+    if (index === -1) throw new QueryError('That sample note does not exist. Try note:001 through note:008.');
+    const count = limit(vector[2], 5);
+    return notes.map((row, i) => ({id: row.id, title: row.title, similarity: Number(cosine(embeddings[index], embeddings[i]).toFixed(4))}))
+      .filter(row => row.id !== vector[1]).sort((a, b) => b.similarity - a.similarity || a.id.localeCompare(b.id)).slice(0, count);
+  }
+  const combined = /^FIND NODE note WHERE category = '([^']{1,100})' SIMILAR TO '(note:\d{3})' CONNECTED TO '(note:\d{3})' LIMIT (\d+)$/i.exec(query);
+  if (combined) {
+    const [, category, source, connected, count] = combined;
+    const ranked = executeSample(`SIMILAR '${source}' TOP 50`);
+    const neighbors = new Set(executeSample(`NEIGHBORS '${connected}'`).map(row => row.id));
+    return ranked.filter(row => neighbors.has(row.id) && notes.find(note => note.id === row.id).category === category).slice(0, limit(count, 5));
+  }
+  throw new QueryError("This preview supports the starter and walkthrough queries and SELECT * FROM notes with an optional category, author, or id filter. Open the sample query guide for examples.");
+}
+function loadSaved(raw) {
+  try {
+    if (typeof raw !== 'string' || raw.length > 250000) return [];
+    const values = JSON.parse(raw);
+    if (!Array.isArray(values)) return [];
+    return values.filter(item => item && typeof item.id === 'string' && /^[a-z0-9-]{1,80}$/i.test(item.id) && typeof item.name === 'string' && item.name.trim().length > 0 && item.name.length <= 60 && typeof item.query === 'string' && item.query.length <= 4096).slice(0, 30);
+  } catch { return []; }
+}
+
+const $ = selector => document.querySelector(selector);
+const $$ = selector => [...document.querySelectorAll(selector)];
+const state = {page:'query', starter:'records', view:'table', rows:null, busy:false, saved:[], revision:0};
+try { state.saved = loadSaved(localStorage.getItem('moirai.console.saved.v1')); } catch {}
+const escape = value => String(value).replace(/[&<>"']/g, character => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[character]));
+let toastTimer;
+function toast(message, undo) { $('#toast').textContent=message; if(undo){const button=document.createElement('button');button.textContent='Undo';button.onclick=()=>{undo();$('#toast').classList.remove('visible');};$('#toast').append(button);} $('#toast').classList.add('visible'); clearTimeout(toastTimer); toastTimer=setTimeout(()=>$('#toast').classList.remove('visible'),3500); }
+function dialog(content) { $('#modal-content').innerHTML=content; if (!$('#modal').open) $('#modal').showModal(); }
+function closeDialog() { $('#modal').close(); }
+$('#modal').addEventListener('click', event => { if (event.target === $('#modal')) { const rect=event.target.getBoundingClientRect(); if(event.clientX<rect.left||event.clientX>rect.right||event.clientY<rect.top||event.clientY>rect.bottom) closeDialog(); }});
+function guide() { closeDialog(); startWalkthrough(); }
+function reference() { dialog(`<div class="eyebrow">SAMPLE QUERY GUIDE</div><h2>A few useful questions.</h2><p>The browser preview implements a small, read-only set of examples. It is not the complete Moirai query engine.</p><div class="command-list"><button data-example="all">Browse the notes<br><code>SELECT * FROM notes LIMIT 6</code></button><button data-example="filter">Focus on research<br><code>SELECT * FROM notes WHERE category = 'Research'</code></button><button data-example="graph">Follow a note’s outgoing links<br><code>NEIGHBORS 'note:001'</code></button><button data-example="vector">Compare sample embeddings<br><code>SIMILAR 'note:001' TOP 5</code></button></div><p>Filters support exact matches on category, author, or id. Vector examples compute cosine similarity from fixed sample vectors; no embeddings are generated.</p>`);
+const examples={all:starters.records.query,filter:"SELECT * FROM notes\nWHERE category = 'Research'\nLIMIT 6",graph:starters.connections.query,vector:starters.similar.query};
+$$('[data-example]').forEach(button=>button.onclick=()=>{const key=button.dataset.example; closeDialog();chooseStarter(key==='graph'?'connections':key==='vector'?'similar':'records');$('#query').value=examples[key];$('#query').focus();}); }
+function about() { dialog(`<div class="eyebrow">LOCAL CONSOLE PREVIEW</div><h2>A safe space to explore.</h2><p>This interface currently runs entirely in your browser with eight fictional notes, sample relationships, and fixed sample embeddings.</p><p>It does not connect to a live instance, report service health, change permissions, or operate backups. Live access still needs an authenticated backend integration.</p><p>Only queries you explicitly save are stored locally in this browser. Avoid saving credentials or sensitive text on a shared computer.</p><button class="button primary" id="about-done">Got it</button>`);$('#about-done').onclick=closeDialog; }
+function commands() { dialog(`<div class="eyebrow">QUICK ACTIONS</div><h2>Where would you like to go?</h2><div class="command-list"><button data-command="run">▶ Run current query <kbd>⌘ Enter</kbd></button><button data-command="new">＋ Start a new query</button><button data-command="saved">◇ Open saved queries</button><button data-command="guide">↗ Open sample query guide</button></div><p>Use Tab to move between actions. Press Escape to close.</p>`); $$('[data-command]').forEach(button=>button.onclick=()=>{closeDialog();({run:runQuery,new:newQuery,saved:()=>navigate('saved'),guide:reference})[button.dataset.command]();}); }
+function navigate(page) { state.page=page; $$('[data-page]').forEach(button=>{button.classList.toggle('active',button.dataset.page===page); if(button.dataset.page===page) button.setAttribute('aria-current','page');else button.removeAttribute('aria-current');}); for(const key of ['query','collections','saved']) $(`#${key}-page`).hidden=page!==key;
+const labels={query:['Query workspace','A question. A clearer picture.','Explore records, follow connections, and find what matters.'],collections:['Collections','Get to know your data.','Three perspectives on a small, connected sample dataset.'],saved:['Saved queries','Good questions, kept close.','Return to useful queries without starting from scratch.']}; const [crumb,title,description]=labels[page];$('#page-crumb').textContent=crumb;$('#page-title').textContent=title;$('#page-description').textContent=description; if(page==='saved')renderSaved(); }
+function clearResults() { state.rows=null; $('#export-results').disabled=true;$('#result-count').textContent='Ready when you are';$('#result-status').textContent='Results appear here after you run a query';$('#results').innerHTML='<div class="empty-state"><div class="empty-art"><span>▤</span><i>✳</i></div><h3 id="results-title">Your next insight starts here.</h3><p>Run your query to explore the sample dataset.<br>Nothing here changes your data.</p><button class="text-button" id="run-example">Run this example →</button></div>';$('#run-example').onclick=runQuery; }
+function chooseStarter(key) { if(state.busy)return; const previous=$('#query').value; const previousStarter=state.starter; const previousTitle=$('#editor-title').textContent; if(previous.trim()&&previous!==starters[key].query){toast('Query changed.',()=>{chooseStarter(previousStarter);$('#query').value=previous;$('#editor-title').textContent=previousTitle;state.revision++;clearResults();$('#query').focus();});} state.starter=key;state.revision++;navigate('query');$('#query').value=starters[key].query;$('#query-kind').textContent=starters[key].kind.toUpperCase();$('#editor-title').textContent='Untitled query';$$('[data-starter]').forEach(button=>{const chosen=button.dataset.starter===key;button.classList.toggle('selected',chosen);button.setAttribute('aria-pressed',String(chosen));});clearResults(); }
+function newQuery() { if(state.busy)return;const previous=$('#query').value;const previousStarter=state.starter;chooseStarter('records');$('#query').value='';$('#query').focus();if(previous.trim())toast('New query ready.',()=>{chooseStarter(previousStarter);$('#query').value=previous;state.revision++;$('#query').focus();}); }
+function renderResults() { if(!state.rows)return; if(state.view==='json'){ $('#results').innerHTML=`<pre class="json-output">${escape(JSON.stringify(state.rows,null,2))}</pre>`;return; }
+if(!state.rows.length){$('#results').innerHTML='<div class="empty-state"><div class="empty-art"><span>⌕</span></div><h3>No matches this time.</h3><p>Try another category or note, or remove your filter.<br>Your query ran successfully.</p><button class="text-button" id="reset-filter">Browse all notes →</button></div>';$('#reset-filter').onclick=()=>chooseStarter('records');return;}
+const keys=Object.keys(state.rows[0]);$('#results').innerHTML=`<table><caption class="sr-only">Sample query results</caption><thead><tr>${keys.map(key=>`<th scope="col">${escape(key.replaceAll('_',' '))}</th>`).join('')}</tr></thead><tbody>${state.rows.map((row,index)=>`<tr style="animation-delay:${Math.min(index*25,200)}ms">${keys.map(key=>`<td>${['category','relationship'].includes(key)?`<span class="cell-tag">${escape(row[key])}</span>`:escape(row[key])}</td>`).join('')}</tr>`).join('')}</tbody></table>`; }
+async function runQuery() { if(state.busy)return; navigate('query');state.busy=true;const query=$('#query').value;const revision=state.revision;$('#run-query').disabled=true;$('#run-query').textContent='Running…';$('#export-results').disabled=true;$('.results-card').setAttribute('aria-busy','true');$('#results').innerHTML='<div class="loading-state"><span class="spinner"></span>Reading the sample dataset…</div>';$('#result-count').textContent='Running';
+// Yield a paint before the synchronous, bounded sample evaluator.
+await new Promise(resolve=>requestAnimationFrame(()=>setTimeout(resolve,0)));
+try { state.rows=executeSample(query);renderResults();$('#result-count').textContent=`${state.rows.length} ${state.rows.length===1?'record':'records'}`;$('#result-status').textContent=state.revision===revision?'✓ Query complete · Sample data':'Query complete · Editor changed since this run';$('#export-results').disabled=false;observeWalkthrough(query);toast(`${state.rows.length} sample ${state.rows.length===1?'record':'records'} returned`); }
+catch(error){state.rows=null;$('#result-count').textContent='Needs a small adjustment';$('#result-status').textContent='No changes were made';$('#results').innerHTML=`<div class="error-state" role="alert"><h3>Let’s adjust that query.</h3><p>${escape(error.message)}</p><button class="button secondary" id="error-guide">Open sample query guide</button></div>`;$('#error-guide').onclick=reference;}
+finally{state.busy=false;$('#run-query').disabled=false;$('#run-query').innerHTML='<span>▶</span> Run query';$('.results-card').setAttribute('aria-busy','false');} }
+function persistSaved(next) { try{localStorage.setItem('moirai.console.saved.v1',JSON.stringify(next));state.saved=next;$('#saved-count').textContent=next.length;return true;}catch{toast('Browser storage is unavailable. Your query was not saved.');return false;} }
+function saveQuery() { if(!$('#query').value.trim()){toast('Add a query before saving.');$('#query').focus();return;} if($('#query').value.length>4096){toast('Keep saved queries under 4,096 characters.');return;}if(state.saved.length>=30){toast('You have 30 saved queries. Remove one to make room.');return;}
+dialog('<div class="eyebrow">KEEP A GOOD QUESTION</div><h2>Save this query.</h2><p>Give it a name you’ll recognize. Query text is saved in this browser only.</p><form id="save-form"><label for="saved-name">Query name</label><input id="saved-name" required maxlength="60" placeholder="e.g. Research notes" autocomplete="off"><button class="button primary" type="submit">Save query</button></form>');$('#saved-name').focus();$('#save-form').onsubmit=event=>{event.preventDefault();const name=$('#saved-name').value.trim();if(!name){$('#saved-name').setCustomValidity('Choose a name for your query.');$('#saved-name').reportValidity();return;}const item={id:crypto.randomUUID(),name,query:$('#query').value};if(persistSaved([...state.saved,item])){closeDialog();$('#editor-title').textContent=name;toast('Query saved in this browser.');}};$('#saved-name').oninput=event=>event.target.setCustomValidity(''); }
+function renderSaved(){const host=$('#saved-list');if(!state.saved.length){host.innerHTML='<div class="results-card empty-state"><div class="empty-art"><span>◇</span></div><h3>A home for your useful questions.</h3><p>Save a query from the workspace, and it will appear here.</p><button class="button primary" id="saved-start">Explore a query</button></div>';$('#saved-start').onclick=()=>navigate('query');return;}
+host.innerHTML=state.saved.map(item=>`<article class="saved-card"><div><strong>${escape(item.name)}</strong><p>${escape(item.query)}</p></div><div class="saved-actions"><button class="button secondary" data-open="${escape(item.id)}">Open query →</button><button class="text-button" data-delete="${escape(item.id)}" aria-label="Remove ${escape(item.name)}">Remove</button></div></article>`).join('');$$('[data-open]').forEach(button=>button.onclick=()=>{const item=state.saved.find(value=>value.id===button.dataset.open);chooseStarter(/^NEIGHBORS/i.test(item.query)?'connections':/^SIMILAR/i.test(item.query)?'similar':'records');$('#query').value=item.query;$('#editor-title').textContent=item.name;$('#query').focus();});$$('[data-delete]').forEach(button=>button.onclick=()=>{const previous=[...state.saved];if(persistSaved(state.saved.filter(item=>item.id!==button.dataset.delete))){renderSaved();toast('Query removed.');dialog('<h2>Query removed.</h2><p>The sample data is unchanged. You can undo this removal now.</p><button class="button primary" id="undo-remove">Undo removal</button>');$('#undo-remove').onclick=()=>{if(persistSaved(previous)){closeDialog();renderSaved();toast('Query restored.');}};}});}
+$('#collections').innerHTML=[['records','notes',`${notes.length} records`,'Titles, categories, and authors. A familiar starting point for exploring structured data.'],['connections','connections','4 sample relationships','Follow outgoing links between notes and discover the ideas they connect.'],['similar','embeddings','8 fixed sample vectors','Compare notes with exact cosine similarity. Embedding generation stays with you.']].map(([key,name,count,description])=>`<article class="collection-card"><span class="starter-icon">${key==='records'?'▤':key==='connections'?'⌘':'✳'}</span><h2>${name}</h2><p>${description}</p><div class="collection-meta">${count} · Sample data</div><button class="button secondary" data-browse="${key}">Explore collection →</button></article>`).join('');
+$$('[data-browse]').forEach(button=>button.onclick=()=>chooseStarter(button.dataset.browse));$$('[data-page]').forEach(button=>button.onclick=()=>navigate(button.dataset.page));$$('[data-starter]').forEach(button=>button.onclick=()=>chooseStarter(button.dataset.starter));$$('[data-view]').forEach(button=>button.onclick=()=>{state.view=button.dataset.view;$$('[data-view]').forEach(tab=>{tab.classList.toggle('active',tab===button);tab.setAttribute('aria-pressed',String(tab===button));});renderResults();});
+$('#query').addEventListener('input',()=>{state.revision++;if(state.rows)$('#result-status').textContent='Editor changed · Run again to update results';});
+$('#export-results').onclick=()=>{if(!state.rows)return;const url=URL.createObjectURL(new Blob([JSON.stringify({source:'moirai-browser-sample',rows:state.rows},null,2)],{type:'application/json'}));const link=document.createElement('a');link.href=url;link.download='moirai-sample-results.json';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);toast('Sample results exported as JSON.');};
+$('#run-query').onclick=runQuery;$('#run-example').onclick=runQuery;$('#save-query').onclick=saveQuery;$('#new-query').onclick=newQuery;$('#open-guide').onclick=guide;$('#query-reference').onclick=reference;$('#about-preview').onclick=about;$('#shortcuts').onclick=commands;$('#command-button').onclick=commands;$('.brand').onclick=event=>{event.preventDefault();navigate('query');};$('#saved-count').textContent=state.saved.length;
+document.addEventListener('keydown',event=>{const writing=['INPUT','TEXTAREA'].includes(document.activeElement.tagName);if((event.metaKey||event.ctrlKey)&&event.key.toLowerCase()==='k'){event.preventDefault();commands();}else if((event.metaKey||event.ctrlKey)&&event.key==='Enter'&&!$('#modal').open){event.preventDefault();runQuery();}else if(event.key==='?'&&!writing&&!$('#modal').open){event.preventDefault();commands();}});
+
+
+// The tour only advances after the current example actually evaluates.
+const journey = [
+  {
+    title: 'Find the facts first.', kind: 'Relational', starter: 'records',
+    question: 'You’re researching connected knowledge. Which notes are research?',
+    description: 'A relational query filters explicit facts, like category or author. Start with two research notes in the fictional Atlas notebook.',
+    query: "SELECT * FROM notes WHERE category = 'Research' LIMIT 6",
+    insight: 'Two notes match the Research category. Filtering gives you a precise starting point, but it does not tell you how those notes connect.',
+    count: 2,
+  },
+  {
+    title: 'Follow the context.', kind: 'Graph', starter: 'connections',
+    question: 'What does “Designing for connected knowledge” link to?',
+    description: 'Graph queries follow explicit relationships. Here, one note inspires an idea, references research, and explores a design approach.',
+    query: "NEIGHBORS 'note:001'",
+    insight: 'Three outgoing links reveal context across categories. These are explicit connections in the sample data, not similarity predictions.',
+    count: 3,
+  },
+  {
+    title: 'Look beyond exact words.', kind: 'Exact vector', starter: 'similar',
+    question: 'Which notes have similar sample embeddings?',
+    description: 'Vector search ranks numerical representations. This demo calculates exact cosine similarity using fixed, fictional vectors; it does not generate embeddings or call an AI service.',
+    query: "SIMILAR 'note:001' TOP 5",
+    insight: '“Finding patterns in small datasets” ranks first. The score measures similarity between sample vectors, not factual accuracy or model confidence.',
+    count: 5,
+  },
+  {
+    title: 'Bring the answers together.', kind: 'Unified', starter: 'similar',
+    question: 'Which connected research note is most similar to our starting note?',
+    description: 'Combine a fact filter, an explicit connection, and a similarity ranking. This is the use case: exploring structured facts and connected knowledge together.',
+    query: "FIND NODE note WHERE category = 'Research' SIMILAR TO 'note:001' CONNECTED TO 'note:001' LIMIT 5",
+    insight: 'One note satisfies all three conditions: “Finding patterns in small datasets.” You have narrowed the answer using facts, relationships, and similarity.',
+    count: 1,
+  },
+];
+let tour = { index: -1, passed: false, complete: false };
+function showWalkthrough() {
+  const focused = $('#walkthrough').contains(document.activeElement) ? document.activeElement.id : null;
+  renderWalkthrough();
+  if (focused) {
+    let target = document.getElementById(focused);
+    if (!target || target.disabled) target = $('#walkthrough h2');
+    if (target) {
+      if (target.tagName === 'H2') target.tabIndex = -1;
+      target.focus({preventScroll:true});
+    }
+  }
+}
+function renderWalkthrough() {
+  const host = $('#walkthrough');
+  if (tour.complete) {
+    host.innerHTML = `<div class="tour-complete"><span class="tour-emblem">✓</span><div><div class="eyebrow">WALKTHROUGH COMPLETE</div><h2>One dataset. Four ways to ask.</h2><p>You filtered facts, followed relationships, compared vectors, and combined all three. Moirai’s use case is a small knowledge or retrieval workload that needs these perspectives together.</p><p class="tour-scope">This browser demo illustrates the concepts with dummy data. The Rust server and its storage, authentication, and durability behavior are not running here.</p><div class="tour-actions"><button class="button primary" id="tour-explore">Explore on your own →</button><button class="text-button" id="tour-replay">Replay walkthrough</button></div></div></div>`;
+    $('#tour-explore').onclick = () => { tour={index:-1,passed:false,complete:false};showWalkthrough();$('#query').focus(); };
+    $('#tour-replay').onclick = startWalkthrough;
+    return;
+  }
+  if (tour.index < 0) {
+    host.innerHTML = `<div class="tour-intro"><div><div class="eyebrow">TRY MOIRAI · ABOUT 3 MINUTES</div><h2>A notebook full of ideas.<br>Find the ones that belong together.</h2><p>Play the role of a researcher exploring eight fictional notes. See how facts, connections, and vector similarity answer different questions—then combine them.</p><div class="tour-tags"><span>No account</span><span>No installation</span><span>No real data</span></div></div><div class="tour-intro-action"><span class="tour-emblem">✳</span><button class="button primary" id="tour-start">Start walkthrough →</button><small>Four steps. No query syntax needed.</small></div></div>`;
+    $('#tour-start').onclick=startWalkthrough;
+    return;
+  }
+  const step = journey[tour.index];
+  host.innerHTML = `<div class="tour-top"><span class="eyebrow">STEP ${tour.index+1} OF ${journey.length} · ${step.kind.toUpperCase()}</span><button class="text-button" id="tour-exit">Exit walkthrough</button></div><div class="tour-progress" aria-label="Step ${tour.index+1} of ${journey.length}">${journey.map((_,i)=>`<span class="${i<=tour.index?'reached':''}"></span>`).join('')}</div><h2>${step.title}</h2><p class="tour-question">${step.question}</p><p>${step.description}</p>${tour.passed?`<div class="tour-insight" role="status"><strong>What you found</strong><p>${step.insight}</p></div>`:''}<div class="tour-actions"><button class="button secondary" id="tour-back" ${tour.index===0?'disabled':''}>← Back</button><button class="button ${tour.passed?'secondary':'primary'}" id="tour-run">${tour.passed?'Run example again':'Run this example'} <span>▶</span></button><button class="button primary" id="tour-next" ${tour.passed?'':'disabled'}>${tour.index===journey.length-1?'Finish walkthrough':'Next step'} →</button></div>${tour.passed?'':'<small class="tour-instruction">Run the example to see what it finds. You can inspect the results below.</small>'}`;
+  $('#tour-exit').onclick=()=>{tour={index:-1,passed:false,complete:false};showWalkthrough();};
+  $('#tour-back').onclick=()=>loadTourStep(tour.index-1);
+  $('#tour-run').onclick=async()=>{loadTourQuery();await runQuery();};
+  $('#tour-next').onclick=()=>{if(!tour.passed)return;if(tour.index===journey.length-1){tour.complete=true;showWalkthrough();}else loadTourStep(tour.index+1);};
+}
+function loadTourQuery() {
+  const step=journey[tour.index];
+  chooseStarter(step.starter);
+  $('#query').value=step.query;
+  $('#query-kind').textContent=step.kind.toUpperCase();
+  $('#editor-title').textContent=step.title.replace(/\.$/,'');
+  state.view='table';
+  $$('[data-view]').forEach(button=>{button.classList.toggle('active',button.dataset.view==='table');button.setAttribute('aria-pressed',String(button.dataset.view==='table'));});
+}
+function loadTourStep(index) {
+  if(state.busy)return;
+  tour={index,passed:false,complete:false};
+  loadTourQuery();showWalkthrough();
+}
+function startWalkthrough() {
+  if(state.busy)return;
+  navigate('query');loadTourStep(0);
+  $('#walkthrough').scrollIntoView({behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'instant':'smooth',block:'start'});
+}
+function observeWalkthrough(query) {
+  if(tour.index<0||tour.complete)return;
+  const step=journey[tour.index];
+  if(query===step.query && state.rows.length===step.count){tour.passed=true;showWalkthrough();}
+}
+showWalkthrough();
+
+</script>
+</body></html>

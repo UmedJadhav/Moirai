@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#193c36"><meta name="description" content="Try Moirai: a guided, no-install demo of relational, graph, and exact-vector queries with fictional data."><title>Moirai · Interactive demo</title><link rel="stylesheet" href="styles.css"></head>
+<body>
+<a class="skip-link" href="#main">Skip to workspace</a>
+<aside class="sidebar">
+  <a class="brand" href="#" aria-label="Moirai home"><span class="brand-mark">m<span>✳</span></span> moirai</a>
+  <div class="workspace-switch"><span class="workspace-avatar">A</span><div><strong>Atlas research</strong><small>Sample workspace</small></div><span class="preview-dot" aria-label="Preview"></span></div>
+  <div class="nav-label">WORKSPACE</div>
+  <nav aria-label="Main navigation"><button class="nav-item active" data-page="query"><span>⌘</span> Query workspace</button><button class="nav-item" data-page="collections"><span>▦</span> Collections <small>3</small></button><button class="nav-item" data-page="saved"><span>◇</span> Saved queries <small id="saved-count">0</small></button></nav>
+  <div class="sidebar-guide"><div class="guide-symbol">↗</div><strong>A little guidance goes a long way.</strong><p>Start with a question. We’ll help you find a path through your data.</p><button id="open-guide">Start guided demo <span>→</span></button></div>
+  <button class="sidebar-bottom" id="shortcuts"><span>?</span> Help & shortcuts <kbd>?</kbd></button>
+  <div class="profile"><span class="profile-avatar">Y</span><div><strong>Your workspace</strong><small>Local preview</small></div></div>
+</aside>
+<div class="app-shell">
+<header class="topbar"><div><span class="breadcrumb">Workspace</span><span class="separator">/</span><strong id="page-crumb">Query workspace</strong></div><div class="topbar-right"><span class="preview-badge"><i></i> Sample data</span><button class="icon-button" id="command-button" aria-label="Open command menu">⌘ K</button></div></header>
+<main id="main" tabindex="-1">
+<section class="page-heading"><div><div class="eyebrow">YOUR DATA, CONNECTED</div><h1 id="page-title">A question. A clearer picture.</h1><p id="page-description">Explore records, follow connections, and find what matters.</p></div><button class="button secondary" id="new-query"><span>＋</span> New query</button></section>
+<div class="preview-note"><span class="note-icon">i</span><p>You’re exploring a sample workspace. Queries here use sample data; no live instance is connected.</p><button id="about-preview">About this preview <span>↗</span></button></div>
+<section id="query-page">
+<section id="walkthrough" class="walkthrough" aria-label="Guided demo"></section>
+<div class="section-heading"><h2>Start with your question</h2><span>Choose a starting point, then make it yours.</span></div>
+<div class="starter-grid" role="group" aria-label="Query starting points">
+<button class="starter selected" data-starter="records" aria-pressed="true"><span class="starter-icon">▤</span><strong>Explore records</strong><span>Find the details in your data</span><i>↗</i></button>
+<button class="starter" data-starter="connections" aria-pressed="false"><span class="starter-icon">⌘</span><strong>Follow connections</strong><span>See how ideas come together</span><i>↗</i></button>
+<button class="starter" data-starter="similar" aria-pressed="false"><span class="starter-icon">✳</span><strong>Find similar ideas</strong><span>Explore an exact-vector example</span><i>↗</i></button>
+</div>
+<section class="editor-card" aria-labelledby="editor-title">
+<div class="editor-top"><div><span class="tab-dot"></span><strong id="editor-title">Untitled query</strong><span class="language-pill" id="query-kind">RELATIONAL</span></div><button class="text-button" id="save-query">◇ Save query</button></div>
+<div class="editor-body"><div class="line-numbers" aria-hidden="true">1<br>2<br>3<br>4</div><label class="sr-only" for="query">Query</label><textarea id="query" spellcheck="false" autocapitalize="off" autocomplete="off" aria-describedby="query-hint">SELECT * FROM notes
+LIMIT 6</textarea><div class="editor-watermark" aria-hidden="true">✳</div></div>
+<div class="editor-footer"><span id="query-hint"><span class="small-dot"></span> Read-only sample · Up to 50 results</span><div><span class="shortcut-hint"><kbd>⌘</kbd> <kbd>↵</kbd> to run</span><button class="button primary" id="run-query"><span>▶</span> Run query</button></div></div>
+</section>
+<section class="results-card" aria-label="Query results" aria-busy="false">
+<div class="results-toolbar"><div class="result-tabs" role="group" aria-label="Result format"><button class="result-tab active" data-view="table" aria-pressed="true">▦ &nbsp; Table</button><button class="result-tab" data-view="json" aria-pressed="false">{ } &nbsp; JSON</button></div><div class="result-actions"><span id="result-count">Ready when you are</span><button class="icon-button" id="export-results" aria-label="Download results as JSON" disabled>↓</button></div></div>
+<div id="results" tabindex="0"><div class="empty-state"><div class="empty-art"><span>▤</span><i>✳</i></div><h3 id="results-title">Your next insight starts here.</h3><p>Run the starter query to explore the sample dataset.<br>Nothing here changes your data.</p><button class="text-button" id="run-example">Run this example <span>→</span></button></div></div>
+<div class="result-footer"><span id="result-status"><span class="small-dot"></span> Results appear here after you run a query</span><span>Sample workspace</span></div>
+</section>
+<div class="workspace-bottom"><span>✧ &nbsp; One workspace. More ways to explore.</span><button class="text-button" id="query-reference">View sample query guide <span>↗</span></button></div>
+</section>
+<section id="collections-page" hidden><div class="collection-grid" id="collections"></div></section>
+<section id="saved-page" hidden><div id="saved-list"></div></section>
+<footer class="page-footer"><span>MOIRAI</span><span>Built for connected thinking.</span><span>Local console preview</span></footer>
+</main></div>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<dialog id="modal"><form method="dialog"><button class="dialog-close icon-button" aria-label="Close dialog">×</button></form><div id="modal-content"></div></dialog>
+<script type="module" src="app.js"></script>
+</body></html>
