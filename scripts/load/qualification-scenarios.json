@@ -1,0 +1,109 @@
+{
+  "schema_version": 1,
+  "scenarios": [
+    {
+      "name": "normal",
+      "duration_seconds": 3600,
+      "rate_per_second": 400,
+      "concurrency": 16,
+      "read_percent": 80,
+      "write_percent": 15,
+      "analytical_percent": 5,
+      "slow_peer_connections": 0,
+      "connection_cycles": 0,
+      "maintenance": "none",
+      "restart_mode": "none"
+    },
+    {
+      "name": "saturation",
+      "duration_seconds": 600,
+      "rate_per_second": 800,
+      "concurrency": 128,
+      "read_percent": 80,
+      "write_percent": 15,
+      "analytical_percent": 5,
+      "slow_peer_connections": 0,
+      "connection_cycles": 0,
+      "maintenance": "none",
+      "restart_mode": "none"
+    },
+    {
+      "name": "slow_peer",
+      "duration_seconds": 600,
+      "rate_per_second": 400,
+      "concurrency": 64,
+      "read_percent": 80,
+      "write_percent": 15,
+      "analytical_percent": 5,
+      "slow_peer_connections": 16,
+      "connection_cycles": 0,
+      "maintenance": "none",
+      "restart_mode": "none"
+    },
+    {
+      "name": "connection_churn",
+      "duration_seconds": 600,
+      "rate_per_second": 400,
+      "concurrency": 64,
+      "read_percent": 80,
+      "write_percent": 15,
+      "analytical_percent": 5,
+      "slow_peer_connections": 0,
+      "connection_cycles": 10000,
+      "maintenance": "none",
+      "restart_mode": "none"
+    },
+    {
+      "name": "snapshot",
+      "duration_seconds": 600,
+      "rate_per_second": 400,
+      "concurrency": 16,
+      "read_percent": 80,
+      "write_percent": 15,
+      "analytical_percent": 5,
+      "slow_peer_connections": 0,
+      "connection_cycles": 0,
+      "maintenance": "snapshot",
+      "restart_mode": "none"
+    },
+    {
+      "name": "backup",
+      "duration_seconds": 600,
+      "rate_per_second": 400,
+      "concurrency": 16,
+      "read_percent": 80,
+      "write_percent": 15,
+      "analytical_percent": 5,
+      "slow_peer_connections": 0,
+      "connection_cycles": 0,
+      "maintenance": "backup",
+      "restart_mode": "none"
+    },
+    {
+      "name": "restart",
+      "duration_seconds": 300,
+      "rate_per_second": 400,
+      "concurrency": 16,
+      "read_percent": 80,
+      "write_percent": 15,
+      "analytical_percent": 5,
+      "slow_peer_connections": 0,
+      "connection_cycles": 0,
+      "maintenance": "none",
+      "restart_mode": "graceful"
+    },
+    {
+      "name": "recovery",
+      "duration_seconds": 300,
+      "rate_per_second": 100,
+      "concurrency": 16,
+      "read_percent": 80,
+      "write_percent": 15,
+      "analytical_percent": 5,
+      "slow_peer_connections": 0,
+      "connection_cycles": 0,
+      "maintenance": "none",
+      "restart_mode": "unclean"
+    }
+  ]
+}

@@ -1,0 +1,860 @@
+{
+  "schema_version": 2,
+  "kind": "moirai-capacity-catalog",
+  "required_coverage": [
+    "activity:backup",
+    "activity:cancellation",
+    "activity:drain",
+    "activity:recovery",
+    "activity:restart",
+    "activity:snapshot",
+    "activity:validation",
+    "dataset:graph",
+    "dataset:relational",
+    "dataset:unified",
+    "dataset:vector",
+    "endurance:boundary",
+    "endurance:normal",
+    "limit:request",
+    "limit:response",
+    "limit:result",
+    "limit:transaction",
+    "limit:traversal",
+    "limit:vector",
+    "load:idle",
+    "load:overload",
+    "load:saturation",
+    "load:sustained",
+    "operation:backup",
+    "operation:index_rebuild",
+    "operation:open",
+    "operation:recovery",
+    "operation:restore",
+    "operation:snapshot",
+    "operation:validation",
+    "quality:approximate_search"
+  ],
+  "conditional_coverage": {
+    "spatial": [
+      "dataset:spatial"
+    ]
+  },
+  "scenarios": [
+    {
+      "id": "relational-capacity-sweep",
+      "adapter": "site",
+      "coverage": [
+        "dataset:relational",
+        "operation:open",
+        "operation:validation",
+        "operation:snapshot",
+        "operation:recovery",
+        "operation:backup",
+        "operation:restore",
+        "operation:index_rebuild",
+        "load:idle",
+        "load:sustained",
+        "load:saturation",
+        "load:overload",
+        "activity:snapshot",
+        "activity:backup",
+        "activity:validation",
+        "activity:cancellation",
+        "activity:drain",
+        "activity:restart",
+        "activity:recovery",
+        "endurance:normal",
+        "endurance:boundary",
+        "limit:request",
+        "limit:transaction",
+        "limit:result",
+        "limit:response"
+      ],
+      "required_metrics": [
+        "requests.offered",
+        "requests.admitted",
+        "requests.succeeded",
+        "requests.rejected",
+        "requests.failed",
+        "latency.p50",
+        "latency.p95",
+        "latency.p99",
+        "latency.maximum",
+        "resource.cpu.maximum",
+        "resource.rss.start",
+        "resource.rss.end",
+        "resource.rss.maximum",
+        "resource.file_descriptors.start",
+        "resource.file_descriptors.end",
+        "resource.file_descriptors.maximum",
+        "resource.threads.start",
+        "resource.threads.end",
+        "resource.threads.maximum",
+        "resource.queue.maximum",
+        "resource.wal.maximum",
+        "resource.storage.start",
+        "resource.storage.end",
+        "synchronization.p99",
+        "correctness.acknowledged_write_loss",
+        "correctness.partial_transactions",
+        "correctness.silent_truncations",
+        "correctness.orphaned_work",
+        "operation.open",
+        "operation.validation",
+        "operation.snapshot",
+        "operation.recovery",
+        "operation.backup",
+        "operation.restore",
+        "operation.index_rebuild"
+      ],
+      "assertions": [
+        {
+          "metric": "correctness.acknowledged_write_loss",
+          "comparison": "equal",
+          "threshold": 0
+        },
+        {
+          "metric": "correctness.partial_transactions",
+          "comparison": "equal",
+          "threshold": 0
+        },
+        {
+          "metric": "correctness.silent_truncations",
+          "comparison": "equal",
+          "threshold": 0
+        },
+        {
+          "metric": "correctness.orphaned_work",
+          "comparison": "equal",
+          "threshold": 0
+        },
+        {
+          "metric": "operation.recovery",
+          "comparison": "at_most",
+          "threshold": 120000
+        },
+        {
+          "metric": "operation.backup",
+          "comparison": "at_most",
+          "threshold": 600000
+        },
+        {
+          "metric": "operation.restore",
+          "comparison": "at_most",
+          "threshold": 1800000
+        },
+        {
+          "metric": "resource.queue.maximum",
+          "comparison": "equal",
+          "threshold": 0
+        },
+        {
+          "metric": "latency.p99",
+          "comparison": "at_most",
+          "threshold": 500000
+        }
+      ],
+      "workload": {
+        "duration_seconds": 3600,
+        "dataset_seed": 72001,
+        "dataset_size_sweep_bytes": [
+          1048576,
+          67108864,
+          268435456,
+          536870912
+        ],
+        "cache_states": [
+          "cold",
+          "warm"
+        ],
+        "offered_rate_sweep_per_second": [
+          1,
+          100,
+          400,
+          800
+        ],
+        "concurrency_sweep": [
+          1,
+          16,
+          64,
+          128
+        ],
+        "endurance_windows": [
+          {
+            "name": "normal",
+            "seconds": 3600
+          },
+          {
+            "name": "boundary",
+            "seconds": 3600
+          }
+        ],
+        "maintenance": [
+          "snapshot",
+          "backup",
+          "validation",
+          "cancellation",
+          "drain",
+          "restart",
+          "recovery"
+        ],
+        "record_shape": "representative_relational",
+        "maximum_request_bytes": 1048576,
+        "maximum_transaction_bytes": 8388608,
+        "maximum_result_items": 1000,
+        "maximum_response_bytes": 16777216
+      }
+    },
+    {
+      "id": "vector-capacity-sweep",
+      "adapter": "site",
+      "coverage": [
+        "dataset:vector",
+        "operation:open",
+        "operation:validation",
+        "operation:snapshot",
+        "operation:recovery",
+        "operation:backup",
+        "operation:restore",
+        "operation:index_rebuild",
+        "load:idle",
+        "load:sustained",
+        "load:saturation",
+        "load:overload",
+        "activity:snapshot",
+        "activity:backup",
+        "activity:validation",
+        "activity:cancellation",
+        "activity:drain",
+        "activity:restart",
+        "activity:recovery",
+        "endurance:normal",
+        "endurance:boundary",
+        "limit:vector",
+        "quality:approximate_search"
+      ],
+      "required_metrics": [
+        "requests.offered",
+        "requests.admitted",
+        "requests.succeeded",
+        "requests.rejected",
+        "requests.failed",
+        "latency.p50",
+        "latency.p95",
+        "latency.p99",
+        "latency.maximum",
+        "resource.cpu.maximum",
+        "resource.rss.start",
+        "resource.rss.end",
+        "resource.rss.maximum",
+        "resource.file_descriptors.start",
+        "resource.file_descriptors.end",
+        "resource.file_descriptors.maximum",
+        "resource.threads.start",
+        "resource.threads.end",
+        "resource.threads.maximum",
+        "resource.queue.maximum",
+        "resource.wal.maximum",
+        "resource.storage.start",
+        "resource.storage.end",
+        "synchronization.p99",
+        "correctness.acknowledged_write_loss",
+        "correctness.partial_transactions",
+        "correctness.silent_truncations",
+        "correctness.orphaned_work",
+        "operation.open",
+        "operation.validation",
+        "operation.snapshot",
+        "operation.recovery",
+        "operation.backup",
+        "operation.restore",
+        "operation.index_rebuild",
+        "quality.recall"
+      ],
+      "assertions": [
+        {
+          "metric": "correctness.acknowledged_write_loss",
+          "comparison": "equal",
+          "threshold": 0
+        },
+        {
+          "metric": "correctness.partial_transactions",
+          "comparison": "equal",
+          "threshold": 0
+        },
+        {
+          "metric": "correctness.silent_truncations",
+          "comparison": "equal",
+          "threshold": 0
+        },
+        {
+          "metric": "correctness.orphaned_work",
+          "comparison": "equal",
+          "threshold": 0
+        },
+        {
+          "metric": "operation.recovery",
+          "comparison": "at_most",
+          "threshold": 120000
+        },
+        {
+          "metric": "operation.backup",
+          "comparison": "at_most",
+          "threshold": 600000
+        },
+        {
+          "metric": "operation.restore",
+          "comparison": "at_most",
+          "threshold": 1800000
+        },
+        {
+          "metric": "resource.queue.maximum",
+          "comparison": "equal",
+          "threshold": 0
+        },
+        {
+          "metric": "latency.p99",
+          "comparison": "at_most",
+          "threshold": 2000000
+        },
+        {
+          "metric": "quality.recall",
+          "comparison": "at_least",
+          "threshold": 0.95
+        }
+      ],
+      "workload": {
+        "duration_seconds": 3600,
+        "dataset_seed": 72002,
+        "dataset_size_sweep_bytes": [
+          1048576,
+          67108864,
+          268435456,
+          536870912
+        ],
+        "cache_states": [
+          "cold",
+          "warm"
+        ],
+        "offered_rate_sweep_per_second": [
+          1,
+          100,
+          400,
+          800
+        ],
+        "concurrency_sweep": [
+          1,
+          16,
+          64,
+          128
+        ],
+        "endurance_windows": [
+          {
+            "name": "normal",
+            "seconds": 3600
+          },
+          {
+            "name": "boundary",
+            "seconds": 3600
+          }
+        ],
+        "maintenance": [
+          "snapshot",
+          "backup",
+          "validation",
+          "cancellation",
+          "drain",
+          "restart",
+          "recovery"
+        ],
+        "vector_count": 250000,
+        "vector_dimensions": [
+          128,
+          4096
+        ],
+        "neighbor_count": 100,
+        "exact_quality_baseline": true
+      }
+    },
+    {
+      "id": "graph-capacity-sweep",
+      "adapter": "site",
+      "coverage": [
+        "dataset:graph",
+        "operation:open",
+        "operation:validation",
+        "operation:snapshot",
+        "operation:recovery",
+        "operation:backup",
+        "operation:restore",
+        "operation:index_rebuild",
+        "load:idle",
+        "load:sustained",
+        "load:saturation",
+        "load:overload",
+        "activity:snapshot",
+        "activity:backup",
+        "activity:validation",
+        "activity:cancellation",
+        "activity:drain",
+        "activity:restart",
+        "activity:recovery",
+        "endurance:normal",
+        "endurance:boundary",
+        "limit:traversal"
+      ],
+      "required_metrics": [
+        "requests.offered",
+        "requests.admitted",
+        "requests.succeeded",
+        "requests.rejected",
+        "requests.failed",
+        "latency.p50",
+        "latency.p95",
+        "latency.p99",
+        "latency.maximum",
+        "resource.cpu.maximum",
+        "resource.rss.start",
+        "resource.rss.end",
+        "resource.rss.maximum",
+        "resource.file_descriptors.start",
+        "resource.file_descriptors.end",
+        "resource.file_descriptors.maximum",
+        "resource.threads.start",
+        "resource.threads.end",
+        "resource.threads.maximum",
+        "resource.queue.maximum",
+        "resource.wal.maximum",
+        "resource.storage.start",
+        "resource.storage.end",
+        "synchronization.p99",
+        "correctness.acknowledged_write_loss",
+        "correctness.partial_transactions",
+        "correctness.silent_truncations",
+        "correctness.orphaned_work",
+        "operation.open",
+        "operation.validation",
+        "operation.snapshot",
+        "operation.recovery",
+        "operation.backup",
+        "operation.restore",
+        "operation.index_rebuild"
+      ],
+      "assertions": [
+        {
+          "metric": "correctness.acknowledged_write_loss",
+          "comparison": "equal",
+          "threshold": 0
+        },
+        {
+          "metric": "correctness.partial_transactions",
+          "comparison": "equal",
+          "threshold": 0
+        },
+        {
+          "metric": "correctness.silent_truncations",
+          "comparison": "equal",
+          "threshold": 0
+        },
+        {
+          "metric": "correctness.orphaned_work",
+          "comparison": "equal",
+          "threshold": 0
+        },
+        {
+          "metric": "operation.recovery",
+          "comparison": "at_most",
+          "threshold": 120000
+        },
+        {
+          "metric": "operation.backup",
+          "comparison": "at_most",
+          "threshold": 600000
+        },
+        {
+          "metric": "operation.restore",
+          "comparison": "at_most",
+          "threshold": 1800000
+        },
+        {
+          "metric": "resource.queue.maximum",
+          "comparison": "equal",
+          "threshold": 0
+        },
+        {
+          "metric": "latency.p99",
+          "comparison": "at_most",
+          "threshold": 200000
+        }
+      ],
+      "workload": {
+        "duration_seconds": 3600,
+        "dataset_seed": 72003,
+        "dataset_size_sweep_bytes": [
+          1048576,
+          67108864,
+          268435456,
+          536870912
+        ],
+        "cache_states": [
+          "cold",
+          "warm"
+        ],
+        "offered_rate_sweep_per_second": [
+          1,
+          100,
+          400,
+          800
+        ],
+        "concurrency_sweep": [
+          1,
+          16,
+          64,
+          128
+        ],
+        "endurance_windows": [
+          {
+            "name": "normal",
+            "seconds": 3600
+          },
+          {
+            "name": "boundary",
+            "seconds": 3600
+          }
+        ],
+        "maintenance": [
+          "snapshot",
+          "backup",
+          "validation",
+          "cancellation",
+          "drain",
+          "restart",
+          "recovery"
+        ],
+        "graph_entities": 250000,
+        "graph_edges": 1000000,
+        "traversal_depth": 32,
+        "result_limit": 100
+      }
+    },
+    {
+      "id": "unified-capacity-sweep",
+      "adapter": "site",
+      "coverage": [
+        "dataset:unified",
+        "operation:open",
+        "operation:validation",
+        "operation:snapshot",
+        "operation:recovery",
+        "operation:backup",
+        "operation:restore",
+        "operation:index_rebuild",
+        "load:idle",
+        "load:sustained",
+        "load:saturation",
+        "load:overload",
+        "activity:snapshot",
+        "activity:backup",
+        "activity:validation",
+        "activity:cancellation",
+        "activity:drain",
+        "activity:restart",
+        "activity:recovery",
+        "endurance:normal",
+        "endurance:boundary"
+      ],
+      "required_metrics": [
+        "requests.offered",
+        "requests.admitted",
+        "requests.succeeded",
+        "requests.rejected",
+        "requests.failed",
+        "latency.p50",
+        "latency.p95",
+        "latency.p99",
+        "latency.maximum",
+        "resource.cpu.maximum",
+        "resource.rss.start",
+        "resource.rss.end",
+        "resource.rss.maximum",
+        "resource.file_descriptors.start",
+        "resource.file_descriptors.end",
+        "resource.file_descriptors.maximum",
+        "resource.threads.start",
+        "resource.threads.end",
+        "resource.threads.maximum",
+        "resource.queue.maximum",
+        "resource.wal.maximum",
+        "resource.storage.start",
+        "resource.storage.end",
+        "synchronization.p99",
+        "correctness.acknowledged_write_loss",
+        "correctness.partial_transactions",
+        "correctness.silent_truncations",
+        "correctness.orphaned_work",
+        "operation.open",
+        "operation.validation",
+        "operation.snapshot",
+        "operation.recovery",
+        "operation.backup",
+        "operation.restore",
+        "operation.index_rebuild"
+      ],
+      "assertions": [
+        {
+          "metric": "correctness.acknowledged_write_loss",
+          "comparison": "equal",
+          "threshold": 0
+        },
+        {
+          "metric": "correctness.partial_transactions",
+          "comparison": "equal",
+          "threshold": 0
+        },
+        {
+          "metric": "correctness.silent_truncations",
+          "comparison": "equal",
+          "threshold": 0
+        },
+        {
+          "metric": "correctness.orphaned_work",
+          "comparison": "equal",
+          "threshold": 0
+        },
+        {
+          "metric": "operation.recovery",
+          "comparison": "at_most",
+          "threshold": 120000
+        },
+        {
+          "metric": "operation.backup",
+          "comparison": "at_most",
+          "threshold": 600000
+        },
+        {
+          "metric": "operation.restore",
+          "comparison": "at_most",
+          "threshold": 1800000
+        },
+        {
+          "metric": "resource.queue.maximum",
+          "comparison": "equal",
+          "threshold": 0
+        },
+        {
+          "metric": "latency.p99",
+          "comparison": "at_most",
+          "threshold": 500000
+        }
+      ],
+      "workload": {
+        "duration_seconds": 3600,
+        "dataset_seed": 72004,
+        "dataset_size_sweep_bytes": [
+          1048576,
+          67108864,
+          268435456,
+          536870912
+        ],
+        "cache_states": [
+          "cold",
+          "warm"
+        ],
+        "offered_rate_sweep_per_second": [
+          1,
+          100,
+          400,
+          800
+        ],
+        "concurrency_sweep": [
+          1,
+          16,
+          64,
+          128
+        ],
+        "endurance_windows": [
+          {
+            "name": "normal",
+            "seconds": 3600
+          },
+          {
+            "name": "boundary",
+            "seconds": 3600
+          }
+        ],
+        "maintenance": [
+          "snapshot",
+          "backup",
+          "validation",
+          "cancellation",
+          "drain",
+          "restart",
+          "recovery"
+        ],
+        "read_percent": 80,
+        "write_percent": 15,
+        "analytical_percent": 5,
+        "durability_mode": "Sync"
+      }
+    },
+    {
+      "id": "spatial-capacity-sweep",
+      "adapter": "site",
+      "coverage": [
+        "dataset:spatial",
+        "operation:open",
+        "operation:validation",
+        "operation:snapshot",
+        "operation:recovery",
+        "operation:backup",
+        "operation:restore",
+        "operation:index_rebuild",
+        "load:idle",
+        "load:sustained",
+        "load:saturation",
+        "load:overload",
+        "activity:snapshot",
+        "activity:backup",
+        "activity:validation",
+        "activity:cancellation",
+        "activity:drain",
+        "activity:restart",
+        "activity:recovery",
+        "endurance:normal",
+        "endurance:boundary"
+      ],
+      "required_metrics": [
+        "requests.offered",
+        "requests.admitted",
+        "requests.succeeded",
+        "requests.rejected",
+        "requests.failed",
+        "latency.p50",
+        "latency.p95",
+        "latency.p99",
+        "latency.maximum",
+        "resource.cpu.maximum",
+        "resource.rss.start",
+        "resource.rss.end",
+        "resource.rss.maximum",
+        "resource.file_descriptors.start",
+        "resource.file_descriptors.end",
+        "resource.file_descriptors.maximum",
+        "resource.threads.start",
+        "resource.threads.end",
+        "resource.threads.maximum",
+        "resource.queue.maximum",
+        "resource.wal.maximum",
+        "resource.storage.start",
+        "resource.storage.end",
+        "synchronization.p99",
+        "correctness.acknowledged_write_loss",
+        "correctness.partial_transactions",
+        "correctness.silent_truncations",
+        "correctness.orphaned_work",
+        "operation.open",
+        "operation.validation",
+        "operation.snapshot",
+        "operation.recovery",
+        "operation.backup",
+        "operation.restore",
+        "operation.index_rebuild"
+      ],
+      "assertions": [
+        {
+          "metric": "correctness.acknowledged_write_loss",
+          "comparison": "equal",
+          "threshold": 0
+        },
+        {
+          "metric": "correctness.partial_transactions",
+          "comparison": "equal",
+          "threshold": 0
+        },
+        {
+          "metric": "correctness.silent_truncations",
+          "comparison": "equal",
+          "threshold": 0
+        },
+        {
+          "metric": "correctness.orphaned_work",
+          "comparison": "equal",
+          "threshold": 0
+        },
+        {
+          "metric": "operation.recovery",
+          "comparison": "at_most",
+          "threshold": 120000
+        },
+        {
+          "metric": "operation.backup",
+          "comparison": "at_most",
+          "threshold": 600000
+        },
+        {
+          "metric": "operation.restore",
+          "comparison": "at_most",
+          "threshold": 1800000
+        },
+        {
+          "metric": "resource.queue.maximum",
+          "comparison": "equal",
+          "threshold": 0
+        },
+        {
+          "metric": "latency.p99",
+          "comparison": "at_most",
+          "threshold": 200000
+        }
+      ],
+      "workload": {
+        "duration_seconds": 3600,
+        "dataset_seed": 72005,
+        "dataset_size_sweep_bytes": [
+          1048576,
+          67108864,
+          268435456,
+          536870912
+        ],
+        "cache_states": [
+          "cold",
+          "warm"
+        ],
+        "offered_rate_sweep_per_second": [
+          1,
+          100,
+          400,
+          800
+        ],
+        "concurrency_sweep": [
+          1,
+          16,
+          64,
+          128
+        ],
+        "endurance_windows": [
+          {
+            "name": "normal",
+            "seconds": 3600
+          },
+          {
+            "name": "boundary",
+            "seconds": 3600
+          }
+        ],
+        "maintenance": [
+          "snapshot",
+          "backup",
+          "validation",
+          "cancellation",
+          "drain",
+          "restart",
+          "recovery"
+        ],
+        "spatial_points": 250000,
+        "spatial_shape": "boundary_and_uniform_points",
+        "result_limit": 100
+      }
+    }
+  ]
+}
