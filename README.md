@@ -80,6 +80,30 @@ flowchart TB
 
 For internals, commit ordering, namespace contracts, crate dependencies, and contributor workflows, see [ARCHITECTURE.md](ARCHITECTURE.md).
 
+## Interactive Console Preview
+
+The repository includes a zero-install local browser console ([console/demo.html](console/demo.html)) that demonstrates how structured filters, explicit graph traversals, and exact vector similarity work together on a single connected dataset.
+
+### Combined Structured + Graph + Vector Walkthrough
+
+Step 4 of the guided walkthrough executes a unified query (`FIND NODE note WHERE category = 'Research' SIMILAR TO 'note:001' CONNECTED TO 'note:001' LIMIT 5`) to narrow results using facts, relationships, and cosine similarity in one statement:
+
+![Moirai console unified multi-model walkthrough](docs/assets/console-unified-walkthrough.png)
+
+### Exact Vector Similarity Search
+
+The query workspace supports switching between relational, graph, and exact vector starters with table and JSON result views, saved queries, and JSON export:
+
+![Moirai console exact vector similarity search](docs/assets/console-vector-query.png)
+
+### Collections Overview
+
+Inspect the three data perspectives—structured records (`notes`), graph links (`connections`), and sample embeddings (`embeddings`)—from one workspace:
+
+![Moirai console collections view](docs/assets/console-collections.png)
+
+> Note: The browser console evaluates fictional data locally in JavaScript for UX exploration. It does not connect to a live `moirai-server` instance or represent durability or production qualification evidence.
+
 ## Quick Start
 
 ### Prerequisites
@@ -132,8 +156,6 @@ cargo run --locked -p moirai-backup --bin moirai-admin -- \
 ### 4. Try the zero-install browser walkthrough
 
 Open [console/demo.html](console/demo.html) in a modern browser and choose **Start walkthrough** to explore a self-contained research notebook demo (filtering facts, traversing graph links, comparing embeddings, and combining all three). See [console/README.md](console/README.md) for local serving and browser tests.
-
-> Note: The browser demo evaluates fictional data locally in JavaScript for UX exploration. It does not run the Rust engine or represent durability or production qualification evidence.
 
 ## Query Language Overview
 
