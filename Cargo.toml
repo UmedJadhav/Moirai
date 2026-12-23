@@ -30,7 +30,7 @@ publish = false
 
 [workspace.dependencies]
 criterion = "0.7"
-getrandom = "0.3"
+getrandom = "0.4"
 moirai-backup = { path = "crates/backup" }
 moirai-core-types = { path = "crates/core-types" }
 moirai-durable-store = { path = "crates/durable-store" }
