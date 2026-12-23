@@ -262,7 +262,7 @@ jobs:
           bash scripts/release/build-bundle.sh dist
           bash scripts/release/verify-bundle.sh dist
       - name: Retain verified release bundle
-        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-bundle-${{ github.sha }}
           path: dist/
@@ -288,7 +288,7 @@ jobs:
           cargo +stable test --locked -p moirai-store-validator --test state_machine fixed_seed_command_trace_matches_authoritative_model -- --exact --nocapture 2>&1 | tee state-model-trace.log
       - name: Retain generated trace
         if: always()
-        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: state-model-trace-${{ github.run_id }}
           path: state-model-trace.log
